@@ -1,0 +1,671 @@
+"""A small PTX interpreter, used as the differential-validation engine.
+
+Why an interpreter rather than a GPU: the question this answers is whether the *lifted* PTX is
+equivalent to NVIDIA's *own* PTX for the same CUDA source. Both programs run here on identical
+inputs and their output buffers must match bit for bit.
+
+Note what that does and does not need from this interpreter. Because both sides run on the same
+engine, an inaccuracy in the interpreter affects both equally and cancels: the comparison still
+establishes equivalence of the two programs. Absolute correctness is checked separately, against
+a NumPy model of what the kernel is supposed to compute (see validate.py). So this file needs to
+be *consistent*, and only needs to be *accurate* for the oracle comparison.
+
+Scope: scalar, single-thread execution of the instruction subset the lifter emits and nvrtc
+produces for the test kernels, looped over a grid. Unknown instructions raise rather than being
+skipped. Warp-level instructions (shfl, vote, bar) need cooperating threads and are rejected;
+`warp_shuffle_supported()` reports that so validate.py can skip those kernels explicitly.
+"""
+from __future__ import annotations
+
+import math
+import re
+import struct
+from dataclasses import dataclass, field
+
+MASK = {1: 0x1, 8: 0xFF, 16: 0xFFFF, 32: 0xFFFFFFFF, 64: 0xFFFFFFFFFFFFFFFF}
+
+
+class InterpError(NotImplementedError):
+    pass
+
+
+def _f32_bits(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def _bits_f32(b: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", b & 0xFFFFFFFF))[0]
+
+
+def _f64_bits(x: float) -> int:
+    return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+
+def _bits_f64(b: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", b & MASK[64]))[0]
+
+
+def _f16_bits(x: float) -> int:
+    return struct.unpack("<H", struct.pack("<e", _clamp_f16(x)))[0]
+
+
+def _clamp_f16(x: float) -> float:
+    if math.isnan(x) or math.isinf(x):
+        return x
+    return max(-65504.0, min(65504.0, x))
+
+
+def _bits_f16(b: int) -> float:
+    return struct.unpack("<e", struct.pack("<H", b & 0xFFFF))[0]
+
+
+def _signed(v: int, width: int) -> int:
+    v &= MASK[width]
+    return v - (1 << width) if v >> (width - 1) else v
+
+
+# -- memory ---------------------------------------------------------------------------------
+
+class Memory:
+    """A flat byte address space. Allocations start at a non-zero base so null stays invalid."""
+
+    def __init__(self, size: int = 1 << 24, base: int = 0x10000):
+        self.buf = bytearray(size)
+        self.base = base
+        self._next = base
+
+    def alloc(self, nbytes: int, align: int = 256) -> int:
+        addr = (self._next + align - 1) & ~(align - 1)
+        self._next = addr + nbytes
+        if self._next - self.base > len(self.buf):
+            raise InterpError("interpreter memory exhausted")
+        return addr
+
+    def write(self, addr: int, data: bytes) -> None:
+        off = addr - self.base
+        if off < 0 or off + len(data) > len(self.buf):
+            raise InterpError(f"store out of range at {addr:#x}")
+        self.buf[off:off + len(data)] = data
+
+    def read(self, addr: int, n: int) -> bytes:
+        off = addr - self.base
+        if off < 0 or off + n > len(self.buf):
+            raise InterpError(f"load out of range at {addr:#x}")
+        return bytes(self.buf[off:off + n])
+
+
+# -- parsing --------------------------------------------------------------------------------
+
+@dataclass
+class Param:
+    name: str
+    size: int
+
+
+@dataclass
+class Insn:
+    pred: tuple[str, bool] | None
+    op: str
+    mods: list[str]
+    args: list[str]
+    raw: str
+
+
+@dataclass
+class Program:
+    name: str
+    params: list[Param] = field(default_factory=list)
+    insns: list[Insn] = field(default_factory=list)
+    labels: dict[str, int] = field(default_factory=dict)
+    widths: dict[str, int] = field(default_factory=dict)  # register prefix -> bit width
+
+    def width_of(self, reg: str) -> int:
+        m = re.match(r"%([A-Za-z_$]+)\d*$", reg)
+        if m and m.group(1) in self.widths:
+            return self.widths[m.group(1)]
+        return 32
+
+
+_ENTRY = re.compile(r"\.(?:visible\s+)?\.?entry\s+([\w$]+)\s*\((.*?)\)\s*\{", re.S)
+_PARAM = re.compile(r"\.param\s+(?:\.align\s+(\d+)\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
+_REGDECL = re.compile(r"\.reg\s+\.(\w+)\s+%([A-Za-z_$]+)<(\d+)>\s*;")
+TYPE_WIDTH = {"b8": 8, "s8": 8, "u8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 16,
+              "b32": 32, "u32": 32, "s32": 32, "f32": 32, "b64": 64, "u64": 64, "s64": 64,
+              "f64": 64, "pred": 1, "f16x2": 32}
+
+
+def parse_ptx(text: str) -> Program:
+    m = _ENTRY.search(text)
+    if not m:
+        raise InterpError("no .entry found")
+    prog = Program(m.group(1))
+    for pm in _PARAM.finditer(m.group(2)):
+        _align, ty, name, arr = pm.groups()
+        size = int(arr) if arr else TYPE_WIDTH.get(ty, 32) // 8
+        prog.params.append(Param(name, size))
+    body = text[m.end():]
+    depth = 1
+    out = []
+    for line in body.splitlines():
+        depth += line.count("{") - line.count("}")
+        if depth <= 0:
+            break
+        out.append(line)
+    for line in out:
+        line = re.sub(r"//.*", "", line).strip()
+        if not line:
+            continue
+        rm = _REGDECL.match(line)
+        if rm:
+            ty, prefix, _n = rm.groups()
+            prog.widths[prefix] = TYPE_WIDTH.get(ty, 32)
+            continue
+        if line.startswith("."):
+            continue
+        if line.endswith(":"):
+            prog.labels[line[:-1].strip()] = len(prog.insns)
+            continue
+        # a label may share a line with an instruction
+        lm = re.match(r"([\w$.]+):\s*(.+)$", line)
+        if lm and not lm.group(1).replace(".", "").isdigit():
+            prog.labels[lm.group(1)] = len(prog.insns)
+            line = lm.group(2).strip()
+        insn = _parse_insn(line)
+        if insn:
+            prog.insns.append(insn)
+    return prog
+
+
+def _split_args(text: str) -> list[str]:
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def _parse_insn(line: str) -> Insn | None:
+    line = line.rstrip(";").strip()
+    if not line:
+        return None
+    pred = None
+    m = re.match(r"@(!?)(%\w+)\s+(.*)$", line)
+    if m:
+        pred = (m.group(2), m.group(1) == "!")
+        line = m.group(3).strip()
+    head, _, rest = line.partition(" ")
+    parts = head.split(".")
+    return Insn(pred, parts[0], parts[1:], _split_args(rest) if rest.strip() else [], line)
+
+
+# -- execution ------------------------------------------------------------------------------
+
+@dataclass
+class Thread:
+    tid: tuple[int, int, int]
+    ctaid: tuple[int, int, int]
+    ntid: tuple[int, int, int]
+    nctaid: tuple[int, int, int]
+
+
+class Interpreter:
+    def __init__(self, prog: Program, mem: Memory, param_bytes: dict[str, bytes]):
+        self.p = prog
+        self.mem = mem
+        self.params = param_bytes
+        self.regs: dict[str, int] = {}
+        self.preds: dict[str, bool] = {}
+
+    # -- operand access ---------------------------------------------------------------
+    def _imm(self, tok: str) -> int | None:
+        t = tok.strip()
+        if re.match(r"^0[fF][0-9a-fA-F]{8}$", t):
+            return int(t[2:], 16)
+        if re.match(r"^0[dD][0-9a-fA-F]{16}$", t):
+            return int(t[2:], 16)
+        if re.match(r"^-?0[xX][0-9a-fA-F]+$", t):
+            return int(t, 16) & MASK[64]
+        if re.match(r"^-?\d+$", t):
+            return int(t) & MASK[64]
+        return None
+
+    def read(self, tok: str, width: int, as_type: str = "b") -> int:
+        tok = tok.strip()
+        imm = self._imm(tok)
+        if imm is not None:
+            return imm & MASK[width]
+        if tok.startswith("%"):
+            if tok in ("%tid.x", "%tid.y", "%tid.z", "%ctaid.x", "%ctaid.y", "%ctaid.z",
+                       "%ntid.x", "%ntid.y", "%ntid.z", "%nctaid.x", "%nctaid.y", "%nctaid.z",
+                       "%laneid", "%warpid", "%smid", "%nsmid"):
+                return self._special(tok) & MASK[width]
+            if tok in self.preds:
+                return 1 if self.preds[tok] else 0
+            return self.regs.get(tok, 0) & MASK[width]
+        raise InterpError(f"operand {tok!r}")
+
+    def _special(self, tok: str) -> int:
+        name, _, comp = tok[1:].partition(".")
+        idx = {"x": 0, "y": 1, "z": 2}.get(comp, 0)
+        t = self.thread
+        if name == "tid":
+            return t.tid[idx]
+        if name == "ctaid":
+            return t.ctaid[idx]
+        if name == "ntid":
+            return t.ntid[idx]
+        if name == "nctaid":
+            return t.nctaid[idx]
+        if name == "laneid":
+            lin = t.tid[0] + t.ntid[0] * (t.tid[1] + t.ntid[1] * t.tid[2])
+            return lin % 32
+        if name == "warpid":
+            lin = t.tid[0] + t.ntid[0] * (t.tid[1] + t.ntid[1] * t.tid[2])
+            return lin // 32
+        return 0
+
+    def write(self, tok: str, value: int, width: int) -> None:
+        tok = tok.strip()
+        if tok.startswith("{"):
+            names = _split_args(tok.strip("{}"))
+            part = width // len(names)
+            for k, n in enumerate(names):
+                self.regs[n.strip()] = (value >> (k * part)) & MASK[part]
+            return
+        if not tok.startswith("%"):
+            raise InterpError(f"write to {tok!r}")
+        self.regs[tok] = value & MASK[width]
+
+    def read_vector(self, tok: str, width: int) -> int:
+        """`{%r1, %r2}` as one packed value, little-endian in register order."""
+        names = _split_args(tok.strip("{}"))
+        part = width // len(names)
+        v = 0
+        for k, n in enumerate(names):
+            v |= (self.read(n, part) & MASK[part]) << (k * part)
+        return v
+
+    def _addr(self, tok: str) -> tuple[int, str | None]:
+        """Parse `[%rd1+8]` or `[name+4]`; returns (address, param name if a parameter)."""
+        inner = tok.strip()[1:-1].strip()
+        m = re.match(r"^([\w$%.]+)\s*([-+]\s*(?:0[xX][0-9a-fA-F]+|\d+))?$", inner)
+        if not m:
+            raise InterpError(f"address {tok!r}")
+        base, off = m.group(1), m.group(2)
+        offset = 0
+        if off:
+            s = off.replace(" ", "")
+            offset = int(s, 16) if "x" in s.lower() else int(s)
+        if base in self.params:
+            return offset, base
+        return (self.read(base, 64) + offset) & MASK[64], None
+
+    def load(self, tok: str, nbytes: int) -> bytes:
+        addr, pname = self._addr(tok)
+        if pname is not None:
+            buf = self.params[pname]
+            if addr + nbytes > len(buf):
+                raise InterpError(f"param read past end of {pname}")
+            return buf[addr:addr + nbytes]
+        return self.mem.read(addr, nbytes)
+
+    def store(self, tok: str, data: bytes) -> None:
+        addr, pname = self._addr(tok)
+        if pname is not None:
+            raise InterpError("store to a parameter")
+        self.mem.write(addr, data)
+
+    # -- main loop --------------------------------------------------------------------
+    def run_thread(self, thread: Thread, max_steps: int = 1_000_000) -> None:
+        self.thread = thread
+        self.regs = {}
+        self.preds = {}
+        pc, steps = 0, 0
+        while pc < len(self.p.insns):
+            steps += 1
+            if steps > max_steps:
+                raise InterpError("step limit exceeded (infinite loop?)")
+            insn = self.p.insns[pc]
+            if insn.pred is not None:
+                name, negate = insn.pred
+                val = self.preds.get(name, False)
+                if val == negate:
+                    pc += 1
+                    continue
+            nxt = self.execute(insn, pc)
+            if nxt is None:
+                return
+            pc = nxt
+
+    def execute(self, i: Insn, pc: int) -> int | None:
+        op, mods, a = i.op, i.mods, i.args
+        ty = mods[-1] if mods else "b32"
+        w = TYPE_WIDTH.get(ty, 32)
+
+        if op == "ret":
+            return None
+        if op == "bra":
+            target = a[-1].strip()
+            if target not in self.p.labels:
+                raise InterpError(f"unknown branch target {target}")
+            return self.p.labels[target]
+        if op == "exit":
+            return None
+
+        if op == "ld":
+            if "param" in mods:
+                data = self.load(a[1], w // 8)
+            else:
+                nvec = next((int(m[1:]) for m in mods if re.match(r"^v[24]$", m)), 1)
+                data = self.load(a[1], (w // 8) * nvec)
+                if nvec > 1:
+                    self.write(a[0], int.from_bytes(data, "little"), w * nvec)
+                    return pc + 1
+            v = int.from_bytes(data, "little")
+            if ty in ("s8", "s16"):
+                v = _signed(v, w) & MASK[self.p.width_of(a[0])]
+            elif ty == "f16" and self.p.width_of(a[0]) == 32:
+                pass
+            self.write(a[0], v, max(w, self.p.width_of(a[0])) if w < 32 else w)
+            return pc + 1
+
+        if op == "st":
+            nvec = next((int(m[1:]) for m in mods if re.match(r"^v[24]$", m)), 1)
+            if nvec > 1:
+                v = self.read_vector(a[1], w * nvec)
+                self.store(a[0], v.to_bytes((w // 8) * nvec, "little"))
+                return pc + 1
+            v = self.read(a[1], w)
+            self.store(a[0], (v & MASK[w]).to_bytes(w // 8, "little"))
+            return pc + 1
+
+        if op == "mov":
+            if a[0].startswith("{"):
+                self.write(a[0], self.read(a[1], w), w)
+                return pc + 1
+            if a[1].startswith("{"):
+                self.write(a[0], self.read_vector(a[1], w), w)
+                return pc + 1
+            if ty == "pred":
+                self.preds[a[0]] = bool(self.read(a[1], 1))
+                return pc + 1
+            self.write(a[0], self.read(a[1], w), w)
+            return pc + 1
+
+        if op == "cvta":
+            self.write(a[0], self.read(a[1], 64), 64)  # identity in a flat address space
+            return pc + 1
+
+        if op in ("add", "sub", "mul", "mad", "fma", "div", "min", "max", "abs", "neg", "rem"):
+            return self._arith(i, pc, op, mods, ty, w)
+
+        if op in ("and", "or", "xor", "not", "shl", "shr", "cnot"):
+            return self._logic(i, pc, op, ty, w)
+
+        if op == "lop3":
+            x, y, z = (self.read(t, 32) for t in a[1:4])
+            lut = self.read(a[4], 32)
+            r = 0
+            for bit in range(32):
+                idx = (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1)
+                r |= ((lut >> idx) & 1) << bit
+            self.write(a[0], r, 32)
+            return pc + 1
+
+        if op == "prmt":
+            lo, hi, sel = self.read(a[1], 32), self.read(a[2], 32), self.read(a[3], 32)
+            src = lo | (hi << 32)
+            r = 0
+            for k in range(4):
+                s = (sel >> (4 * k)) & 0xF
+                byte = (src >> (8 * (s & 7))) & 0xFF
+                if s & 8:
+                    byte = 0xFF if byte & 0x80 else 0x00
+                r |= byte << (8 * k)
+            self.write(a[0], r, 32)
+            return pc + 1
+
+        if op == "setp":
+            return self._setp(i, pc, mods, ty, w)
+
+        if op == "selp":
+            p = self.preds.get(a[3], False)
+            self.write(a[0], self.read(a[1] if p else a[2], w), w)
+            return pc + 1
+
+        if op == "cvt":
+            return self._cvt(i, pc, mods)
+
+        if op in ("rcp", "sqrt", "rsqrt", "ex2", "lg2", "sin", "cos", "tanh"):
+            x = _bits_f32(self.read(a[1], 32))
+            try:
+                v = {"rcp": lambda z: 1.0 / z, "sqrt": math.sqrt,
+                     "rsqrt": lambda z: 1.0 / math.sqrt(z), "ex2": lambda z: 2.0 ** z,
+                     "lg2": math.log2, "sin": math.sin, "cos": math.cos,
+                     "tanh": math.tanh}[op](x)
+            except (ValueError, ZeroDivisionError, OverflowError):
+                v = math.inf if op in ("rcp", "rsqrt", "ex2") and x >= 0 else math.nan
+            self.write(a[0], _f32_bits(float(v)), 32)
+            return pc + 1
+
+        if op in ("bar", "membar", "fence"):
+            return pc + 1  # single-thread execution: nothing to synchronise
+        if op in ("shfl", "vote", "match", "activemask", "redux"):
+            raise InterpError(f"{op}: warp-level instruction needs cooperating threads")
+        raise InterpError(f"instruction {i.raw!r}")
+
+    # -- instruction groups -----------------------------------------------------------
+    def _is_float(self, ty: str) -> bool:
+        return ty in ("f32", "f64", "f16")
+
+    def _rdf(self, tok: str, ty: str) -> float:
+        bits = self.read(tok, TYPE_WIDTH[ty])
+        return {"f32": _bits_f32, "f64": _bits_f64, "f16": _bits_f16}[ty](bits)
+
+    def _wrf(self, tok: str, v: float, ty: str) -> None:
+        bits = {"f32": _f32_bits, "f64": _f64_bits, "f16": _f16_bits}[ty](v)
+        self.write(tok, bits, TYPE_WIDTH[ty])
+
+    def _arith(self, i: Insn, pc: int, op: str, mods: list[str], ty: str, w: int) -> int:
+        a = i.args
+        if self._is_float(ty):
+            xs = [self._rdf(t, ty) for t in a[1:]]
+            if op == "add":
+                v = xs[0] + xs[1]
+            elif op == "sub":
+                v = xs[0] - xs[1]
+            elif op == "mul":
+                v = xs[0] * xs[1]
+            elif op in ("mad", "fma"):
+                v = math.fma(xs[0], xs[1], xs[2]) if hasattr(math, "fma") else xs[0] * xs[1] + xs[2]
+            elif op == "div":
+                v = xs[0] / xs[1] if xs[1] != 0 else math.copysign(math.inf, xs[0] or 1.0)
+            elif op == "min":
+                v = min(xs)
+            elif op == "max":
+                v = max(xs)
+            elif op == "abs":
+                v = abs(xs[0])
+            elif op == "neg":
+                v = -xs[0]
+            else:
+                raise InterpError(f"float {op}")
+            if ty == "f32":
+                v = _bits_f32(_f32_bits(v))  # round through single precision
+            self._wrf(a[0], v, ty)
+            return pc + 1
+        signed = ty.startswith("s")
+        wide = "wide" in mods
+        hi = "hi" in mods
+        src_w = w
+        vals = []
+        for t in a[1:]:
+            raw = self.read(t, src_w)
+            vals.append(_signed(raw, src_w) if signed else raw)
+        if op == "add":
+            r = vals[0] + vals[1]
+        elif op == "sub":
+            r = vals[0] - vals[1]
+        elif op == "mul":
+            r = vals[0] * vals[1]
+            if hi:
+                r >>= src_w
+        elif op == "mad":
+            r = vals[0] * vals[1]
+            if hi:
+                r >>= src_w
+            r += vals[2]
+        elif op == "min":
+            r = min(vals)
+        elif op == "max":
+            r = max(vals)
+        elif op == "abs":
+            r = abs(vals[0])
+        elif op == "neg":
+            r = -vals[0]
+        elif op == "rem":
+            r = int(math.fmod(vals[0], vals[1])) if vals[1] else 0
+        elif op == "div":
+            r = int(vals[0] / vals[1]) if vals[1] else 0
+        else:
+            raise InterpError(f"integer {op}")
+        out_w = src_w * 2 if wide else src_w
+        self.write(a[0], r & MASK[out_w], out_w)
+        return pc + 1
+
+    def _logic(self, i: Insn, pc: int, op: str, ty: str, w: int) -> int:
+        a = i.args
+        if ty == "pred":
+            xs = [bool(self.read(t, 1)) for t in a[1:]]
+            r = {"and": lambda: xs[0] and xs[1], "or": lambda: xs[0] or xs[1],
+                 "xor": lambda: xs[0] != xs[1], "not": lambda: not xs[0]}[op]()
+            self.preds[a[0]] = r
+            return pc + 1
+        if op == "not":
+            self.write(a[0], ~self.read(a[1], w) & MASK[w], w)
+            return pc + 1
+        if op == "cnot":
+            self.write(a[0], 1 if self.read(a[1], w) == 0 else 0, w)
+            return pc + 1
+        x = self.read(a[1], w)
+        y = self.read(a[2], 32 if op in ("shl", "shr") else w)
+        if op == "and":
+            r = x & y
+        elif op == "or":
+            r = x | y
+        elif op == "xor":
+            r = x ^ y
+        elif op == "shl":
+            r = x << y if y < w else 0
+        else:
+            if ty.startswith("s"):
+                r = _signed(x, w) >> min(y, w - 1)
+            else:
+                r = x >> y if y < w else 0
+        self.write(a[0], r & MASK[w], w)
+        return pc + 1
+
+    def _setp(self, i: Insn, pc: int, mods: list[str], ty: str, w: int) -> int:
+        a = i.args
+        cmp = mods[0]
+        dsts = [a[0]]
+        rest = a[1:]
+        if "|" in a[0]:
+            dsts = [s.strip() for s in a[0].split("|")]
+        combine = next((m for m in mods if m in ("and", "or", "xor")), None)
+        if self._is_float(ty):
+            x, y = self._rdf(rest[0], ty), self._rdf(rest[1], ty)
+            nan = math.isnan(x) or math.isnan(y)
+            base = {"eq": lambda: x == y, "ne": lambda: x != y, "lt": lambda: x < y,
+                    "le": lambda: x <= y, "gt": lambda: x > y, "ge": lambda: x >= y,
+                    "equ": lambda: nan or x == y, "neu": lambda: nan or x != y,
+                    "ltu": lambda: nan or x < y, "leu": lambda: nan or x <= y,
+                    "gtu": lambda: nan or x > y, "geu": lambda: nan or x >= y,
+                    "num": lambda: not nan, "nan": lambda: nan}[cmp]()
+            if nan and cmp in ("eq", "ne", "lt", "le", "gt", "ge"):
+                base = cmp == "ne"
+        else:
+            signed = ty.startswith("s")
+            x = self.read(rest[0], w)
+            y = self.read(rest[1], w)
+            if signed:
+                x, y = _signed(x, w), _signed(y, w)
+            base = {"eq": lambda: x == y, "ne": lambda: x != y, "lt": lambda: x < y,
+                    "le": lambda: x <= y, "gt": lambda: x > y, "ge": lambda: x >= y,
+                    "lo": lambda: x < y, "ls": lambda: x <= y, "hi": lambda: x > y,
+                    "hs": lambda: x >= y}[cmp]()
+        if combine:
+            c = bool(self.read(rest[2], 1))
+            base = {"and": base and c, "or": base or c, "xor": base != c}[combine]
+        self.preds[dsts[0]] = base
+        if len(dsts) > 1:
+            self.preds[dsts[1]] = not base
+        return pc + 1
+
+    def _cvt(self, i: Insn, pc: int, mods: list[str]) -> int:
+        a = i.args
+        types = [m for m in mods if m in TYPE_WIDTH]
+        if len(types) < 2:
+            raise InterpError(f"cvt without two types: {i.raw}")
+        dst_t, src_t = types[0], types[1]
+        dw, sw = TYPE_WIDTH[dst_t], TYPE_WIDTH[src_t]
+        rounding = next((m for m in mods if m in ("rn", "rz", "rm", "rp", "rni", "rzi",
+                                                  "rmi", "rpi")), None)
+        if self._is_float(src_t) and self._is_float(dst_t):
+            self._wrf(a[0], self._rdf(a[1], src_t), dst_t)
+            return pc + 1
+        if self._is_float(src_t):  # float -> integer
+            x = self._rdf(a[1], src_t)
+            if math.isnan(x):
+                v = 0
+            else:
+                f = {"rzi": math.trunc, "rmi": math.floor, "rpi": math.ceil}.get(rounding)
+                if f is None:
+                    v = int(round(x))
+                else:
+                    v = int(f(x))
+            lo, hi = ((-(1 << (dw - 1)), (1 << (dw - 1)) - 1) if dst_t.startswith("s")
+                      else (0, MASK[dw]))
+            v = max(lo, min(hi, v))
+            self.write(a[0], v & MASK[dw], dw)
+            return pc + 1
+        if self._is_float(dst_t):  # integer -> float
+            raw = self.read(a[1], sw)
+            x = _signed(raw, sw) if src_t.startswith("s") else raw
+            self._wrf(a[0], float(x), dst_t)
+            return pc + 1
+        raw = self.read(a[1], sw)
+        v = _signed(raw, sw) if src_t.startswith("s") and dw > sw else raw
+        self.write(a[0], v & MASK[dw], dw)
+        return pc + 1
+
+
+def warp_shuffle_supported() -> bool:
+    """Warp-cooperative instructions are not executed by this single-thread interpreter."""
+    return False
+
+
+def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int, int, int],
+               block: tuple[int, int, int]) -> None:
+    """Execute every thread of the grid, one at a time, over a shared memory image."""
+    prog = parse_ptx(ptx)
+    missing = [p.name for p in prog.params if p.name not in params]
+    if missing:
+        raise InterpError(f"no value supplied for parameter(s) {missing}")
+    interp = Interpreter(prog, mem, params)
+    for bz in range(grid[2]):
+        for by in range(grid[1]):
+            for bx in range(grid[0]):
+                for tz in range(block[2]):
+                    for tyi in range(block[1]):
+                        for tx in range(block[0]):
+                            interp.run_thread(Thread((tx, tyi, tz), (bx, by, bz), block, grid))

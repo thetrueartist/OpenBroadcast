@@ -1,0 +1,919 @@
+"""Ampere (sm_86) SASS instruction semantics, as PTX emission.
+
+One handler per opcode. NVIDIA publishes no SASS semantics, so every handler here is a
+hypothesis about behaviour that `validate.py` checks empirically: the same self-authored CUDA
+source is compiled to both SASS and NVIDIA's own PTX, the SASS is lifted, and the two PTX
+programs must produce bit-identical results on random inputs.
+
+Rules this file follows:
+
+  * Never guess. An unhandled opcode, modifier or operand form raises `LiftError`, which the
+    lifter turns into a refusal to translate the kernel. A wrong guess about an undocumented
+    instruction yields a kernel that silently computes the wrong answer, which is worse.
+  * Modifiers that only affect scheduling, caching or coherence (`.reuse`, `.CONSTANT`,
+    `.STRONG`, `.SYS`, `.PRIVATE`) are dropped, and the drop is recorded in `notes`. They do
+    not change the values a single kernel computes; they do affect cross-thread visibility, so
+    the limitation is documented rather than hidden.
+  * ptxas idioms need no special cases. `IMAD.MOV.U32 Rd, RZ, RZ, x` is just `0*0+x`, and
+    `IMAD.SHL.U32 Rd, Ra, 0x8, RZ` is `Ra*8+0`, so a correct generic `IMAD` covers both.
+"""
+from __future__ import annotations
+
+import struct
+from typing import Callable
+
+from ptxbuild import LiftError, PtxBuilder, f32_literal
+from sassir import Const, Imm, Instr, Mem, Pred, Reg, SReg, UReg
+
+Handler = Callable[[PtxBuilder, Instr], None]
+HANDLERS: dict[str, Handler] = {}
+
+# Modifiers with no effect on computed values.
+IGNORED_MODS = {
+    "E", "CONSTANT", "STRONG", "WEAK", "SYS", "GPU", "CTA", "PRIVATE", "NA", "EF", "EL", "LU",
+    "EU", "NC", "RCP", "TRUNC_NOEXCEPT", "SAT_NOEXCEPT",
+}
+EXIT_LABEL = "$L_sasslift_exit"
+
+
+def handler(*ops: str):
+    def deco(fn: Handler) -> Handler:
+        for o in ops:
+            HANDLERS[o] = fn
+        return fn
+    return deco
+
+
+def _predicated(b: PtxBuilder, i: Instr) -> str | None:
+    """Emit a guard for an instruction-level predicate; returns the skip label, if any."""
+    if i.pred is None or i.pred.is_true:
+        return None
+    if i.pred.num == 7 and i.pred.negated:
+        return "DEAD"  # @!PT never executes
+    p = b.read_pred(i.pred)
+    skip = b.fresh_label()
+    np = b.tmp_pred()
+    b.emit(f"not.pred {np}, {p};")
+    b.emit(f"@{np} bra {skip};")
+    return skip
+
+
+def _end_predicate(b: PtxBuilder, skip: str | None) -> None:
+    if skip and skip != "DEAD":
+        b.body.append(skip + ":")
+
+
+def _drop_trailing_preds(i: Instr) -> tuple:
+    """Strip trailing PT/!PT predicate operands (discarded secondary outputs)."""
+    ops = list(i.operands)
+    while ops and isinstance(ops[-1], Pred) and ops[-1].num == 7:
+        ops.pop()
+    return tuple(ops)
+
+
+def _check_mods(i: Instr, known: set[str]) -> list[str]:
+    unknown = [m for m in i.mods if m not in known and m not in IGNORED_MODS]
+    if unknown:
+        raise LiftError(f"{i.op}: unhandled modifier(s) {'.'.join(unknown)} in {i.key}")
+    return [m for m in i.mods if m in IGNORED_MODS]
+
+
+# -- moves and special registers ------------------------------------------------------------
+
+@handler("MOV")
+def _mov(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"32I"})
+    ops = _drop_trailing_preds(i)
+    if len(ops) != 2:
+        raise LiftError(f"MOV with {len(ops)} operands")
+    b.write_b32(ops[0], b.read_b32(ops[1]))
+
+
+@handler("S2R", "S2UR")
+def _s2r(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, set())
+    dst, src = i.operands[0], i.operands[1]
+    if not isinstance(src, SReg):
+        raise LiftError(f"{i.op} from {src!r}")
+    b.write_b32(dst, b.read_b32(src))
+
+
+@handler("CS2R")
+def _cs2r(b: PtxBuilder, i: Instr) -> None:
+    """Constant special register read. The only common form is a 64-bit zero (SRZ)."""
+    _check_mods(i, {"32", "64"})
+    dst, src = i.operands[0], i.operands[1]
+    if isinstance(src, SReg) and src.name in ("SRZ", "SR_ZERO"):
+        if i.mod("64"):
+            rd = b.tmp_b64()
+            b.emit(f"mov.u64 {rd}, 0;")
+            b.write_b64(dst, rd)
+        else:
+            b.write_b32(dst, "0")
+        return
+    raise LiftError(f"CS2R from {src!r}")
+
+
+@handler("ULDC")
+def _uldc(b: PtxBuilder, i: Instr) -> None:
+    """Uniform load from the constant bank."""
+    _check_mods(i, {"64", "32", "U8", "S8", "U16", "S16"})
+    dst, src = i.operands[0], i.operands[1]
+    if not isinstance(src, Const):
+        raise LiftError(f"ULDC from {src!r}")
+    if i.mod("64"):
+        b.write_b64(dst, b.read_b64(src))
+    else:
+        b.write_b32(dst, b.read_b32(src))
+
+
+@handler("SEL")
+def _sel(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, set())
+    dst, a, c, p = i.operands[0], i.operands[1], i.operands[2], i.operands[3]
+    if not isinstance(p, Pred):
+        raise LiftError("SEL without a predicate selector")
+    t = b.tmp_b32()
+    b.emit(f"selp.b32 {t}, {b.read_b32(a)}, {b.read_b32(c)}, {b.read_pred(p)};")
+    b.write_b32(dst, t)
+
+
+@handler("PRMT")
+def _prmt(b: PtxBuilder, i: Instr) -> None:
+    """Byte permute. SASS (lo, selector, hi) -> PTX prmt.b32 d, lo, hi, selector."""
+    _check_mods(i, set())  # .F4E/.B4E/.RC8/.ECL/.ECR/.RC16 modes are not modelled
+    ops = _drop_trailing_preds(i)
+    dst, lo, sel, hi = ops[0], ops[1], ops[2], ops[3]
+    t = b.tmp_b32()
+    b.emit(f"prmt.b32 {t}, {b.read_b32(lo)}, {b.read_b32(hi)}, {b.read_b32(sel)};")
+    b.write_b32(dst, t)
+
+
+# -- integer arithmetic ---------------------------------------------------------------------
+
+@handler("IMAD")
+def _imad(b: PtxBuilder, i: Instr) -> None:
+    """d = a*b + c, in the width the modifiers select.
+
+    Covers ptxas's MOV/IADD/SHL idioms for free. `.WIDE` makes it a 32x32->64 multiply-add into
+    a register pair; `.HI` keeps the high half of the 32-bit product; `.X` adds a carry-in.
+    """
+    known = {"WIDE", "HI", "U32", "X", "MOV", "IADD", "SHL", "SP"}
+    _check_mods(i, known)
+    if i.mod("SP"):
+        raise LiftError("IMAD.SP (sparse) is not modelled")
+    ops = list(i.operands)
+    dst = ops[0]
+    carry_out: Pred | None = None
+    if len(ops) > 1 and isinstance(ops[1], Pred):
+        carry_out = ops[1]
+        ops.pop(1)
+    srcs = ops[1:]
+    carry_in: Pred | None = None
+    if srcs and isinstance(srcs[-1], Pred):
+        carry_in = srcs.pop()
+    if len(srcs) != 3:
+        raise LiftError(f"IMAD with {len(srcs)} value sources: {i}")
+    a, m, c = srcs
+    unsigned = i.mod("U32")
+    if i.mod("X") and carry_in is None:
+        raise LiftError("IMAD.X without a carry-in predicate")
+
+    if i.mod("WIDE"):
+        sfx = "u32" if unsigned else "s32"
+        prod = b.tmp_b64()
+        b.emit(f"mul.wide.{sfx} {prod}, {b.read_b32(a)}, {b.read_b32(m)};")
+        acc = b.read_b64(c)
+        total = b.tmp_b64()
+        b.emit(f"add.s64 {total}, {prod}, {acc};")
+        if carry_in is not None:
+            ci = b.tmp_b64()
+            b.emit(f"selp.u64 {ci}, 1, 0, {b.read_pred(carry_in)};")
+            t2 = b.tmp_b64()
+            b.emit(f"add.s64 {t2}, {total}, {ci};")
+            total = t2
+        if carry_out is not None and carry_out.num != 7:
+            raise LiftError("IMAD.WIDE with a carry-out predicate")
+        b.write_b64(dst, total)
+        return
+
+    if i.mod("HI"):
+        sfx = "u32" if unsigned else "s32"
+        hi = b.tmp_b32()
+        b.emit(f"mul.hi.{sfx} {hi}, {b.read_b32(a)}, {b.read_b32(m)};")
+        res = b.tmp_b32()
+        b.emit(f"add.s32 {res}, {hi}, {b.read_b32(c)};")
+        if carry_in is not None:
+            t = b.tmp_b32()
+            b.emit(f"selp.b32 {t}, 1, 0, {b.read_pred(carry_in)};")
+            t2 = b.tmp_b32()
+            b.emit(f"add.s32 {t2}, {res}, {t};")
+            res = t2
+        if carry_out is not None and carry_out.num != 7:
+            raise LiftError("IMAD.HI with a carry-out predicate")
+        b.write_b32(dst, res)
+        return
+
+    # 32-bit low multiply-add; compute in 64 bits when a carry-out is requested
+    av, mv, cv = b.read_b32(a), b.read_b32(m), b.read_b32(c)
+    if carry_out is not None and carry_out.num != 7:
+        a64, m64, c64 = b.tmp_b64(), b.tmp_b64(), b.tmp_b64()
+        b.emit(f"cvt.u64.u32 {a64}, {av};")
+        b.emit(f"cvt.u64.u32 {m64}, {mv};")
+        b.emit(f"cvt.u64.u32 {c64}, {cv};")
+        prod = b.tmp_b64()
+        b.emit(f"mul.lo.u64 {prod}, {a64}, {m64};")
+        total = b.tmp_b64()
+        b.emit(f"add.s64 {total}, {prod}, {c64};")
+        if carry_in is not None:
+            ci = b.tmp_b64()
+            b.emit(f"selp.u64 {ci}, 1, 0, {b.read_pred(carry_in)};")
+            t2 = b.tmp_b64()
+            b.emit(f"add.s64 {t2}, {total}, {ci};")
+            total = t2
+        lo, hi = b.tmp_b32(), b.tmp_b32()
+        b.emit(f"mov.b64 {{{lo}, {hi}}}, {total};")
+        cp = b.tmp_pred()
+        b.emit(f"setp.ne.u32 {cp}, {hi}, 0;")
+        b.write_pred(carry_out, cp)
+        b.write_b32(dst, lo)
+        return
+    res = b.tmp_b32()
+    b.emit(f"mad.lo.s32 {res}, {av}, {mv}, {cv};")
+    if carry_in is not None:
+        t = b.tmp_b32()
+        b.emit(f"selp.b32 {t}, 1, 0, {b.read_pred(carry_in)};")
+        t2 = b.tmp_b32()
+        b.emit(f"add.s32 {t2}, {res}, {t};")
+        res = t2
+    b.write_b32(dst, res)
+
+
+@handler("IADD3")
+def _iadd3(b: PtxBuilder, i: Instr) -> None:
+    """d = a + b + c with up to two carry-outs and, with `.X`, up to two carry-ins.
+
+    Carry chaining follows the 64-bit add pattern ptxas emits:
+        IADD3   R4, P0, R6, c[0x0][0x160], RZ
+        IADD3.X R5, R7, c[0x0][0x164], RZ, P0, !PT
+    so the first carry-out is the carry of (a+b) and the second that of (a+b)+c.
+    """
+    _check_mods(i, {"X"})
+    ops = list(i.operands)
+    dst = ops.pop(0)
+    carry_outs: list[Pred] = []
+    while ops and isinstance(ops[0], Pred):
+        carry_outs.append(ops.pop(0))
+    carry_ins: list[Pred] = []
+    while ops and isinstance(ops[-1], Pred):
+        carry_ins.insert(0, ops.pop())
+    if len(ops) != 3:
+        raise LiftError(f"IADD3 with {len(ops)} value sources: {i}")
+    if i.mod("X") and not carry_ins:
+        raise LiftError("IADD3.X without carry-in predicates")
+    a, bb, c = (b.read_b32(o) for o in ops)
+    wide = [b.tmp_b64() for _ in range(3)]
+    for w, v in zip(wide, (a, bb, c)):
+        b.emit(f"cvt.u64.u32 {w}, {v};")
+    s1 = b.tmp_b64()
+    b.emit(f"add.s64 {s1}, {wide[0]}, {wide[1]};")
+    if carry_ins:
+        ci = b.tmp_b64()
+        b.emit(f"selp.u64 {ci}, 1, 0, {b.read_pred(carry_ins[0])};")
+        t = b.tmp_b64()
+        b.emit(f"add.s64 {t}, {s1}, {ci};")
+        s1 = t
+    lo1, hi1 = b.tmp_b32(), b.tmp_b32()
+    b.emit(f"mov.b64 {{{lo1}, {hi1}}}, {s1};")
+    s2 = b.tmp_b64()
+    lo1w = b.tmp_b64()
+    b.emit(f"cvt.u64.u32 {lo1w}, {lo1};")
+    b.emit(f"add.s64 {s2}, {lo1w}, {wide[2]};")
+    if len(carry_ins) > 1:
+        ci = b.tmp_b64()
+        b.emit(f"selp.u64 {ci}, 1, 0, {b.read_pred(carry_ins[1])};")
+        t = b.tmp_b64()
+        b.emit(f"add.s64 {t}, {s2}, {ci};")
+        s2 = t
+    lo2, hi2 = b.tmp_b32(), b.tmp_b32()
+    b.emit(f"mov.b64 {{{lo2}, {hi2}}}, {s2};")
+    for pred, hi in zip(carry_outs, (hi1, hi2)):
+        if pred.num == 7:
+            continue
+        p = b.tmp_pred()
+        b.emit(f"setp.ne.u32 {p}, {hi}, 0;")
+        b.write_pred(pred, p)
+    b.write_b32(dst, lo2)
+
+
+@handler("LOP3")
+def _lop3(b: PtxBuilder, i: Instr) -> None:
+    """Arbitrary three-input bitwise function selected by an 8-bit truth table."""
+    _check_mods(i, {"LUT"})
+    ops = list(i.operands)
+    dst = ops.pop(0)
+    pred_out: Pred | None = None
+    if ops and isinstance(ops[0], Pred):
+        pred_out = ops.pop(0)
+    preds = [o for o in ops if isinstance(o, Pred)]
+    ops = [o for o in ops if not isinstance(o, Pred)]
+    if len(ops) != 4:
+        raise LiftError(f"LOP3 with {len(ops)} sources: {i}")
+    a, bb, c, lut = ops
+    if not isinstance(lut, Imm):
+        raise LiftError("LOP3 with a non-immediate truth table")
+    t = b.tmp_b32()
+    b.emit(f"lop3.b32 {t}, {b.read_b32(a)}, {b.read_b32(bb)}, {b.read_b32(c)}, {lut.value:#x};")
+    if pred_out is not None and pred_out.num != 7:
+        p = b.tmp_pred()
+        b.emit(f"setp.eq.b32 {p}, {t}, 0;")  # the secondary output is a zero test
+        b.write_pred(pred_out, p)
+    if preds and any(p.num != 7 for p in preds):
+        raise LiftError("LOP3 with a predicate source")
+    b.write_b32(dst, t)
+
+
+@handler("SHF")
+def _shf(b: PtxBuilder, i: Instr) -> None:
+    """Funnel shift of the 64-bit pair {hi:lo} by an immediate amount.
+
+    `SHF.L.U32 d, lo, n, hi` takes the low half of ({hi,lo} << n);
+    `.HI` takes the high half; `.R` shifts right, with `.S32` making it arithmetic.
+    Only immediate shift amounts are implemented: for a variable amount the `.CLAMP` and
+    `.WRAP` behaviours at n >= 32 differ and are not established empirically here.
+    """
+    _check_mods(i, {"L", "R", "U32", "S32", "U64", "S64", "HI", "LO", "CLAMP", "WRAP"})
+    ops = _drop_trailing_preds(i)
+    if len(ops) != 4:
+        raise LiftError(f"SHF with {len(ops)} operands")
+    dst, lo, amount, hi = ops
+    if not isinstance(amount, Imm):
+        raise LiftError("SHF with a non-immediate shift amount")
+    n = int(amount.value) & 0xFF
+    if n >= 32:
+        raise LiftError(f"SHF by {n} (>= 32: clamp/wrap behaviour not established)")
+    right = i.mod("R")
+    arithmetic = i.mod("S32", "S64")
+    take_high = i.mod("HI")
+    lo_v, hi_v = b.read_b32(lo), b.read_b32(hi)
+    v = b.tmp_b64()
+    b.emit(f"mov.b64 {v}, {{{lo_v}, {hi_v}}};")
+    shifted = b.tmp_b64()
+    if right:
+        b.emit(f"shr.{'s64' if arithmetic else 'u64'} {shifted}, {v}, {n};")
+    else:
+        b.emit(f"shl.b64 {shifted}, {v}, {n};")
+    rlo, rhi = b.tmp_b32(), b.tmp_b32()
+    b.emit(f"mov.b64 {{{rlo}, {rhi}}}, {shifted};")
+    b.write_b32(dst, rhi if take_high else rlo)
+
+
+@handler("LEA")
+def _lea(b: PtxBuilder, i: Instr) -> None:
+    """Shift-add address arithmetic: d = (a << n) + c, or the high half with `.HI`."""
+    _check_mods(i, {"HI", "SX32", "X", "U32"})
+    ops = list(i.operands)
+    dst = ops.pop(0)
+    carry_out: Pred | None = None
+    if ops and isinstance(ops[0], Pred):
+        carry_out = ops.pop(0)
+    carry_in: Pred | None = None
+    if ops and isinstance(ops[-1], Pred):
+        carry_in = ops.pop()
+    if i.mod("HI"):
+        # LEA.HI d, a, c, hi_of_a, n : d = c + (({hi_of_a, a}) >> (32 - n))
+        if len(ops) != 4:
+            raise LiftError(f"LEA.HI with {len(ops)} sources: {i}")
+        a, c, ahi, shift = ops
+        if not isinstance(shift, Imm):
+            raise LiftError("LEA.HI with a non-immediate shift")
+        n = int(shift.value) & 0x1F
+        lo_v = b.read_b32(a)
+        hi_v = b.read_b32(ahi)
+        if i.mod("SX32"):
+            # the pair is a sign-extension of a; build it explicitly
+            wide = b.tmp_b64()
+            b.emit(f"cvt.s64.s32 {wide}, {lo_v};")
+        else:
+            wide = b.tmp_b64()
+            b.emit(f"mov.b64 {wide}, {{{lo_v}, {hi_v}}};")
+        sh = b.tmp_b64()
+        b.emit(f"shr.{'s64' if i.mod('SX32') else 'u64'} {sh}, {wide}, {32 - n};")
+        slo, shi = b.tmp_b32(), b.tmp_b32()
+        b.emit(f"mov.b64 {{{slo}, {shi}}}, {sh};")
+        res = b.tmp_b32()
+        b.emit(f"add.s32 {res}, {slo}, {b.read_b32(c)};")
+        if carry_in is not None:
+            t = b.tmp_b32()
+            b.emit(f"selp.b32 {t}, 1, 0, {b.read_pred(carry_in)};")
+            t2 = b.tmp_b32()
+            b.emit(f"add.s32 {t2}, {res}, {t};")
+            res = t2
+        if carry_out is not None and carry_out.num != 7:
+            raise LiftError("LEA.HI with a carry-out predicate")
+        b.write_b32(dst, res)
+        return
+    if len(ops) != 3:
+        raise LiftError(f"LEA with {len(ops)} sources: {i}")
+    a, c, shift = ops
+    if not isinstance(shift, Imm):
+        raise LiftError("LEA with a non-immediate shift")
+    n = int(shift.value) & 0x1F
+    av = b.read_b32(a)
+    wide = b.tmp_b64()
+    b.emit(f"cvt.u64.u32 {wide}, {av};")
+    sh = b.tmp_b64()
+    b.emit(f"shl.b64 {sh}, {wide}, {n};")
+    slo, shi = b.tmp_b32(), b.tmp_b32()
+    b.emit(f"mov.b64 {{{slo}, {shi}}}, {sh};")
+    total = b.tmp_b64()
+    cw = b.tmp_b64()
+    b.emit(f"cvt.u64.u32 {cw}, {b.read_b32(c)};")
+    slow = b.tmp_b64()
+    b.emit(f"cvt.u64.u32 {slow}, {slo};")
+    b.emit(f"add.s64 {total}, {slow}, {cw};")
+    if carry_in is not None:
+        ci = b.tmp_b64()
+        b.emit(f"selp.u64 {ci}, 1, 0, {b.read_pred(carry_in)};")
+        t = b.tmp_b64()
+        b.emit(f"add.s64 {t}, {total}, {ci};")
+        total = t
+    tlo, thi = b.tmp_b32(), b.tmp_b32()
+    b.emit(f"mov.b64 {{{tlo}, {thi}}}, {total};")
+    if carry_out is not None and carry_out.num != 7:
+        p = b.tmp_pred()
+        b.emit(f"setp.ne.u32 {p}, {thi}, 0;")
+        b.write_pred(carry_out, p)
+    b.write_b32(dst, tlo)
+
+
+@handler("PLOP3")
+def _plop3(b: PtxBuilder, i: Instr) -> None:
+    """Three-input boolean function on predicates, selected by truth tables.
+
+    Spelled "PLOP3.LUT Pd, Pd2, Pa, Pb, Pc, lut1, lut2". The index into a table is
+    (Pa << 2) | (Pb << 1) | Pc, matching LOP3's bit numbering. ptxas also uses it to
+    materialise a constant predicate, as in "PLOP3.LUT P0, PT, PT, PT, PT, 0x80, 0x0"
+    where table 0x80 has only index 7 set, so P0 becomes true.
+    """
+    _check_mods(i, {"LUT"})
+    ops = list(i.operands)
+    preds = [o for o in ops if isinstance(o, Pred)]
+    luts = [o for o in ops if isinstance(o, Imm)]
+    if len(preds) < 5 or not luts:
+        raise LiftError(f"PLOP3 operand shape not recognised: {i}")
+    outs, srcs = preds[:len(preds) - 3], preds[-3:]
+    tables = [int(x.value) & 0xFF for x in luts]
+    src_vals = [b.read_pred(s) for s in srcs]
+    # materialise the three sources as 0/1 integers, build the index, then select the table bit
+    ints = []
+    for v in src_vals:
+        t32 = b.tmp_b32()
+        b.emit(f"selp.b32 {t32}, 1, 0, {v};")
+        ints.append(t32)
+    idx = b.tmp_b32()
+    sh = b.tmp_b32()
+    b.emit(f"shl.b32 {sh}, {ints[0]}, 2;")
+    tmp = b.tmp_b32()
+    b.emit(f"shl.b32 {tmp}, {ints[1]}, 1;")
+    b.emit(f"or.b32 {idx}, {sh}, {tmp};")
+    idx2 = b.tmp_b32()
+    b.emit(f"or.b32 {idx2}, {idx}, {ints[2]};")
+    for out, table in zip(outs, tables):
+        if out.num == 7:
+            continue
+        shifted = b.tmp_b32()
+        b.emit(f"shr.u32 {shifted}, {table:#x}, {idx2};")
+        bit = b.tmp_b32()
+        b.emit(f"and.b32 {bit}, {shifted}, 1;")
+        p = b.tmp_pred()
+        b.emit(f"setp.ne.u32 {p}, {bit}, 0;")
+        b.write_pred(out, p)
+
+
+@handler("ISETP")
+def _isetp(b: PtxBuilder, i: Instr) -> None:
+    """Pd = (a cmp b) <combine> Pc, and the secondary output Pu = !(a cmp b) <combine> Pc."""
+    cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge"}
+    combines = {"AND": "and", "OR": "or", "XOR": "xor"}
+    _check_mods(i, set(cmps) | set(combines) | {"U32", "AND", "EX"})
+    if i.mod("EX"):
+        raise LiftError("ISETP.EX (extended/64-bit compare chain) is not modelled")
+    cmp = next((cmps[m] for m in i.mods if m in cmps), None)
+    comb = next((combines[m] for m in i.mods if m in combines), None)
+    if cmp is None or comb is None:
+        raise LiftError(f"ISETP without a comparison or combine: {i.key}")
+    sfx = "u32" if i.mod("U32") else "s32"
+    ops = list(i.operands)
+    dst = ops.pop(0)
+    sec = ops.pop(0) if ops and isinstance(ops[0], Pred) else None
+    if len(ops) < 3:
+        raise LiftError(f"ISETP with {len(ops)} remaining operands: {i}")
+    a, bb, pc = ops[0], ops[1], ops[2]
+    if not isinstance(pc, Pred):
+        raise LiftError("ISETP without a combining predicate")
+    base = b.tmp_pred()
+    b.emit(f"setp.{cmp}.{sfx} {base}, {b.read_b32(a)}, {b.read_b32(bb)};")
+    pcv = b.read_pred(pc)
+    if isinstance(dst, Pred) and dst.num != 7:
+        r = b.tmp_pred()
+        b.emit(f"{comb}.pred {r}, {base}, {pcv};")
+        b.write_pred(dst, r)
+    if sec is not None and sec.num != 7:
+        nb = b.tmp_pred()
+        b.emit(f"not.pred {nb}, {base};")
+        r2 = b.tmp_pred()
+        b.emit(f"{comb}.pred {r2}, {nb}, {pcv};")
+        b.write_pred(sec, r2)
+
+
+# -- fp32 -----------------------------------------------------------------------------------
+
+@handler("FADD")
+def _fadd(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT"})
+    _fp_round_guard(i)
+    ops = _drop_trailing_preds(i)
+    dst, a, c = ops[0], ops[1], ops[2]
+    t = b.tmp_f32()
+    b.emit(f"add.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
+    b.write_b32(dst, t)
+
+
+@handler("FMUL")
+def _fmul(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT"})
+    _fp_round_guard(i)
+    ops = _drop_trailing_preds(i)
+    dst, a, c = ops[0], ops[1], ops[2]
+    t = b.tmp_f32()
+    b.emit(f"mul.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
+    b.write_b32(dst, t)
+
+
+@handler("FFMA")
+def _ffma(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT"})
+    _fp_round_guard(i)
+    ops = _drop_trailing_preds(i)
+    dst, a, m, c = ops[0], ops[1], ops[2], ops[3]
+    t = b.tmp_f32()
+    b.emit(f"fma.rn.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(m)}, {b.read_f32(c)};")
+    b.write_b32(dst, t)
+
+
+@handler("FMNMX")
+def _fmnmx(b: PtxBuilder, i: Instr) -> None:
+    """Combined min/max: the predicate selects min when true."""
+    _check_mods(i, {"FTZ"})
+    ops = list(i.operands)
+    dst, a, c, p = ops[0], ops[1], ops[2], ops[3]
+    if not isinstance(p, Pred):
+        raise LiftError("FMNMX without a selector predicate")
+    av, cv = b.read_f32(a), b.read_f32(c)
+    mn, mx = b.tmp_f32(), b.tmp_f32()
+    b.emit(f"min.f32{_ftz(i)} {mn}, {av}, {cv};")
+    b.emit(f"max.f32{_ftz(i)} {mx}, {av}, {cv};")
+    t = b.tmp_f32()
+    b.emit(f"selp.f32 {t}, {mn}, {mx}, {b.read_pred(p)};")
+    b.write_b32(dst, t)
+
+
+@handler("IMNMX")
+def _imnmx(b: PtxBuilder, i: Instr) -> None:
+    """Combined integer min/max; the selector predicate picks the minimum when true."""
+    _check_mods(i, {"U32", "S32"})
+    ops = list(i.operands)
+    dst, a, c = ops[0], ops[1], ops[2]
+    p = next((o for o in ops[3:] if isinstance(o, Pred)), None)
+    if p is None:
+        raise LiftError("IMNMX without a selector predicate")
+    sfx = "u32" if i.mod("U32") else "s32"
+    av, cv = b.read_b32(a), b.read_b32(c)
+    mn, mx = b.tmp_b32(), b.tmp_b32()
+    b.emit(f"min.{sfx} {mn}, {av}, {cv};")
+    b.emit(f"max.{sfx} {mx}, {av}, {cv};")
+    t = b.tmp_b32()
+    b.emit(f"selp.b32 {t}, {mn}, {mx}, {b.read_pred(p)};")
+    b.write_b32(dst, t)
+
+
+@handler("FSETP")
+def _fsetp(b: PtxBuilder, i: Instr) -> None:
+    cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge",
+            "EQU": "equ", "NEU": "neu", "LTU": "ltu", "LEU": "leu", "GTU": "gtu",
+            "GEU": "geu", "NUM": "num", "NAN": "nan"}
+    combines = {"AND": "and", "OR": "or", "XOR": "xor"}
+    _check_mods(i, set(cmps) | set(combines) | {"FTZ"})
+    cmp = next((cmps[m] for m in i.mods if m in cmps), None)
+    comb = next((combines[m] for m in i.mods if m in combines), None)
+    if cmp is None or comb is None:
+        raise LiftError(f"FSETP without a comparison or combine: {i.key}")
+    ops = list(i.operands)
+    dst = ops.pop(0)
+    sec = ops.pop(0) if ops and isinstance(ops[0], Pred) else None
+    a, bb, pc = ops[0], ops[1], ops[2]
+    if not isinstance(pc, Pred):
+        raise LiftError("FSETP without a combining predicate")
+    base = b.tmp_pred()
+    b.emit(f"setp.{cmp}.f32{_ftz(i)} {base}, {b.read_f32(a)}, {b.read_f32(bb)};")
+    pcv = b.read_pred(pc)
+    if isinstance(dst, Pred) and dst.num != 7:
+        r = b.tmp_pred()
+        b.emit(f"{comb}.pred {r}, {base}, {pcv};")
+        b.write_pred(dst, r)
+    if sec is not None and sec.num != 7:
+        nb = b.tmp_pred()
+        b.emit(f"not.pred {nb}, {base};")
+        r2 = b.tmp_pred()
+        b.emit(f"{comb}.pred {r2}, {nb}, {pcv};")
+        b.write_pred(sec, r2)
+
+
+MUFU_OPS = {"RCP": "rcp.approx.f32", "RSQ": "rsqrt.approx.f32", "EX2": "ex2.approx.f32",
+            "LG2": "lg2.approx.f32", "SIN": "sin.approx.f32", "COS": "cos.approx.f32",
+            "SQRT": "sqrt.approx.f32", "RCP64H": None, "RSQ64H": None, "TANH": "tanh.approx.f32"}
+
+
+@handler("MUFU")
+def _mufu(b: PtxBuilder, i: Instr) -> None:
+    """Multi-function unit: the hardware's approximate transcendentals.
+
+    These map to PTX `.approx` forms, which are defined to be the same hardware operation, so
+    the result is bit-identical on NVIDIA. On a different GPU the approximation differs; that is
+    a documented numerical limitation, not a translation error.
+    """
+    _check_mods(i, set(MUFU_OPS) | {"FTZ"})
+    fn = next((MUFU_OPS[m] for m in i.mods if m in MUFU_OPS), None)
+    if fn is None:
+        raise LiftError(f"MUFU variant {i.key} is not modelled")
+    b.notes.append(f"{i.key}: approximate hardware function, bit-exactness is device-specific")
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    t = b.tmp_f32()
+    b.emit(f"{fn} {t}, {b.read_f32(a)};")
+    b.write_b32(dst, t)
+
+
+def _ftz(i: Instr) -> str:
+    return ".ftz" if i.mod("FTZ") else ""
+
+
+def _fp_round_guard(i: Instr) -> None:
+    for m in ("RP", "RM", "RZ"):
+        if i.mod(m):
+            raise LiftError(f"{i.op}.{m}: non-default rounding mode is not modelled")
+    if i.mod("SAT"):
+        raise LiftError(f"{i.op}.SAT is not modelled")
+
+
+# -- conversions ----------------------------------------------------------------------------
+
+@handler("I2F", "I2FP")
+def _i2f(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"F32", "F16", "S32", "U32", "S16", "U16", "S8", "U8", "RP", "RM", "RZ"})
+    if i.mod("F16"):
+        raise LiftError("I2F to f16 is not modelled")
+    src_t = "u32" if i.mod("U32") else "s32"
+    for m, t in (("U16", "u16"), ("S16", "s16"), ("U8", "u8"), ("S8", "s8")):
+        if i.mod(m):
+            src_t = t
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    av = b.read_b32(a)
+    if src_t in ("u16", "s16", "u8", "s8"):
+        raise LiftError(f"I2F from {src_t} (sub-word source selection) is not modelled")
+    t = b.tmp_f32()
+    b.emit(f"cvt.rn.f32.{src_t} {t}, {av};")
+    b.write_b32(dst, t)
+
+
+@handler("F2I", "F2IP")
+def _f2i(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"F32", "S32", "U32", "TRUNC", "FLOOR", "CEIL", "ROUND", "FTZ", "NTZ"})
+    rnd = {"TRUNC": "rzi", "FLOOR": "rmi", "CEIL": "rpi", "ROUND": "rni"}
+    mode = next((rnd[m] for m in i.mods if m in rnd), "rzi")
+    dst_t = "u32" if i.mod("U32") else "s32"
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    t = b.tmp_b32()
+    b.emit(f"cvt.{mode}.{dst_t}.f32{_ftz(i)} {t}, {b.read_f32(a)};")
+    b.write_b32(dst, t)
+
+
+@handler("F2F")
+def _f2f(b: PtxBuilder, i: Instr) -> None:
+    """f32 <-> f16 conversion. The f16 result occupies the low half of the destination."""
+    _check_mods(i, {"F32", "F16", "F64", "FTZ", "RP", "RM", "RZ", "PACK_AB"})
+    if i.mod("F64"):
+        raise LiftError("F2F with f64 is not modelled")
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    mods = [m for m in i.mods if m in ("F32", "F16")]
+    if mods == ["F16", "F32"]:  # F2F.F16.F32: narrow f32 -> f16
+        h = b._fresh("h")
+        b.emit(f"cvt.rn.f16.f32 {h}, {b.read_f32(a)};")
+        t = b.tmp_b32()
+        b.emit(f"cvt.u32.u16 {t}, {h};")
+        b.write_b32(dst, t)
+        return
+    if mods == ["F32", "F16"]:  # F2F.F32.F16: widen f16 -> f32
+        src = b.read_b32(a)
+        h = b._fresh("h")
+        b.emit(f"cvt.u16.u32 {h}, {src};")
+        t = b.tmp_f32()
+        b.emit(f"cvt.f32.f16 {t}, {h};")
+        b.write_b32(dst, t)
+        return
+    raise LiftError(f"F2F form {i.key} is not modelled")
+
+
+# -- memory ---------------------------------------------------------------------------------
+
+LOAD_WIDTHS = {"U8": ("u8", 1), "S8": ("s8", 1), "U16": ("u16", 1), "S16": ("s16", 1),
+               "32": ("u32", 1), "64": ("u32", 2), "128": ("u32", 4)}
+
+
+def _access_width(i: Instr) -> tuple[str, int]:
+    for m in i.mods:
+        if m in LOAD_WIDTHS:
+            return LOAD_WIDTHS[m]
+    return ("u32", 1)
+
+
+@handler("LDG", "LD")
+def _ldg(b: PtxBuilder, i: Instr) -> None:
+    """Load. Emitted as a generic-space `ld`, which is what the SASS address means.
+
+    SASS operates on addresses after ptxas folded `cvta.to.global` away, so the pointer is a
+    generic address. A generic `ld` is therefore the faithful translation and is valid whatever
+    window the address falls in, where `ld.global` would be undefined outside the global window.
+    """
+    _check_mods(i, set(LOAD_WIDTHS) | {"U", "ZD"})
+    if i.mod("ZD"):
+        raise LiftError("LDG.ZD (zero-detect predicate output) is not modelled")
+    ops = _drop_trailing_preds(i)
+    dst, mem = ops[0], ops[1]
+    if not isinstance(mem, Mem):
+        raise LiftError(f"{i.op} from {mem!r}")
+    ptx_t, words = _access_width(i)
+    addr = b.address(mem)
+    if words == 1:
+        t = b.tmp_b32()
+        if ptx_t in ("u8", "s8", "u16", "s16"):
+            b.emit(f"ld.{ptx_t} {t}, [{addr}];")  # PTX widens sub-word loads to the reg size
+        else:
+            b.emit(f"ld.u32 {t}, [{addr}];")
+        b.write_b32(dst, t)
+        return
+    if not isinstance(dst, Reg):
+        raise LiftError("wide load into a non-register")
+    regs = [b.reg(dst.num + k) for k in range(words)]
+    b.emit(f"ld.v{words}.u32 {{{', '.join(regs)}}}, [{addr}];")
+
+
+@handler("STG", "ST")
+def _stg(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, set(LOAD_WIDTHS) | {"U"})
+    ops = _drop_trailing_preds(i)
+    mem, src = ops[0], ops[1]
+    if not isinstance(mem, Mem):
+        raise LiftError(f"{i.op} to {mem!r}")
+    ptx_t, words = _access_width(i)
+    addr = b.address(mem)
+    if words == 1:
+        val = b.read_b32(src)
+        st_t = {"u8": "u8", "s8": "u8", "u16": "u16", "s16": "u16"}.get(ptx_t, "u32")
+        if st_t != "u32":
+            t = b._fresh("h" if st_t == "u16" else "c")
+            b.emit(f"cvt.u{st_t[1:]}.u32 {t}, {val};")
+            b.emit(f"st.{st_t} [{addr}], {t};")
+        else:
+            b.emit(f"st.u32 [{addr}], {val};")
+        return
+    if not isinstance(src, Reg):
+        raise LiftError("wide store from a non-register")
+    regs = [b.reg(src.num + k) for k in range(words)]
+    b.emit(f"st.v{words}.u32 [{addr}], {{{', '.join(regs)}}};")
+
+
+# -- warp communication ---------------------------------------------------------------------
+
+@handler("SHFL")
+def _shfl(b: PtxBuilder, i: Instr) -> None:
+    """Warp shuffle. SASS has no membermask operand; the full warp is assumed active."""
+    modes = {"IDX": "idx", "UP": "up", "DOWN": "down", "BFLY": "bfly"}
+    _check_mods(i, set(modes))
+    mode = next((modes[m] for m in i.mods if m in modes), None)
+    if mode is None:
+        raise LiftError(f"SHFL without a mode: {i.key}")
+    ops = list(i.operands)
+    # SASS spells this "SHFL.BFLY Pout, Rdst, Rval, delta, bound": the predicate comes first.
+    out_pred = ops.pop(0) if ops and isinstance(ops[0], Pred) else None
+    dst = ops.pop(0)
+    if len(ops) < 3:
+        raise LiftError(f"SHFL with {len(ops)} sources: {i}")
+    val, delta, bound = ops[0], ops[1], ops[2]
+    t = b.tmp_b32()
+    p = b.tmp_pred()
+    b.emit(f"shfl.sync.{mode}.b32 {t}|{p}, {b.read_b32(val)}, {b.read_b32(delta)}, "
+           f"{b.read_b32(bound)}, 0xffffffff;")
+    b.notes.append("SHFL: lifted with a full 0xffffffff member mask (SASS carries no mask)")
+    if out_pred is not None and out_pred.num != 7:
+        b.write_pred(out_pred, p)
+    b.write_b32(dst, t)
+
+
+@handler("VOTEU", "VOTE")
+def _vote(b: PtxBuilder, i: Instr) -> None:
+    raise LiftError(f"{i.op} (warp vote) is not modelled")
+
+
+# -- control flow ---------------------------------------------------------------------------
+
+@handler("EXIT")
+def _exit(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, set())
+    if i.pred is not None and not i.pred.is_true:
+        if i.pred.num == 7 and i.pred.negated:
+            return
+        b.emit(f"@{b.read_pred(i.pred)} bra {EXIT_LABEL};")
+    else:
+        b.emit(f"bra {EXIT_LABEL};")
+
+
+@handler("BRA")
+def _bra(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"U", "DIV", "CONV"})
+    if i.mod("DIV", "CONV"):
+        raise LiftError(f"{i.key} (divergent/convergent branch form) is not modelled")
+    targets = [o for o in i.operands if hasattr(o, "name") and str(type(o).__name__) == "Label"]
+    if len(targets) != 1:
+        raise LiftError(f"BRA with {len(targets)} label operands: {i}")
+    label = b.label_name(targets[0].name)
+    if i.pred is not None and not i.pred.is_true:
+        if i.pred.num == 7 and i.pred.negated:
+            return
+        b.emit(f"@{b.read_pred(i.pred)} bra {label};")
+    else:
+        b.emit(f"bra {label};")
+
+
+@handler("NOP")
+def _nop(b: PtxBuilder, i: Instr) -> None:
+    return
+
+
+@handler("BSSY", "BSYNC", "WARPSYNC", "YIELD")
+def _reconverge(b: PtxBuilder, i: Instr) -> None:
+    """Convergence-barrier bookkeeping.
+
+    BSSY/BSYNC manage the hardware reconvergence stack that ptxas inserts to re-unify divergent
+    warps. PTX has no equivalent: divergence and reconvergence are implicit in its control flow,
+    and the consuming compiler (ZLUDA's LLVM AMDGPU backend here) re-derives them from the CFG.
+    Dropping them is therefore correct for reducible control flow, which is what ptxas produces
+    from structured CUDA. It would NOT be correct for a kernel whose warp-level algorithm depends
+    on a specific reconvergence point, so the drop is recorded.
+    """
+    b.notes.append(f"{i.op}: convergence barrier dropped (reconvergence is implicit in PTX)")
+
+
+@handler("BAR", "BARRIER", "MEMBAR")
+def _barrier(b: PtxBuilder, i: Instr) -> None:
+    if i.op in ("BAR", "BARRIER"):
+        b.emit("bar.sync 0;")
+        return
+    b.emit("membar.gl;")
+
+
+# The uniform datapath duplicates the vector instructions on uniform registers (UR*). The
+# operations are the same; only the register file differs, and the operand readers already
+# handle both. Validation covers these through kernels where ptxas uses the uniform path.
+UNIFORM_ALIASES = {
+    "UMOV": "MOV", "UIADD3": "IADD3", "UIMAD": "IMAD", "ULOP3": "LOP3", "USHF": "SHF",
+    "UPRMT": "PRMT", "UISETP": "ISETP", "USEL": "SEL", "ULEA": "LEA", "UIMNMX": "IMNMX",
+    "UF2FP": "F2FP", "UFLO": "FLO", "UPOPC": "POPC", "UCLEA": "LEA", "UPLOP3": "PLOP3",
+}
+for _u, _v in UNIFORM_ALIASES.items():
+    if _v in HANDLERS:
+        HANDLERS[_u] = HANDLERS[_v]
+
+
+def lift_instruction(b: PtxBuilder, i: Instr) -> None:
+    """Translate one instruction, honouring any instruction-level predicate."""
+    h = HANDLERS.get(i.op)
+    if h is None:
+        raise LiftError(f"opcode {i.op} (in {i}) is not implemented")
+    # Branch-like handlers consume their own predicate; everything else gets a guard.
+    if i.op in ("EXIT", "BRA"):
+        h(b, i)
+        return
+    skip = _predicated(b, i)
+    if skip == "DEAD":
+        return
+    h(b, i)
+    _end_predicate(b, skip)
+
+
+def implemented_opcodes() -> list[str]:
+    return sorted(HANDLERS)

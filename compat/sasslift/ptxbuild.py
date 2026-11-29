@@ -1,0 +1,331 @@
+"""PTX emission helpers: an untyped register file with typed views.
+
+The central design decision of this lifter. SASS registers are untyped 32-bit slots; the same
+R5 may hold an integer, a float, half of a 64-bit address or a packed f16x2 at different points.
+Lifting to a typed IR (LLVM, as NVLift and CuLifter do) therefore needs register type recovery,
+which CuLifter solves with constraint propagation and conflict detection.
+
+PTX does not need that, because PTX instructions carry their own type while `.b32` registers do
+not. So every SASS register becomes one PTX `.b32` register held for the whole kernel, and each
+instruction creates short-lived typed temporaries around it:
+
+    FFMA R9, R2, c[0x0][0x17c], R5
+        mov.b32  %f1, %r2;          // bit-reinterpret, free
+        mov.b32  %f2, %rp7;
+        mov.b32  %f3, %r5;
+        fma.rn.f32 %f4, %f1, %f2, %f3;
+        mov.b32  %r9, %f4;          // bit-reinterpret back
+
+`mov.b32` between a `.b32` and a `.f32` register is a bit copy, so the round trip is exact and
+costs nothing after the backend's copy propagation. 64-bit values use PTX's register-pair moves
+(`mov.b64 %rd1, {%r2,%r3}`), which is exactly how SASS names an aligned pair as `R2.64`.
+
+Constant-bank reads resolve through the parameter layout taken from the cubin's own `.nv.info`
+(toolchain.ParamLayout), so no parameter offset is hardcoded per architecture.
+"""
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+
+from sassir import Const, Imm, Mem, Pred, Reg, SReg, UReg
+from toolchain import ParamLayout
+
+# Constant bank 0 slots that are not kernel parameters. Offsets are stable across sm_7x/8x.
+BANK0_SPECIAL = {
+    0x00: "%ntid.x", 0x04: "%ntid.y", 0x08: "%ntid.z",
+    0x0C: "%nctaid.x", 0x10: "%nctaid.y", 0x14: "%nctaid.z",
+}
+# Slots whose value no lifted kernel needs: the local stack pointer initialiser and the global
+# memory descriptor ptxas materialises into UR4. Reading them yields zero, which is correct for
+# kernels that use no local memory and no descriptor-form addressing (both are rejected in lift).
+BANK0_ZERO = {0x28, 0x118, 0x11C}
+
+SREG_MAP = {
+    "SR_TID.X": "%tid.x", "SR_TID.Y": "%tid.y", "SR_TID.Z": "%tid.z",
+    "SR_CTAID.X": "%ctaid.x", "SR_CTAID.Y": "%ctaid.y", "SR_CTAID.Z": "%ctaid.z",
+    "SR_LANEID": "%laneid", "SR_WARPID": "%warpid", "SR_NTID.X": "%ntid.x",
+    "SR_NTID.Y": "%ntid.y", "SR_NTID.Z": "%ntid.z", "SR_EQMASK": "%lanemask_eq",
+    "SR_LTMASK": "%lanemask_lt", "SR_LEMASK": "%lanemask_le", "SR_GTMASK": "%lanemask_gt",
+    "SR_GEMASK": "%lanemask_ge", "SR_SMID": "%smid", "SR_VIRTID": "%nsmid",
+}
+
+
+class LiftError(NotImplementedError):
+    """An instruction or operand form the lifter does not implement.
+
+    Raised rather than guessed: a wrong guess about undocumented SASS semantics produces a kernel
+    that silently computes the wrong answer, which is worse than a refusal to translate.
+    """
+
+
+def f32_literal(value: float) -> str:
+    """PTX hexadecimal float literal, so the bit pattern survives exactly."""
+    return "0f%08X" % struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def f16x2_split(bits: int) -> tuple[int, int]:
+    return bits & 0xFFFF, (bits >> 16) & 0xFFFF
+
+
+@dataclass
+class PtxBuilder:
+    kernel: str
+    layout: ParamLayout
+    body: list[str] = field(default_factory=list)
+    _counts: dict[str, int] = field(default_factory=dict)
+    used_regs: set[int] = field(default_factory=set)
+    used_upairs: set[int] = field(default_factory=set)
+    used_preds: set[int] = field(default_factory=set)
+    param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
+    notes: list[str] = field(default_factory=list)
+
+    # -- naming ---------------------------------------------------------------------------
+    def _fresh(self, kind: str) -> str:
+        n = self._counts.get(kind, 0)
+        self._counts[kind] = n + 1
+        return f"%{kind}{n}"
+
+    def tmp_f32(self) -> str:
+        return self._fresh("f")
+
+    def tmp_f64(self) -> str:
+        return self._fresh("fd")
+
+    def tmp_b32(self) -> str:
+        return self._fresh("t")
+
+    def tmp_b64(self) -> str:
+        return self._fresh("rd")
+
+    def tmp_pred(self) -> str:
+        return self._fresh("q")
+
+    def fresh_label(self, stem: str = "skip") -> str:
+        n = self._counts.get("$lbl", 0)
+        self._counts["$lbl"] = n + 1
+        return f"$L_{stem}_{n}"
+
+    def emit(self, line: str) -> None:
+        self.body.append("\t" + line)
+
+    def comment(self, text: str) -> None:
+        self.body.append("\t// " + text)
+
+    def label(self, name: str) -> None:
+        self.body.append(name.replace(".", "L_") + ":")
+
+    def label_name(self, name: str) -> str:
+        return name.replace(".", "L_")
+
+    # -- register file --------------------------------------------------------------------
+    def reg(self, num: int) -> str:
+        self.used_regs.add(num)
+        return f"%r{num}"
+
+    def ureg(self, num: int) -> str:
+        self.used_upairs.add(num)
+        return f"%ur{num}"
+
+    def predicate(self, num: int) -> str:
+        self.used_preds.add(num)
+        return f"%p{num}"
+
+    # -- reads ----------------------------------------------------------------------------
+    def read_b32(self, op) -> str:
+        """A 32-bit value as a PTX operand usable where a .b32/.u32/.s32 source is expected."""
+        if isinstance(op, Reg):
+            if op.is_zero:
+                base = "0"
+            else:
+                base = self.reg(op.num)
+            if op.invert:
+                t = self.tmp_b32()
+                self.emit(f"not.b32 {t}, {base};")
+                base = t
+            if op.neg:
+                t = self.tmp_b32()
+                self.emit(f"neg.s32 {t}, {base};")
+                base = t
+            if op.absolute:
+                t = self.tmp_b32()
+                self.emit(f"abs.s32 {t}, {base};")
+                base = t
+            return base
+        if isinstance(op, UReg):
+            if op.is_zero:
+                return "0"
+            base = self.ureg(op.num)
+            if op.neg:
+                t = self.tmp_b32()
+                self.emit(f"neg.s32 {t}, {base};")
+                base = t
+            return base
+        if isinstance(op, Imm):
+            if op.is_float:
+                return f32_literal(op.value)
+            return str(op.value & 0xFFFFFFFF if op.value >= 0 else op.value)
+        if isinstance(op, Const):
+            base = self._read_const32(op)
+            if op.neg:
+                t = self.tmp_b32()
+                self.emit(f"neg.s32 {t}, {base};")
+                base = t
+            return base
+        if isinstance(op, SReg):
+            name = SREG_MAP.get(op.name)
+            if name is None:
+                raise LiftError(f"special register {op.name}")
+            t = self.tmp_b32()
+            self.emit(f"mov.u32 {t}, {name};")
+            return t
+        raise LiftError(f"32-bit read of {op!r}")
+
+    def _read_const32(self, op: Const) -> str:
+        if op.bank != 0:
+            raise LiftError(f"constant bank {op.bank:#x} (only bank 0 is modelled)")
+        off = op.offset
+        if off in BANK0_SPECIAL:
+            t = self.tmp_b32()
+            self.emit(f"mov.u32 {t}, {BANK0_SPECIAL[off]};")
+            return t
+        if off in BANK0_ZERO:
+            return "0"
+        base = self.layout.cbank_base
+        if base and base <= off < base + max(self.layout.total_size, 0) + 4:
+            chunk = self.param_chunks.get(off)
+            if chunk is None:
+                raise LiftError(f"parameter read at c[0x0][{off:#x}] is not 4-byte aligned "
+                                "within the parameter block")
+            return chunk
+        raise LiftError(f"constant bank read c[0x0][{off:#x}] outside the parameter block")
+
+    def read_f32(self, op) -> str:
+        """A 32-bit value viewed as .f32, applying float negate/abs modifiers."""
+        if isinstance(op, Imm) and op.is_float:
+            return f32_literal(op.value)
+        if isinstance(op, Imm):
+            return f32_literal(struct.unpack("<f", struct.pack("<I", op.value & 0xFFFFFFFF))[0])
+        plain = _strip_float_mods(op)
+        bits = self.read_b32(plain)
+        f = self.tmp_f32()
+        self.emit(f"mov.b32 {f}, {bits};")
+        neg = getattr(op, "neg", False)
+        absolute = getattr(op, "absolute", False)
+        if absolute:
+            t = self.tmp_f32()
+            self.emit(f"abs.f32 {t}, {f};")
+            f = t
+        if neg:
+            t = self.tmp_f32()
+            self.emit(f"neg.f32 {t}, {f};")
+            f = t
+        return f
+
+    def read_b64(self, op) -> str:
+        """A 64-bit value: an aligned SASS register pair, a uniform pair or 8 bytes of params."""
+        rd = self.tmp_b64()
+        if isinstance(op, Reg):
+            if op.is_zero:
+                self.emit(f"mov.u64 {rd}, 0;")
+                return rd
+            lo, hi = self.reg(op.num), self.reg(op.num + 1)
+            self.emit(f"mov.b64 {rd}, {{{lo}, {hi}}};")
+            return rd
+        if isinstance(op, UReg):
+            if op.is_zero:
+                self.emit(f"mov.u64 {rd}, 0;")
+                return rd
+            lo, hi = self.ureg(op.num), self.ureg(op.num + 1)
+            self.emit(f"mov.b64 {rd}, {{{lo}, {hi}}};")
+            return rd
+        if isinstance(op, Const):
+            if op.offset in BANK0_ZERO:
+                self.emit(f"mov.u64 {rd}, 0;")
+                return rd
+            lo = self._read_const32(Const(op.bank, op.offset))
+            hi = self._read_const32(Const(op.bank, op.offset + 4))
+            self.emit(f"mov.b64 {rd}, {{{lo}, {hi}}};")
+            return rd
+        if isinstance(op, Imm):
+            self.emit(f"mov.u64 {rd}, {op.value};")
+            return rd
+        raise LiftError(f"64-bit read of {op!r}")
+
+    def read_pred(self, op: Pred) -> str:
+        if op.num == 7:  # PT / !PT
+            p = self.tmp_pred()
+            self.emit(f"setp.eq.u32 {p}, {0 if op.negated else 1}, 1;")
+            return p
+        base = self.predicate(op.num)
+        if op.negated:
+            p = self.tmp_pred()
+            self.emit(f"not.pred {p}, {base};")
+            return p
+        return base
+
+    # -- writes ---------------------------------------------------------------------------
+    def write_b32(self, dst, src: str) -> None:
+        if not isinstance(dst, (Reg, UReg)):
+            raise LiftError(f"32-bit write to {dst!r}")
+        if isinstance(dst, Reg):
+            if dst.is_zero:
+                return  # writes to RZ are discarded
+            self.emit(f"mov.b32 {self.reg(dst.num)}, {src};")
+        else:
+            if dst.is_zero:
+                return
+            self.emit(f"mov.b32 {self.ureg(dst.num)}, {src};")
+
+    def write_b64(self, dst, src_rd: str) -> None:
+        """Split a 64-bit value back into the aligned register pair SASS names."""
+        if isinstance(dst, Reg):
+            if dst.is_zero:
+                return
+            lo, hi = self.reg(dst.num), self.reg(dst.num + 1)
+        elif isinstance(dst, UReg):
+            if dst.is_zero:
+                return
+            lo, hi = self.ureg(dst.num), self.ureg(dst.num + 1)
+        else:
+            raise LiftError(f"64-bit write to {dst!r}")
+        self.emit(f"mov.b64 {{{lo}, {hi}}}, {src_rd};")
+
+    def write_pred(self, dst: Pred, src: str) -> None:
+        if dst.num == 7:
+            return  # PT sink
+        self.emit(f"mov.pred {self.predicate(dst.num)}, {src};")
+
+    # -- addresses ------------------------------------------------------------------------
+    def address(self, mem: Mem) -> str:
+        """Flatten a SASS memory operand to one 64-bit PTX address register."""
+        if mem.base is None and mem.ureg is None:
+            rd = self.tmp_b64()
+            self.emit(f"mov.u64 {rd}, {mem.offset};")
+            return rd
+        if mem.base is not None and mem.base.size == 64:
+            addr = self.read_b64(mem.base)
+        elif mem.base is not None:
+            # a 32-bit base is a shared/local-window offset; widen it unsigned
+            lo = self.read_b32(mem.base)
+            addr = self.tmp_b64()
+            self.emit(f"cvt.u64.u32 {addr}, {lo};")
+        else:
+            addr = self.read_b64(mem.ureg)
+        if mem.base is not None and mem.ureg is not None:
+            raise LiftError("descriptor-form addressing [Rx+URy]")
+        if mem.offset:
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {mem.offset};")
+            addr = t
+        return addr
+
+
+def _strip_float_mods(op):
+    if isinstance(op, Reg):
+        return Reg(op.num, op.size, False, False, op.invert)
+    if isinstance(op, Const):
+        return Const(op.bank, op.offset, op.size, False, False)
+    if isinstance(op, UReg):
+        return UReg(op.num, op.size, False)
+    return op

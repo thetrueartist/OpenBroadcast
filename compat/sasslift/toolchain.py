@@ -1,0 +1,278 @@
+"""Public NVIDIA tools used to produce test material for the lifter, and the metadata reader.
+
+Everything here uses NVIDIA's freely redistributable CUDA components, downloaded from NVIDIA's
+own redistributable index at pinned versions and verified by SHA-256:
+
+  * nvrtc     .cu  -> PTX   (compiles OUR OWN kernels; also gives NVIDIA's reference PTX)
+  * ptxas     PTX  -> cubin (produces the SASS we lift)
+  * nvdisasm  cubin -> SASS text
+  * cuobjdump (optional) for cross-checking ELF contents
+
+The lifter itself needs none of them at run time: it consumes SASS text and a parameter layout.
+They exist so the project can generate self-authored test kernels and validate against NVIDIA's
+own PTX for the same source, which is the only available ground truth for SASS semantics.
+
+    python compat/sasslift/toolchain.py --cache <dir>        # fetch and verify
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+REDIST = "https://developer.download.nvidia.com/compute/cuda/redist/"
+# Pinned components: (archive path, sha256, directory name once extracted)
+COMPONENTS = {
+    "nvcc": ("cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.6.85-archive.tar.xz",
+             "840deff234d9bef20d6856439c49881cb4f29423b214f9ecd2fa59b7ac323817",
+             "cuda_nvcc-linux-x86_64-12.6.85-archive"),
+    "nvrtc": ("cuda_nvrtc/linux-x86_64/cuda_nvrtc-linux-x86_64-12.6.85-archive.tar.xz",
+              "a4289ba86f0deeccf4e1d94c58559eae4c8184fcb6eaade8fcab45584e6cf402",
+              "cuda_nvrtc-linux-x86_64-12.6.85-archive"),
+    "nvdisasm": ("cuda_nvdisasm/linux-x86_64/cuda_nvdisasm-linux-x86_64-12.6.77-archive.tar.xz",
+                 "aeae4d2bdeaaa0b9149f1c6f486d40b248e8f4f5f1fccba42de5ab69337f7252",
+                 "cuda_nvdisasm-linux-x86_64-12.6.77-archive"),
+}
+DEFAULT_ARCH = "sm_86"
+
+
+def default_cache() -> Path:
+    env = os.environ.get("SASSLIFT_CACHE")
+    if env:
+        return Path(env)
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sasslift"
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch(cache: Path | None = None, quiet: bool = False) -> Path:
+    """Download and verify the pinned components; returns the cache directory."""
+    cache = Path(cache) if cache else default_cache()
+    cache.mkdir(parents=True, exist_ok=True)
+    for name, (rel, digest, outdir) in COMPONENTS.items():
+        if (cache / outdir).is_dir():
+            continue
+        archive = cache / Path(rel).name
+        if not archive.exists() or _sha256(archive) != digest:
+            if not quiet:
+                print(f"  downloading {name}", flush=True)
+            tmp = archive.with_suffix(archive.suffix + ".part")
+            with urllib.request.urlopen(REDIST + rel, timeout=300) as r, open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            tmp.replace(archive)
+        got = _sha256(archive)
+        if got != digest:
+            raise SystemExit(f"{name}: sha256 mismatch\n  expected {digest}\n  got      {got}")
+        with tarfile.open(archive) as t:
+            t.extractall(cache, filter="data")
+    return cache
+
+
+class Toolchain:
+    """Locates the pinned tools; fetches them on first use unless `fetch_missing` is False."""
+
+    def __init__(self, cache: Path | None = None, fetch_missing: bool = True, quiet: bool = True):
+        self.cache = Path(cache) if cache else default_cache()
+        if fetch_missing:
+            fetch(self.cache, quiet=quiet)
+        self.nvrtc_lib = self.cache / COMPONENTS["nvrtc"][2] / "lib"
+        self.ptxas = self.cache / COMPONENTS["nvcc"][2] / "bin" / "ptxas"
+        self.nvdisasm = self.cache / COMPONENTS["nvdisasm"][2] / "bin" / "nvdisasm"
+        self._nvrtc = None
+
+    def available(self) -> bool:
+        return self.ptxas.exists() and self.nvdisasm.exists() and (self.nvrtc_lib / "libnvrtc.so").exists()
+
+    # -- .cu -> PTX -------------------------------------------------------------------------
+    def _load_nvrtc(self):
+        if self._nvrtc is None:
+            # libnvrtc dlopens libnvrtc-builtins by soname at compile time. Setting LD_LIBRARY_PATH
+            # now is too late (the loader's search path is fixed at process start), so load the
+            # builtins into the global namespace first and dlopen then finds it already resident.
+            for cand in sorted(self.nvrtc_lib.glob("libnvrtc-builtins.so.*")):
+                try:
+                    ctypes.CDLL(str(cand), mode=ctypes.RTLD_GLOBAL)
+                    break
+                except OSError:
+                    continue
+            self._nvrtc = ctypes.CDLL(str(self.nvrtc_lib / "libnvrtc.so"), mode=ctypes.RTLD_GLOBAL)
+        return self._nvrtc
+
+    def compile_cu(self, source: str, arch: str = DEFAULT_ARCH, extra: list[str] | None = None) -> str:
+        """Compile CUDA C++ to PTX with nvrtc. `arch` is an sm_* name (mapped to compute_*)."""
+        n = self._load_nvrtc()
+        prog = ctypes.c_void_p()
+        rc = n.nvrtcCreateProgram(ctypes.byref(prog), source.encode(), b"k.cu", 0, None, None)
+        if rc != 0:
+            raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
+        opts = [f"--gpu-architecture=compute_{arch.removeprefix('sm_')}".encode()]
+        opts += [o.encode() for o in (extra or [])]
+        arr = (ctypes.c_char_p * len(opts))(*opts)
+        rc = n.nvrtcCompileProgram(prog, len(opts), arr)
+        size = ctypes.c_size_t()
+        n.nvrtcGetProgramLogSize(prog, ctypes.byref(size))
+        log = ctypes.create_string_buffer(size.value)
+        n.nvrtcGetProgramLog(prog, log)
+        if rc != 0:
+            raise RuntimeError(f"nvrtc compile failed:\n{log.value.decode(errors='replace')}")
+        n.nvrtcGetPTXSize(prog, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(size.value)
+        n.nvrtcGetPTX(prog, buf)
+        return buf.value.decode()
+
+    # -- PTX -> cubin -> SASS ---------------------------------------------------------------
+    def assemble(self, ptx: str, arch: str = DEFAULT_ARCH, opt: str | None = None) -> bytes:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p, c = Path(d) / "k.ptx", Path(d) / "k.cubin"
+            p.write_text(ptx)
+            cmd = [str(self.ptxas), f"-arch={arch}", "-o", str(c), str(p)]
+            if opt:
+                cmd.append(opt)
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"ptxas failed:\n{r.stderr}")
+            return c.read_bytes()
+
+    def disassemble(self, cubin: bytes) -> str:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d) / "k.cubin"
+            c.write_bytes(cubin)
+            r = subprocess.run([str(self.nvdisasm), "-c", str(c)], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"nvdisasm failed:\n{r.stderr}")
+            return r.stdout
+
+    def cu_to_sass(self, source: str, arch: str = DEFAULT_ARCH) -> tuple[str, str, bytes]:
+        """Returns (nvidia_ptx, sass_text, cubin) for one CUDA source."""
+        ptx = self.compile_cu(source, arch)
+        cubin = self.assemble(ptx, arch)
+        return ptx, self.disassemble(cubin), cubin
+
+
+# -- kernel parameter layout, read from the cubin's own .nv.info ----------------------------
+
+EIFMT_NVAL, EIFMT_BVAL, EIFMT_HVAL, EIFMT_SVAL = 1, 2, 3, 4
+EIATTR_PARAM_CBANK = 0x0A
+EIATTR_CBANK_PARAM_SIZE = 0x19
+EIATTR_KPARAM_INFO = 0x17
+
+
+@dataclass
+class Param:
+    ordinal: int
+    offset: int  # byte offset within the parameter block
+    size: int
+
+
+@dataclass
+class ParamLayout:
+    """Where a kernel's parameters live in constant bank 0."""
+    cbank_base: int = 0  # byte offset in c[0x0][] where the parameter block starts
+    total_size: int = 0
+    params: list[Param] = field(default_factory=list)
+
+    def sorted_params(self) -> list[Param]:
+        return sorted(self.params, key=lambda p: p.ordinal)
+
+
+def _sections(elf: bytes) -> dict[str, bytes]:
+    if elf[:4] != b"\x7fELF" or elf[4] != 2:
+        raise ValueError("not a 64-bit ELF")
+    shoff = struct.unpack_from("<Q", elf, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x3A)
+
+    def sh(i):
+        return struct.unpack_from("<IIQQQQIIQQ", elf, shoff + i * shentsize)
+
+    stroff = sh(shstrndx)[4]
+    out = {}
+    for i in range(shnum):
+        name_off, _type, _flags, _addr, off, size = sh(i)[:6]
+        end = elf.index(b"\0", stroff + name_off)
+        name = elf[stroff + name_off:end].decode(errors="replace")
+        out[name] = elf[off:off + size] if _type != 8 else b""
+    return out
+
+
+def parse_nv_info(blob: bytes) -> ParamLayout:
+    """Walk the EIATTR TLV stream of one .nv.info.<kernel> section."""
+    layout = ParamLayout()
+    i = 0
+    while i + 2 <= len(blob):
+        if blob[i] == 0:  # entries are padded to a 4-byte boundary with zero bytes
+            i += 1
+            continue
+        fmt, attr = blob[i], blob[i + 1]
+        i += 2
+        if fmt == EIFMT_NVAL:
+            continue
+        if fmt == EIFMT_BVAL:
+            i += 1
+            continue
+        if fmt == EIFMT_HVAL:
+            value = struct.unpack_from("<H", blob, i)[0]
+            i += 2
+            if attr == EIATTR_CBANK_PARAM_SIZE:
+                layout.total_size = value
+            continue
+        if fmt == EIFMT_SVAL:
+            (length,) = struct.unpack_from("<H", blob, i)
+            i += 2
+            payload = blob[i:i + length]
+            i += length
+            if attr == EIATTR_PARAM_CBANK and len(payload) >= 8:
+                # u32 section index, u16 base offset, u16 size
+                layout.cbank_base = struct.unpack_from("<H", payload, 4)[0]
+            elif attr == EIATTR_KPARAM_INFO and len(payload) >= 12:
+                # u32 index, u16 ordinal, u16 offset, u32 (logAlign<<16 | space<<12 | size<<2 ...)
+                _index, ordinal, offset, packed = struct.unpack_from("<IHHI", payload, 0)
+                size = (packed >> 18) & 0x3FFF
+                layout.params.append(Param(ordinal, offset, size))
+            continue
+        break  # unknown format: stop rather than guess
+    return layout
+
+
+def kernel_params(cubin: bytes) -> dict[str, ParamLayout]:
+    """Parameter layout for every kernel in a cubin, from its own metadata."""
+    out = {}
+    for name, blob in _sections(cubin).items():
+        if name.startswith(".nv.info.") and blob:
+            out[name[len(".nv.info."):]] = parse_nv_info(blob)
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--cache", default="")
+    a = ap.parse_args()
+    cache = fetch(Path(a.cache) if a.cache else None, quiet=False)
+    tc = Toolchain(cache)
+    print(f"cache: {cache}")
+    for n in ("ptxas", "nvdisasm"):
+        exe = getattr(tc, n)
+        v = subprocess.run([str(exe), "--version"], capture_output=True, text=True).stdout.strip().splitlines()
+        print(f"  {n}: {v[-1] if v else exe}")
+    print(f"  nvrtc: {tc.nvrtc_lib}")
+    return 0 if tc.available() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

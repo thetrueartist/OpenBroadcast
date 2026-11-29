@@ -37,3 +37,6 @@ openbroadcast = ["assets/*", "assets/**/*", "locales/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: needs the pinned public NVIDIA CUDA components (compat/sasslift/toolchain.py)",
+]

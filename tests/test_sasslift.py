@@ -1,0 +1,296 @@
+"""Tests for compat/sasslift, the standalone SASS-to-PTX lifter.
+
+The parser, PTX builder and interpreter are tested without NVIDIA's tools. The end-to-end
+differential validation needs the pinned public CUDA components and is skipped when they are
+not in the cache (see compat/sasslift/toolchain.py).
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SL = ROOT / "compat" / "sasslift"
+sys.path.insert(0, str(SL))
+
+import isa  # noqa: E402
+import lift  # noqa: E402
+import ptxbuild  # noqa: E402
+import ptxinterp  # noqa: E402
+import sassir  # noqa: E402
+import testkernels  # noqa: E402
+import toolchain  # noqa: E402
+
+
+# -- SASS parsing ---------------------------------------------------------------------------
+
+def test_parse_simple_instruction():
+    i = sassir.parse_instruction("        /*0030*/                   IMAD R6, R6, c[0x0][0x0], R3 ;")
+    assert i.addr == 0x30 and i.op == "IMAD" and i.mods == ()
+    assert i.operands[0] == sassir.Reg(6)
+    assert i.operands[2] == sassir.Const(0, 0)
+    assert i.pred is None
+
+
+def test_parse_predicate_and_modifiers():
+    i = sassir.parse_instruction("        /*0050*/               @P0 EXIT ;")
+    assert i.op == "EXIT" and i.pred == sassir.Pred(0)
+    i = sassir.parse_instruction("        /*0040*/   ISETP.GE.AND P0, PT, R6, c[0x0][0x178], PT ;")
+    assert i.op == "ISETP" and i.mods == ("GE", "AND")
+    assert i.operands[1] == sassir.Pred(7)
+    i = sassir.parse_instruction("        /*0000*/   @!P1 FADD R0, -R4, |R3| ;")
+    assert i.pred == sassir.Pred(1, True)
+    assert i.operands[1] == sassir.Reg(4, neg=True)
+    assert i.operands[2] == sassir.Reg(3, absolute=True)
+
+
+def test_reuse_hint_is_dropped():
+    i = sassir.parse_instruction("   /*0090*/ IMAD.WIDE R4, R6.reuse, R7.reuse, c[0x0][0x168] ;")
+    assert i.operands[1] == sassir.Reg(6) and i.operands[2] == sassir.Reg(7)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("[R2.64]", sassir.Mem(sassir.Reg(2, 64), 0, None)),
+    ("[R2.64+0x4]", sassir.Mem(sassir.Reg(2, 64), 4, None)),
+    ("[R6.64+-0x8]", sassir.Mem(sassir.Reg(6, 64), -8, None)),
+    ("[R4.64+UR4]", sassir.Mem(sassir.Reg(4, 64), 0, sassir.UReg(4))),
+    ("[R2]", sassir.Mem(sassir.Reg(2), 0, None)),
+])
+def test_parse_memory_operands(text, expected):
+    assert sassir.parse_operand(text) == expected
+
+
+def test_unknown_operand_raises():
+    with pytest.raises(ValueError):
+        sassir.parse_operand("WHAT_IS_THIS")
+
+
+def test_parse_sass_sections_and_labels():
+    text = """
+	.section	.text.k,"ax",@progbits
+	.sectioninfo	@"SHI_REGISTERS=12"
+        /*0000*/                   MOV R1, c[0x0][0x28] ;
+.L_x_0:
+        /*0010*/                   BRA `(.L_x_0) ;
+"""
+    ks = sassir.parse_sass(text)
+    assert len(ks) == 1 and ks[0].name == "k" and ks[0].registers == 12
+    assert ks[0].labels == {".L_x_0": 1}
+    assert ks[0].opcode_histogram() == {"MOV": 1, "BRA": 1}
+
+
+# -- nv.info parameter metadata --------------------------------------------------------------
+
+def test_parse_nv_info_handles_alignment_padding():
+    """Entries are padded to 4 bytes; a parser that stops at the padding finds no parameters."""
+    blob = bytes.fromhex(
+        "043704007e00000001350000040a080002000000600120000319200004170c000000000004001c0000f011"
+        "0004170c00000000000000000000f02100")
+    layout = toolchain.parse_nv_info(blob)
+    assert layout.cbank_base == 0x160
+    assert layout.total_size == 32
+    by_ordinal = {p.ordinal: p for p in layout.params}
+    assert by_ordinal[4].offset == 0x1C and by_ordinal[4].size == 4
+    assert by_ordinal[0].offset == 0 and by_ordinal[0].size == 8
+
+
+# -- PTX construction -----------------------------------------------------------------------
+
+def _builder(base=0x160, total=32):
+    layout = toolchain.ParamLayout(cbank_base=base, total_size=total)
+    b = ptxbuild.PtxBuilder("k", layout)
+    b.param_chunks = {0x160: "%pr0", 0x164: "%pr1", 0x178: "%pr6"}
+    return b
+
+
+def test_rz_reads_zero_and_discards_writes():
+    b = _builder()
+    assert b.read_b32(sassir.Reg(sassir.RZ_NUM)) == "0"
+    before = len(b.body)
+    b.write_b32(sassir.Reg(sassir.RZ_NUM), "%t0")
+    assert len(b.body) == before
+
+
+def test_constant_bank_maps_to_parameters_and_special_registers():
+    b = _builder()
+    assert b.read_b32(sassir.Const(0, 0x178)) == "%pr6"
+    b.read_b32(sassir.Const(0, 0x0))
+    assert any("%ntid.x" in line for line in b.body)
+    assert b.read_b32(sassir.Const(0, 0x28)) == "0"  # stack pointer slot
+
+
+def test_constant_bank_outside_parameters_refuses():
+    b = _builder()
+    with pytest.raises(ptxbuild.LiftError):
+        b.read_b32(sassir.Const(0, 0x900))
+    with pytest.raises(ptxbuild.LiftError):
+        b.read_b32(sassir.Const(1, 0x10))
+
+
+def test_register_pair_pack_and_unpack():
+    b = _builder()
+    rd = b.read_b64(sassir.Reg(2, 64))
+    assert any("mov.b64" in line and "{%r2, %r3}" in line for line in b.body)
+    b.write_b64(sassir.Reg(4, 64), rd)
+    assert any("mov.b64 {%r4, %r5}" in line for line in b.body)
+
+
+def test_float_literal_is_bit_exact():
+    assert ptxbuild.f32_literal(1.0) == "0f3F800000"
+    assert ptxbuild.f32_literal(-2.0) == "0fC0000000"
+
+
+# -- instruction semantics ------------------------------------------------------------------
+
+def test_unknown_opcode_is_refused_not_guessed():
+    b = _builder()
+    i = sassir.parse_instruction("   /*0000*/ TOTALLY_NEW_OP R0, R1 ;")
+    with pytest.raises(ptxbuild.LiftError):
+        isa.lift_instruction(b, i)
+
+
+def test_unknown_modifier_is_refused():
+    b = _builder()
+    i = sassir.parse_instruction("   /*0000*/ FADD.WEIRDMODE R0, R1, R2 ;")
+    with pytest.raises(ptxbuild.LiftError):
+        isa.lift_instruction(b, i)
+
+
+def test_imad_covers_ptxas_move_and_shift_idioms():
+    """IMAD.MOV.U32 is 0*0+x and IMAD.SHL.U32 is x*2^k, so generic IMAD handles both."""
+    for text, expect in [("IMAD.MOV.U32 R5, RZ, RZ, c[0x0][0x178] ;", "mad.lo.s32"),
+                         ("IMAD.SHL.U32 R5, R4, 0x8, RZ ;", "mad.lo.s32"),
+                         ("IMAD.IADD R5, R4, 0x1, R3 ;", "mad.lo.s32")]:
+        b = _builder()
+        isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ " + text))
+        assert any(expect in line for line in b.body), text
+
+
+def test_uniform_opcodes_alias_their_vector_handlers():
+    assert isa.HANDLERS["UIADD3"] is isa.HANDLERS["IADD3"]
+    assert isa.HANDLERS["UMOV"] is isa.HANDLERS["MOV"]
+
+
+def test_shfl_output_predicate_is_the_first_operand():
+    b = _builder()
+    i = sassir.parse_instruction("   /*0000*/ SHFL.BFLY PT, R5, R2, 0x10, 0x1f ;")
+    isa.lift_instruction(b, i)
+    line = next(line for line in b.body if "shfl.sync" in line)
+    assert "bfly" in line and "%r2" in line and "0xffffffff" in line
+
+
+def test_descriptor_addressing_is_refused():
+    b = _builder()
+    with pytest.raises(ptxbuild.LiftError):
+        b.address(sassir.Mem(sassir.Reg(2, 64), 0, sassir.UReg(4)))
+
+
+# -- the PTX interpreter --------------------------------------------------------------------
+
+SIMPLE_PTX = """
+.version 8.5
+.target sm_86
+.address_size 64
+.visible .entry k(
+	.param .u64 k_param_0,
+	.param .u32 k_param_1
+)
+{
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<4>;
+	.reg .pred %p<4>;
+	ld.param.u64 %rd1, [k_param_0];
+	ld.param.u32 %r1, [k_param_1];
+	mov.u32 %r2, %tid.x;
+	mul.wide.u32 %rd2, %r2, 4;
+	add.s64 %rd3, %rd1, %rd2;
+	mad.lo.s32 %r3, %r2, %r1, 7;
+	st.u32 [%rd3], %r3;
+	ret;
+}
+"""
+
+
+def test_interpreter_executes_and_writes_memory():
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4 * 8)
+    params = {"k_param_0": base.to_bytes(8, "little"), "k_param_1": (3).to_bytes(4, "little")}
+    ptxinterp.run_kernel(SIMPLE_PTX, params, mem, (1, 1, 1), (8, 1, 1))
+    got = [int.from_bytes(mem.read(base + 4 * i, 4), "little") for i in range(8)]
+    assert got == [i * 3 + 7 for i in range(8)]
+
+
+def test_interpreter_lop3_matches_truth_table():
+    prog = ptxinterp.parse_ptx("""
+.visible .entry k(.param .u64 k_param_0) {
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<2>;
+	ld.param.u64 %rd1, [k_param_0];
+	mov.u32 %r1, 0xF0F0F0F0;
+	mov.u32 %r2, 0xCCCCCCCC;
+	mov.u32 %r3, 0xAAAAAAAA;
+	lop3.b32 %r4, %r1, %r2, %r3, 0xC0;
+	st.u32 [%rd1], %r4;
+	ret;
+}
+""")
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4)
+    it = ptxinterp.Interpreter(prog, mem, {"k_param_0": base.to_bytes(8, "little")})
+    it.run_thread(ptxinterp.Thread((0, 0, 0), (0, 0, 0), (1, 1, 1), (1, 1, 1)))
+    assert int.from_bytes(mem.read(base, 4), "little") == 0xF0F0F0F0 & 0xCCCCCCCC
+
+
+def test_interpreter_rejects_warp_instructions():
+    with pytest.raises(ptxinterp.InterpError):
+        prog = ptxinterp.parse_ptx("""
+.visible .entry k(.param .u64 k_param_0) {
+	.reg .b32 %r<4>;
+	.reg .pred %p<2>;
+	shfl.sync.bfly.b32 %r1|%p1, %r2, %r3, %r3, 0xffffffff;
+	ret;
+}
+""")
+        it = ptxinterp.Interpreter(prog, ptxinterp.Memory(), {"k_param_0": b"\0" * 8})
+        it.run_thread(ptxinterp.Thread((0, 0, 0), (0, 0, 0), (1, 1, 1), (1, 1, 1)))
+
+
+# -- end to end -----------------------------------------------------------------------------
+
+def _toolchain_or_skip():
+    tc = toolchain.Toolchain(fetch_missing=False)
+    if not tc.available():
+        pytest.skip("pinned NVIDIA tools not in the cache; run compat/sasslift/toolchain.py")
+    return tc
+
+
+def test_every_spec_declares_what_it_exercises():
+    assert testkernels.SPECS
+    for s in testkernels.SPECS:
+        assert s.exercises, s.name
+        assert s.source.strip().startswith('extern "C"'), s.name
+
+
+@pytest.mark.slow
+def test_smoke_kernel_lifts_and_validates():
+    import validate
+    tc = _toolchain_or_skip()
+    spec = next(s for s in testkernels.SPECS if s.name == "smoke")
+    rec = validate.validate_one(tc, spec, "sm_86", verbose=False)
+    assert rec["status"] == "ok", rec
+    assert rec["equivalent_to_nvidia_ptx"] and rec["matches_model"]
+
+
+@pytest.mark.slow
+def test_lifted_ptx_declares_matching_parameter_sizes():
+    tc = _toolchain_or_skip()
+    spec = next(s for s in testkernels.SPECS if s.name == "smoke")
+    ptx, sass, cubin = tc.cu_to_sass(spec.source)
+    kern = next(k for k in sassir.parse_sass(sass) if k.name == "smoke")
+    res = lift.lift_kernel(kern, toolchain.kernel_params(cubin)["smoke"])
+    assert res.ok, res.error
+    assert ".b8 smoke_param_0[8]" in res.ptx
+    assert ".b8 smoke_param_3[4]" in res.ptx
+    tc.assemble(res.ptx, "sm_86")

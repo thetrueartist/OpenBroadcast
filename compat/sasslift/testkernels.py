@@ -1,0 +1,351 @@
+"""The self-authored validation corpus.
+
+Every kernel here was written for this project to exercise a specific part of the Ampere
+instruction subset. Nothing in this file is derived from NVIDIA source, NVIDIA samples or any
+third-party kernel: these are ordinary CUDA C++ expressions chosen so that ptxas emits the
+opcodes the lifter needs to cover.
+
+Each spec carries a NumPy model of what the kernel computes, so validate.py can check both
+  * equivalence: lifted PTX against NVIDIA's own PTX for the same source, bit for bit, and
+  * correctness: against the model, independently of either compiler.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
+
+F32, I32, U32 = "float32", "int32", "uint32"
+
+
+def fma32(a, b, c):
+    """float32 fused multiply-add with a single rounding, as FFMA and PTX fma.rn.f32 perform it.
+
+    nvrtc fuses `x*y+z` into fma.rn.f32 at the NVVM level, before ptxas, so disabling ptxas
+    contraction does not un-fuse it and the model has to fuse too. math.fma rounds once to
+    double; the following narrowing to float32 is exact except at a float32 tie boundary, which
+    random inputs do not hit.
+    """
+    import math
+    x, y, z = (np.asarray(v, dtype=np.float64) for v in np.broadcast_arrays(a, b, c))
+    flat = [math.fma(float(i), float(j), float(k)) for i, j, k in
+            zip(x.ravel(), y.ravel(), z.ravel())]
+    return np.array(flat, dtype=np.float64).reshape(x.shape).astype(np.float32)
+
+
+@dataclass
+class Buf:
+    name: str
+    dtype: str
+    out: bool = False
+
+
+@dataclass
+class Scalar:
+    name: str
+    dtype: str
+    value: float | int
+
+
+@dataclass
+class KernelSpec:
+    name: str
+    source: str
+    params: list  # Buf | Scalar, in the kernel's parameter order
+    n: int = 256
+    block: int = 64
+    exercises: tuple[str, ...] = ()
+    oracle: Callable[[dict[str, np.ndarray], dict[str, float | int], int], dict[str, np.ndarray]] = None
+    seed: int = 0
+    notes: str = ""
+    expect_refusal: bool = False
+    tolerance: float = 0.0  # allowed relative difference against the model (0 = bit-exact)
+    extra: dict = field(default_factory=dict)
+
+    def buffers(self) -> list[Buf]:
+        return [p for p in self.params if isinstance(p, Buf)]
+
+    def scalars(self) -> list[Scalar]:
+        return [p for p in self.params if isinstance(p, Scalar)]
+
+
+SPECS: list[KernelSpec] = []
+
+
+def spec(s: KernelSpec) -> KernelSpec:
+    SPECS.append(s)
+    return s
+
+
+# -- 1. the baseline: indexing, a guard branch, one FFMA -----------------------------------
+spec(KernelSpec(
+    name="smoke",
+    source=r"""
+extern "C" __global__ void smoke(const float *a, const float *b, float *out, int n, float k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] * k + b[i];
+}
+""",
+    params=[Buf("a", F32), Buf("b", F32), Buf("out", F32, out=True), Scalar("n", I32, 256),
+            Scalar("k", F32, 1.25)],
+    exercises=("MOV", "S2R", "IMAD", "IMAD.WIDE", "ISETP", "FFMA", "LDG", "STG", "EXIT"),
+    oracle=lambda b, s, n: {"out": fma32(b["a"], np.float32(s["k"]), b["b"])},
+))
+
+# -- 2. integer arithmetic and bit manipulation ---------------------------------------------
+spec(KernelSpec(
+    name="int_ops",
+    source=r"""
+extern "C" __global__ void int_ops(const int *x, const int *y, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int a = x[i], b = y[i];
+    int s = a + b;
+    int d = a - b;
+    int m = a * b;
+    int sh = (a << 3) ^ (b >> 2);
+    int bits = (a & b) | (~a & 0x5A5A5A5A);
+    int mn = a < b ? a : b;
+    out[i] = s + d * 2 + m + sh + bits + mn;
+}
+""",
+    params=[Buf("x", I32), Buf("y", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    exercises=("IADD3", "IMAD", "LOP3", "SHF", "IMNMX", "ISETP"),
+    oracle=lambda b, s, n: {"out": (
+        (b["x"].astype(np.int64) + b["y"].astype(np.int64)
+         + (b["x"].astype(np.int64) - b["y"].astype(np.int64)) * 2
+         + b["x"].astype(np.int64) * b["y"].astype(np.int64)
+         + ((b["x"].astype(np.int64) << 3) ^ (b["x"] * 0 + (b["y"] >> 2)).astype(np.int64))
+         + ((b["x"] & b["y"]) | (~b["x"] & 0x5A5A5A5A)).astype(np.int64)
+         + np.minimum(b["x"], b["y"]).astype(np.int64)
+         ).astype(np.int32))},
+    seed=1,
+))
+
+# -- 3. fp32 arithmetic, including the approximate hardware functions ----------------------
+spec(KernelSpec(
+    name="float_ops",
+    source=r"""
+extern "C" __global__ void float_ops(const float *x, const float *y, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a = x[i], b = y[i];
+    float r = a + b;
+    r = r * a - b;
+    r = fmaf(a, b, r);
+    r += fminf(a, b) + fmaxf(a, b);
+    r += fabsf(a) - (-b);
+    out[i] = r;
+}
+""",
+    params=[Buf("x", F32), Buf("y", F32), Buf("out", F32, out=True), Scalar("n", I32, 256)],
+    exercises=("FADD", "FMUL", "FFMA", "FMNMX"),
+    oracle=lambda b, s, n: {"out": _float_ops_model(b["x"], b["y"])},
+    seed=2,
+))
+
+
+def _float_ops_model(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Float addition is not associative, so the model has to group exactly as the PTX does:
+    nvrtc emits `min+max` and `b+|a|` as their own adds before combining with the accumulator."""
+    a, bb = x.astype(np.float32), y.astype(np.float32)
+    r = (a + bb).astype(np.float32)
+    r = ((r * a).astype(np.float32) - bb).astype(np.float32)
+    r = fma32(a, bb, r)
+    mm = (np.minimum(a, bb) + np.maximum(a, bb)).astype(np.float32)
+    r = (r + mm).astype(np.float32)
+    ab = (bb + np.abs(a)).astype(np.float32)
+    return (r + ab).astype(np.float32)
+
+
+# -- 4. comparisons and selects ------------------------------------------------------------
+spec(KernelSpec(
+    name="select_ops",
+    source=r"""
+extern "C" __global__ void select_ops(const float *x, const int *y, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float f = x[i];
+    int k = y[i];
+    int r = 0;
+    r += (f > 0.0f) ? 7 : -3;
+    r += (f == f) ? 1 : 0;
+    r += (k > 100) ? k - 100 : 0;
+    r += ((k & 1) != 0) ? (int)f : 2 * k;
+    out[i] = r;
+}
+""",
+    params=[Buf("x", F32), Buf("y", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    exercises=("FSETP", "ISETP", "SEL", "F2I"),
+    oracle=lambda b, s, n: {"out": _select_model(b["x"], b["y"])},
+    seed=3,
+))
+
+
+def _select_model(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    f, k = x.astype(np.float32), y.astype(np.int32)
+    r = np.where(f > 0, 7, -3).astype(np.int64)
+    r += np.where(f == f, 1, 0)
+    r += np.where(k > 100, k.astype(np.int64) - 100, 0)
+    trunc = np.trunc(f).astype(np.int64)
+    r += np.where((k & 1) != 0, trunc, 2 * k.astype(np.int64))
+    return r.astype(np.int32)
+
+
+# -- 5. a counted loop: branches and a reconvergence region --------------------------------
+spec(KernelSpec(
+    name="loop_reduce",
+    source=r"""
+extern "C" __global__ void loop_reduce(const float *x, float *out, int n, int iters) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float acc = 0.0f;
+    for (int j = 0; j < iters; ++j) {
+        acc = acc * 1.5f + x[i] - (float)j;
+    }
+    out[i] = acc;
+}
+""",
+    params=[Buf("x", F32), Buf("out", F32, out=True), Scalar("n", I32, 256),
+            Scalar("iters", I32, 5)],
+    exercises=("BRA", "BSSY", "BSYNC", "ISETP", "FFMA", "I2F"),
+    oracle=lambda b, s, n: {"out": _loop_model(b["x"], int(s["iters"]))},
+    seed=4,
+))
+
+
+def _loop_model(x: np.ndarray, iters: int) -> np.ndarray:
+    acc = np.zeros_like(x, dtype=np.float32)
+    for j in range(iters):
+        acc = fma32(acc, np.float32(1.5), x.astype(np.float32))
+        acc = (acc - np.float32(j)).astype(np.float32)
+    return acc
+
+
+# -- 6. conversions between integer and float ----------------------------------------------
+spec(KernelSpec(
+    name="convert_ops",
+    source=r"""
+extern "C" __global__ void convert_ops(const int *x, const float *y, float *fout, int *iout, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    fout[i] = (float)x[i] + (float)(unsigned)x[i] * 0.5f;
+    iout[i] = (int)y[i] + (int)(y[i] * 2.0f);
+}
+""",
+    params=[Buf("x", I32), Buf("y", F32), Buf("fout", F32, out=True), Buf("iout", I32, out=True),
+            Scalar("n", I32, 256)],
+    exercises=("I2F", "F2I"),
+    oracle=lambda b, s, n: {
+        "fout": (b["x"].astype(np.float32)
+                 + b["x"].astype(np.uint32).astype(np.float32) * np.float32(0.5)).astype(np.float32),
+        "iout": (np.trunc(b["y"].astype(np.float32)).astype(np.int64)
+                 + np.trunc((b["y"].astype(np.float32) * np.float32(2.0))).astype(np.int64)
+                 ).astype(np.int32)},
+    seed=5,
+))
+
+# -- 7. 64-bit address arithmetic with a strided, offset access pattern --------------------
+spec(KernelSpec(
+    name="wide_index",
+    source=r"""
+extern "C" __global__ void wide_index(const float *base, float *out, int n, int stride) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    long long off = (long long)i * stride;
+    float acc = base[off] + base[off + 1];
+    out[i] = acc;
+}
+""",
+    params=[Buf("base", F32), Buf("out", F32, out=True), Scalar("n", I32, 128),
+            Scalar("stride", I32, 2)],
+    n=128,
+    exercises=("IMAD.WIDE", "IADD3", "IADD3.X", "LEA", "LEA.HI"),
+    oracle=lambda b, s, n: {"out": _wide_model(b["base"], n, int(s["stride"]))},
+    seed=6,
+    extra={"base_elements": 512},
+))
+
+
+def _wide_model(base: np.ndarray, n: int, stride: int) -> np.ndarray:
+    idx = np.arange(n, dtype=np.int64) * stride
+    return (base[idx] + base[idx + 1]).astype(np.float32)
+
+
+# -- 8. byte-level manipulation: permutes and masks -----------------------------------------
+spec(KernelSpec(
+    name="byte_ops",
+    source=r"""
+extern "C" __global__ void byte_ops(const unsigned *x, unsigned *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned v = x[i];
+    unsigned b0 = v & 0xFFu, b1 = (v >> 8) & 0xFFu, b2 = (v >> 16) & 0xFFu, b3 = v >> 24;
+    out[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+""",
+    params=[Buf("x", U32), Buf("out", U32, out=True), Scalar("n", I32, 256)],
+    exercises=("PRMT", "LOP3", "SHF", "IADD3"),
+    oracle=lambda b, s, n: {"out": _byteswap(b["x"])},
+    seed=7,
+))
+
+
+def _byteswap(x: np.ndarray) -> np.ndarray:
+    v = x.astype(np.uint32)
+    return (((v & 0xFF) << 24) | (((v >> 8) & 0xFF) << 16)
+            | (((v >> 16) & 0xFF) << 8) | (v >> 24)).astype(np.uint32)
+
+
+# -- 9. vectorised 128-bit accesses --------------------------------------------------------
+spec(KernelSpec(
+    name="vec4_ops",
+    source=r"""
+extern "C" __global__ void vec4_ops(const float4 *x, float4 *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float4 v = x[i];
+    float4 r;
+    r.x = v.x + v.w; r.y = v.y * 2.0f; r.z = v.z - v.x; r.w = v.w + v.y;
+    out[i] = r;
+}
+""",
+    params=[Buf("x", F32), Buf("out", F32, out=True), Scalar("n", I32, 64)],
+    n=64,
+    exercises=("LDG.128", "STG.128", "FADD", "FMUL"),
+    oracle=lambda b, s, n: {"out": _vec4_model(b["x"], n)},
+    seed=8,
+    extra={"elements_per_thread": 4},
+))
+
+
+def _vec4_model(x: np.ndarray, n: int) -> np.ndarray:
+    v = x.astype(np.float32).reshape(-1, 4)[:n]
+    r = np.empty_like(v)
+    r[:, 0] = v[:, 0] + v[:, 3]
+    r[:, 1] = v[:, 1] * np.float32(2.0)
+    r[:, 2] = v[:, 2] - v[:, 0]
+    r[:, 3] = v[:, 3] + v[:, 1]
+    return r.reshape(-1).astype(np.float32)
+
+
+# -- 10. a warp shuffle: expected to be refused by the single-thread interpreter ------------
+spec(KernelSpec(
+    name="warp_shuffle",
+    source=r"""
+extern "C" __global__ void warp_shuffle(const float *x, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+    out[i] = v;
+}
+""",
+    params=[Buf("x", F32), Buf("out", F32, out=True), Scalar("n", I32, 256)],
+    exercises=("SHFL.BFLY", "FADD", "BRA"),
+    notes="lifts, but the single-thread interpreter cannot execute warp-cooperative code",
+    expect_refusal=False,
+    seed=9,
+    extra={"interpreter_unsupported": True},
+))

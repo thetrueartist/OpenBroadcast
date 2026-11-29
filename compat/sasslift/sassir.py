@@ -1,0 +1,351 @@
+"""Parse nvdisasm text into a structured instruction IR.
+
+`nvdisasm -c <cubin>` prints, per kernel section, lines like:
+
+        /*0000*/                   MOV R1, c[0x0][0x28] ;
+        /*0050*/               @P0 EXIT ;
+        /*0090*/                   IMAD.WIDE R4, R6.reuse, R7.reuse, c[0x0][0x168] ;
+        /*00e0*/                   STG.E [R6.64], R9 ;
+    .L_x_0:
+        /*0100*/                   BRA `(.L_x_0);
+
+This module turns that into `Kernel` objects holding `Instr(addr, pred, op, mods, operands)`.
+It is deliberately syntax-only: no semantics live here, so the parser can be tested against
+real disassembly independently of the instruction semantics in isa.py.
+
+Operand notes that matter for correctness:
+  * `.reuse` is a register-cache scheduling hint with no semantic effect; it is dropped.
+  * `R2.64` / `R4.128` name aligned register *groups* starting at that register.
+  * `RZ` reads as zero and discards writes; `URZ` and `PT` are the uniform/predicate equivalents.
+  * `-R5`, `|R5|` and `!P0` are operand modifiers, kept on the operand.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+RZ_NUM, URZ_NUM, PT_NUM = 255, 63, 7
+
+
+@dataclass(frozen=True)
+class Reg:
+    num: int
+    size: int = 32          # 32, 64 or 128: the width of the register group
+    neg: bool = False       # -R5
+    absolute: bool = False  # |R5|
+    invert: bool = False    # ~R5 (bitwise, used by LOP3)
+
+    @property
+    def is_zero(self) -> bool:
+        return self.num == RZ_NUM
+
+    def __str__(self) -> str:
+        base = "RZ" if self.is_zero else f"R{self.num}"
+        if self.size != 32:
+            base += f".{self.size}"
+        if self.absolute:
+            base = f"|{base}|"
+        if self.invert:
+            base = f"~{base}"
+        return ("-" if self.neg else "") + base
+
+
+@dataclass(frozen=True)
+class UReg:
+    num: int
+    size: int = 32
+    neg: bool = False
+
+    @property
+    def is_zero(self) -> bool:
+        return self.num == URZ_NUM
+
+    def __str__(self) -> str:
+        return ("-" if self.neg else "") + ("URZ" if self.is_zero else f"UR{self.num}")
+
+
+@dataclass(frozen=True)
+class Pred:
+    num: int
+    negated: bool = False
+
+    @property
+    def is_true(self) -> bool:
+        return self.num == PT_NUM and not self.negated
+
+    def __str__(self) -> str:
+        name = "PT" if self.num == PT_NUM else f"P{self.num}"
+        return ("!" if self.negated else "") + name
+
+
+@dataclass(frozen=True)
+class Const:
+    """A constant-bank reference, c[bank][offset]."""
+    bank: int
+    offset: int
+    size: int = 32
+    neg: bool = False
+    absolute: bool = False
+
+    def __str__(self) -> str:
+        s = f"c[{self.bank:#x}][{self.offset:#x}]"
+        if self.absolute:
+            s = f"|{s}|"
+        return ("-" if self.neg else "") + s
+
+
+@dataclass(frozen=True)
+class Imm:
+    value: int | float
+    is_float: bool = False
+
+    def __str__(self) -> str:
+        return repr(self.value) if self.is_float else f"{self.value:#x}"
+
+
+@dataclass(frozen=True)
+class SReg:
+    """A special register read by S2R, e.g. SR_TID.X."""
+    name: str
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
+class Mem:
+    base: Reg | None = None
+    offset: int = 0
+    ureg: UReg | None = None
+
+    def __str__(self) -> str:
+        parts = [str(self.base)] if self.base is not None else []
+        if self.ureg is not None:
+            parts.append(str(self.ureg))
+        if self.offset:
+            parts.append(f"{self.offset:#x}")
+        return "[" + "+".join(parts) + "]"
+
+
+@dataclass(frozen=True)
+class Label:
+    name: str
+
+    def __str__(self) -> str:
+        return f"`({self.name})"
+
+
+@dataclass(frozen=True)
+class Barrier:
+    num: int
+
+    def __str__(self) -> str:
+        return f"B{self.num}"
+
+
+Operand = Reg | UReg | Pred | Const | Imm | SReg | Mem | Label | Barrier
+
+
+@dataclass
+class Instr:
+    addr: int
+    op: str
+    mods: tuple[str, ...] = ()
+    operands: tuple[Operand, ...] = ()
+    pred: Pred | None = None
+    raw: str = ""
+
+    def mod(self, *names: str) -> bool:
+        return any(n in self.mods for n in names)
+
+    @property
+    def key(self) -> str:
+        """Opcode with its modifiers, as the histogram in the research notes spells it."""
+        return ".".join((self.op,) + self.mods)
+
+    def __str__(self) -> str:
+        p = f"@{self.pred} " if self.pred is not None else ""
+        return f"{p}{self.key} " + ", ".join(str(o) for o in self.operands)
+
+
+@dataclass
+class Kernel:
+    name: str
+    instrs: list[Instr] = field(default_factory=list)
+    labels: dict[str, int] = field(default_factory=dict)  # label -> index into instrs
+    registers: int = 0
+
+    def opcode_histogram(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for i in self.instrs:
+            out[i.key] = out.get(i.key, 0) + 1
+        return out
+
+
+# -- lexing ---------------------------------------------------------------------------------
+
+_CTRL = re.compile(r"/\*\s*0x[0-9a-f]+\s*\*/")
+_INSN = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:@(!?U?P\d|PT)\s+)?(.+?)\s*;?\s*$")
+_LABEL = re.compile(r"^\s*(\.L_x_\d+|\.L_\d+):\s*$")
+_SECTION = re.compile(r'^\s*\.section\s+\.text\.([^,\s]+)')
+_REGCOUNT = re.compile(r'SHI_REGISTERS=(\d+)')
+_REG = re.compile(r"^(-)?(\|)?(~)?(R\d+|RZ)(?:\.(64|128))?(\|)?$")
+_UREG = re.compile(r"^(-)?(UR\d+|URZ)(?:\.(64|128))?$")
+_PRED = re.compile(r"^(!)?(P\d|PT)$")
+_CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\](\|)?$")
+_HEXIMM = re.compile(r"^(-?)(0x[0-9a-f]+)$")
+_DECIMM = re.compile(r"^-?\d+$")
+_LABELREF = re.compile(r"^`\((\.[\w.]+)\)$")
+_BARRIER = re.compile(r"^B(\d+)$")
+_SREG = re.compile(r"^SR_[\w.]+$")
+_MEM_TERM = re.compile(
+    r"(?P<reg>R(?:\d+|Z)(?:\.(?:64|128))?)"
+    r"|(?P<ureg>UR(?:\d+|Z))"
+    r"|(?P<off>[-+]?(?:0[xX][0-9a-fA-F]+|\d+))")
+_FLOATIMM = re.compile(r"^[-+]?(?:\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+|INF|QNAN)$", re.I)
+
+
+def _split_operands(text: str) -> list[str]:
+    """Split on commas that are not inside brackets."""
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def parse_operand(tok: str) -> Operand:
+    tok = tok.replace(".reuse", "").strip()
+    if tok.startswith("["):
+        return _parse_mem(tok)
+    m = _REG.match(tok)
+    if m:
+        neg, abs1, inv, name, size, abs2 = m.groups()
+        return Reg(RZ_NUM if name == "RZ" else int(name[1:]), int(size or 32),
+                   neg == "-", bool(abs1 and abs2), inv == "~")
+    m = _UREG.match(tok)
+    if m:
+        neg, name, size = m.groups()
+        return UReg(URZ_NUM if name == "URZ" else int(name[2:]), int(size or 32), neg == "-")
+    m = _PRED.match(tok)
+    if m:
+        neg, name = m.groups()
+        return Pred(PT_NUM if name == "PT" else int(name[1:]), neg == "!")
+    m = _CONST.match(tok)
+    if m:
+        neg, abs1, bank, off, abs2 = m.groups()
+        return Const(int(bank, 16), int(off, 16), 32, neg == "-", bool(abs1 and abs2))
+    m = _HEXIMM.match(tok)
+    if m:
+        sign, hexv = m.groups()
+        v = int(hexv, 16)
+        return Imm(-v if sign == "-" else v)
+    if _DECIMM.match(tok):
+        return Imm(int(tok))
+    m = _LABELREF.match(tok)
+    if m:
+        return Label(m.group(1))
+    m = _BARRIER.match(tok)
+    if m:
+        return Barrier(int(m.group(1)))
+    if _SREG.match(tok):
+        return SReg(tok)
+    if _FLOATIMM.match(tok):
+        up = tok.upper().lstrip("+-")
+        neg = tok.startswith("-")
+        if up == "INF":
+            return Imm(float("-inf") if neg else float("inf"), True)
+        if up == "QNAN":
+            return Imm(float("nan"), True)
+        return Imm(float(tok), True)
+    raise ValueError(f"unrecognised SASS operand: {tok!r}")
+
+
+def _parse_mem(tok: str) -> Mem:
+    inner = tok.strip()[1:-1].strip()
+    base: Reg | None = None
+    ureg: UReg | None = None
+    offset = 0
+    if not inner:
+        return Mem()
+    # Terms are joined by '+'; a negative displacement prints as "+-0x8". Normalise the
+    # separator so "[R2.64+0x4]" and "[R6.64+-0x8]" both split cleanly.
+    for part in inner.replace("+-", "\x00-").replace("+", "\x00").split("\x00"):
+        part = part.strip()
+        if not part:
+            continue
+        if _REG.match(part):
+            base = parse_operand(part)  # type: ignore[assignment]
+        elif _UREG.match(part):
+            ureg = parse_operand(part)  # type: ignore[assignment]
+        elif _HEXIMM.match(part) or _DECIMM.match(part):
+            offset += parse_operand(part).value  # type: ignore[union-attr]
+        else:
+            raise ValueError(f"unrecognised memory term {part!r} in {tok!r}")
+    return Mem(base, offset, ureg)
+
+
+def parse_instruction(line: str) -> Instr | None:
+    m = _INSN.match(line)
+    if not m:
+        return None
+    addr_hex, pred_txt, body = m.groups()
+    body = body.strip().rstrip(";").strip()
+    if not body:
+        return None
+    pred = None
+    if pred_txt:
+        pred = parse_operand(pred_txt)  # type: ignore[assignment]
+    head, _, rest = body.partition(" ")
+    parts = head.split(".")
+    op, mods = parts[0], tuple(parts[1:])
+    operands = tuple(parse_operand(t) for t in _split_operands(rest)) if rest.strip() else ()
+    return Instr(int(addr_hex, 16), op, mods, operands, pred, body)
+
+
+def parse_sass(text: str) -> list[Kernel]:
+    """Parse the whole `nvdisasm -c` output into one Kernel per .text section."""
+    kernels: list[Kernel] = []
+    cur: Kernel | None = None
+    pending_labels: list[str] = []
+    for raw in text.splitlines():
+        line = _CTRL.sub("", raw).rstrip()
+        if not line.strip():
+            continue
+        m = _SECTION.search(line)
+        if m:
+            cur = Kernel(m.group(1))
+            kernels.append(cur)
+            pending_labels = []
+            continue
+        if cur is None:
+            continue
+        m = _REGCOUNT.search(line)
+        if m:
+            cur.registers = int(m.group(1))
+            continue
+        m = _LABEL.match(line)
+        if m:
+            pending_labels.append(m.group(1))
+            continue
+        insn = parse_instruction(line)
+        if insn is None:
+            continue
+        for lbl in pending_labels:
+            cur.labels[lbl] = len(cur.instrs)
+        pending_labels = []
+        cur.instrs.append(insn)
+    # labels that fall after the last instruction (e.g. the trailing .L_x_1 size marker)
+    for k in kernels:
+        for lbl in pending_labels:
+            k.labels.setdefault(lbl, len(k.instrs))
+    return kernels
