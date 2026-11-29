@@ -198,6 +198,12 @@ def main() -> int:
     for tag, rt, model, env, extra in variants:
         add(f"zluda_nvafx_{tag}", Z + probe_cmd("nvafx", a, rt, tag, ["--model", model, "--input", a.input] + extra),
             env, tag, "nvafx")
+    clean = str(HERE / "testdata" / "vctk_clean_48k.wav")
+    for noise_kind, snr in (("pink", 5.0), ("fan", 0.0)):
+        tag = f"quality_{noise_kind}_{int(snr)}db"
+        add(f"zluda_nvafx_{tag}", Z + probe_cmd("nvafx", a, a.runtime, tag,
+                                                ["--model", model_amp, "--clean", clean, "--noise", noise_kind,
+                                                 "--snr", str(snr)]), {"ZLUDA_CC": "8.6"}, tag, "nvafx")
     add("zluda_driver_only_nvafx_ampere_cc86",
         Z_DRIVER_ONLY + probe_cmd("nvafx", a, a.runtime, "driver_only_cc86", nv), {"ZLUDA_CC": "8.6"},
         "driver_only_cc86", "nvafx")

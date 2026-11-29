@@ -800,7 +800,15 @@ def probe_nvafx(args) -> int:
         rc = lib.NvAFX_GetU32(h, p.encode(), C.byref(v))
         params[p] = v.value if rc == 0 else S(rc)
     rec.step("NvAFX_GetU32 parameters", True, detail=params)
-    x, sr = read_wav_mono(args.input)
+    clean = None
+    if args.clean:
+        import quality
+        clean = quality.read(args.clean)
+        x, sr = quality.mix(clean, args.noise, args.snr), quality.SR
+        quality.write(Path(args.out) / f"nvafx_{args.tag or 'out'}_noisy.wav", x)
+        rec.step("test mixture", True, detail={"clean": args.clean, "noise": args.noise, "snr_db": args.snr})
+    else:
+        x, sr = read_wav_mono(args.input)
     fin = int(params.get("num_input_samples_per_frame") or 0)
     fout = int(params.get("num_output_samples_per_frame") or fin)
     if not fin or sr != params.get("input_sample_rate"):
@@ -838,6 +846,17 @@ def probe_nvafx(args) -> int:
                  "output_wav": str(wav_out)}
         sane = not stats["nan"] and not stats["all_zero"] and not stats["identical_to_input"]
         rec.step("output sanity", sane, detail=stats)
+        frame_ms = 1000.0 * fin / sr
+        p99 = float(np.percentile(times, 99)) if times else None
+        rec.step("real time (p99 per-frame time below the frame length)", p99 is not None and p99 < frame_ms,
+                 detail={"frame_ms": frame_ms, "median_ms": float(np.median(times)) if times else None,
+                         "p99_ms": p99, "real_time_factor_median": (float(np.median(times)) / frame_ms) if times else None})
+        if clean is not None:
+            import quality
+            q = quality.score(clean, x, out)
+            good = q["si_sdr_improvement_db"] >= 3.0 and q.get("pause_floor_reduction_db", 0) >= 6.0
+            rec.step("denoising quality vs clean reference (>=3 dB SI-SDR gain, >=6 dB quieter pauses)", good,
+                     detail=q)
     lib.NvAFX_DestroyEffect(h)
     good = all(s["ok"] for s in rec.data["steps"])
     rec.finish("NVIDIA inference ran end to end" if good else "failed; see last failing step")
@@ -856,6 +875,9 @@ def main() -> int:
     ap.add_argument("--intensity", type=float, default=1.0)
     ap.add_argument("--no-cuda-graph", action="store_true")
     ap.add_argument("--forms", default="", help="mma: comma-separated subset")
+    ap.add_argument("--clean", default="", help="nvafx: clean reference WAV; the probe adds noise and scores the output")
+    ap.add_argument("--noise", default="pink", choices=["white", "pink", "fan"])
+    ap.add_argument("--snr", type=float, default=5.0)
     args = ap.parse_args()
     fn = {"cuda": probe_cuda, "cublas": probe_cublas, "cufft": probe_cufft, "trt": probe_trt,
           "nvafx": probe_nvafx, "mma": probe_mma}[args.probe]

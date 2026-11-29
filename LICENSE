@@ -30,3 +30,12 @@ their own licenses:
   YuNet face detector ....... MIT (OpenCV Zoo)
   MODNet .................... Apache-2.0 (ZHKKKe)
   Robust Video Matting ...... GPL-3.0 (PeterL1n) - optional, quality mode
+
+------------------------------------------------------------------------------
+compat/testdata/vctk_clean_48k.wav
+
+Excerpt from the CSTR VCTK Corpus (version 0.92), Centre for Speech Technology
+Research, University of Edinburgh, licensed under Creative Commons Attribution
+4.0 International (https://creativecommons.org/licenses/by/4.0/). Four
+utterances from speakers p247 and p334, concatenated with pauses and
+peak-normalised; used as the clean reference for denoising quality tests.

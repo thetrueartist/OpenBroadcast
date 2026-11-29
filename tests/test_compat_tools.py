@@ -139,3 +139,21 @@ def test_mma_probe_ptx_has_expected_operand_counts():
     import probes
     ptx = probes.mma_ptx("m8n8k16.row.col.s32.s8.s8.s32", 1, 1, 2, "s32")
     assert "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%a0}, {%b0}, {%c0, %c1};" in ptx
+
+
+def test_quality_metrics_on_known_signals():
+    import numpy as np
+    import quality
+    clean = quality.read(quality.CLEAN)
+    assert len(clean) > 10 * quality.SR
+    for kind in ("pink", "fan", "white"):
+        noisy = quality.mix(clean, kind, 5.0)
+        assert abs(quality.si_sdr(clean, noisy) - 5.0) < 0.5, kind
+    noisy = quality.mix(clean, "pink", 0.0)
+    unchanged = quality.score(clean, noisy, noisy)
+    assert abs(unchanged["si_sdr_improvement_db"]) < 0.5
+    delayed_clean = np.concatenate([np.zeros(480, np.float32), clean])
+    perfect = quality.score(clean, noisy, delayed_clean)
+    assert perfect["lag_samples"] == 480
+    assert perfect["si_sdr_improvement_db"] > 30
+    assert perfect["pause_floor_reduction_db"] > 30
