@@ -1,8 +1,27 @@
 diff --git a/ptx/lib/zluda_ptx_impl.cpp b/ptx/lib/zluda_ptx_impl.cpp
-index d209ac4..198a48a 100644
+index d209ac4..a4782ee 100644
 --- a/ptx/lib/zluda_ptx_impl.cpp
 +++ b/ptx/lib/zluda_ptx_impl.cpp
-@@ -1128,6 +1128,199 @@ extern "C"
+@@ -146,6 +146,18 @@ extern "C"
+         return (uint32_t)__ockl_get_num_groups(member);
+     }
+ 
++    // %clock / %clock64: a free-running per-shader cycle counter. PTX only promises monotonic
++    // increments (programs use differences, e.g. TensorRT's delayKernelEx spin-wait).
++    uint32_t FUNC(sreg_clock)()
++    {
++        return uint32_t(__builtin_readcyclecounter());
++    }
++
++    uint64_t FUNC(sreg_clock64)()
++    {
++        return __builtin_readcyclecounter();
++    }
++
+     uint32_t FUNC(sreg_laneid)()
+     {
+         return __lane_id();
+@@ -1128,6 +1140,199 @@ extern "C"
      }
  }
  
@@ -202,6 +221,50 @@ index d209ac4..198a48a 100644
  template <typename T, typename A, typename B, int BOffset, typename OcklFunc>
  __device__ T dp2a_impl(T a, T b, T c, OcklFunc ockl_func)
  {
+diff --git a/ptx/src/pass/mod.rs b/ptx/src/pass/mod.rs
+index 3ed6e35..e1526b7 100644
+--- a/ptx/src/pass/mod.rs
++++ b/ptx/src/pass/mod.rs
+@@ -173,6 +173,7 @@ enum PtxSpecialRegister {
+     Ctaid,
+     Nctaid,
+     Clock,
++    Clock64,
+     LanemaskLe,
+     LanemaskLt,
+     LanemaskGe,
+@@ -187,6 +188,7 @@ impl PtxSpecialRegister {
+             Self::Ctaid => "%ctaid",
+             Self::Nctaid => "%nctaid",
+             Self::Clock => "%clock",
++            Self::Clock64 => "%clock64",
+             Self::LanemaskLe => "%lanemask_le",
+             Self::LanemaskLt => "%lanemask_lt",
+             Self::LanemaskGe => "%lanemask_ge",
+@@ -211,6 +213,7 @@ impl PtxSpecialRegister {
+             PtxSpecialRegister::Ctaid => ast::ScalarType::U32,
+             PtxSpecialRegister::Nctaid => ast::ScalarType::U32,
+             PtxSpecialRegister::Clock => ast::ScalarType::U32,
++            PtxSpecialRegister::Clock64 => ast::ScalarType::U64,
+             PtxSpecialRegister::LanemaskLe => ast::ScalarType::U32,
+             PtxSpecialRegister::LanemaskLt => ast::ScalarType::U32,
+             PtxSpecialRegister::LanemaskGe => ast::ScalarType::U32,
+@@ -225,6 +228,7 @@ impl PtxSpecialRegister {
+             | PtxSpecialRegister::Ctaid
+             | PtxSpecialRegister::Nctaid => Some(ast::ScalarType::U8),
+             PtxSpecialRegister::Clock
++            | PtxSpecialRegister::Clock64
+             | PtxSpecialRegister::LanemaskLe
+             | PtxSpecialRegister::LanemaskLt
+             | PtxSpecialRegister::LanemaskGe
+@@ -239,6 +243,7 @@ impl PtxSpecialRegister {
+             PtxSpecialRegister::Ctaid => "sreg_ctaid",
+             PtxSpecialRegister::Nctaid => "sreg_nctaid",
+             PtxSpecialRegister::Clock => "sreg_clock",
++            PtxSpecialRegister::Clock64 => "sreg_clock64",
+             PtxSpecialRegister::LanemaskLt => "sreg_lanemask_lt",
+             PtxSpecialRegister::LanemaskLe => "sreg_lanemask_le",
+             PtxSpecialRegister::LanemaskGe => "sreg_lanemask_ge",
 diff --git a/ptx/src/pass/replace_instructions_with_functions.rs b/ptx/src/pass/replace_instructions_with_functions.rs
 index a67295b..6315255 100644
 --- a/ptx/src/pass/replace_instructions_with_functions.rs

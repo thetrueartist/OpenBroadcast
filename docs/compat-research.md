@@ -279,6 +279,21 @@ What was missing, and its category:
 - Sparse `mma.sp` with `ordered_metadata` (446 builder modules): category 2,
   not yet implemented.
 
+### Offline compilation to the RX 9070 XT's ISA (measured)
+
+ZLUDA's own offline compiler (`zoc`, built here from ZLUDA `eb89ae3` plus the
+patch, with ZLUDA's LLVM fork) compiles PTX to AMD code objects without a GPU
+[measured; compilation only, not execution]:
+
+- **NVIDIA's audio kernels:** all 6 NVAudioEffects modules compile for
+  `gfx1201`, and all 42 kernels are present in the code objects. That includes
+  `ConvertPowerToDbKernelHalf`, which needed the `set` fix.
+- **TensorRT runtime:** 154 of 155 modules compile. The remaining one, TensorRT's
+  `delayKernelEx` (`%clock64`), now translates and links once the GPU library
+  is rebuilt.
+- **New `mma` forms:** they translate through the patched front end and need
+  only the rebuilt GPU library to link.
+
 On RDNA4 (`gfx1201`), ZLUDA runs every `mma` through its software fallback.
 Its hardware matrix path exists only for RDNA3 (ISA 11.x). An RDNA4 WMMA path
 would be a performance improvement, not a correctness requirement
