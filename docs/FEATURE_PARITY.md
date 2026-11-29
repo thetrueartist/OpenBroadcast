@@ -34,6 +34,6 @@ work on GeForce RTX hardware, so every effect here is a fresh implementation bui
 | Virtual camera "Camera (NVIDIA Broadcast)" | ✅ "Camera (OpenBroadcast)" | Bundled Unity Capture (MIT) DirectShow filter registered under our name by the installer; OBS Virtual Camera as fallback; v4l2loopback on Linux |
 | Virtual mic "Microphone (NVIDIA Broadcast)" | ⚠️ needs VB-Audio Cable on Windows | NVIDIA ships a signed kernel audio driver; we route into VB-Cable (rename its endpoint to match). Linux devices are created automatically |
 | Virtual speaker "Speakers (NVIDIA Broadcast)" | ⚠️ needs a 2nd cable on Windows | VB-Cable A+B / Hi-Fi Cable / VoiceMeeter |
-| 20+ UI languages | ⚠️ English only | Strings are centralised enough to add Qt translations later |
+| 20+ UI languages | 🔄 in progress | English, Deutsch, Español, Français done; more languages added each pass (`openbroadcast/locales/`, picker in Settings) |
 | Speaker test samples are studio recordings | ⚠️ synthesised | Generated procedurally (no bundled recordings) |
 | Telemetry | ❌ intentionally omitted | |
