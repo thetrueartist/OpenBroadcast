@@ -39,6 +39,47 @@ def parse_entries(buf, off: int, size: int):
         p += hsize + psize
 
 
+def decode_entry(buf, p: int, hsize: int, psize: int) -> bytes:
+    """Payload of one fatbin entry, decompressed if needed (LZ4 block or zstd)."""
+    csz = struct.unpack_from("<I", buf, p + 16)[0]
+    flags = struct.unpack_from("<Q", buf, p + 40)[0]
+    dsz = struct.unpack_from("<Q", buf, p + 56)[0]
+    payload = bytes(buf[p + hsize:p + hsize + psize])
+    if flags & FLAG_COMPRESSED_ZSTD:
+        import zstandard
+        return zstandard.ZstdDecompressor().decompress(payload[:csz or psize], max_output_size=max(dsz, 1 << 26))
+    if flags & FLAG_COMPRESSED:
+        import lz4.block
+        return lz4.block.decompress(payload[:csz or psize], uncompressed_size=dsz)
+    return payload
+
+
+def iter_containers(buf):
+    """Yield (offset, [(kind_name, arch, entry_offset, header_size, payload_size), ...]) per container."""
+    n = len(buf)
+    i = 0
+    while True:
+        i = buf.find(MAGIC, i)
+        if i < 0:
+            return
+        ver, hsz, fsz = struct.unpack_from("<HHQ", buf, i + 4)
+        if ver != 1 or hsz != 16 or not 0 < fsz < n - i:
+            i += 4
+            continue
+        ents, p, end = [], i + 16, i + 16 + fsz
+        while p + 64 <= end:
+            kind, _v, eh, ps = struct.unpack_from("<HHIQ", buf, p)
+            if kind not in KIND or not 64 <= eh <= 256 or ps > fsz:
+                break
+            ents.append((KIND[kind], struct.unpack_from("<I", buf, p + 28)[0], p, eh, ps))
+            p += eh + ps
+        if ents:
+            yield i, ents
+            i = end
+        else:
+            i += 4
+
+
 def census(path: Path) -> dict:
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         n = len(buf)

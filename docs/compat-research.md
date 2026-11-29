@@ -30,7 +30,8 @@ not show that anything will run.
 | 2a | Static inspection of TensorRT 10.9 (the version the current SDK pins) | done |
 | 2b | Format analysis of real Maxine audio model packages | done for `denoiser_48k` (Ampere and Ada): **AES-256-CBC encrypted container** [S] |
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
-| 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready to run on the user's AMD machine |
+| 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on the user's RX 9070 XT |
+| 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
 
@@ -131,6 +132,15 @@ not show that ZLUDA executes it. A third-party suite reports
 `mma.m16n8k16` bit-exact on ZLUDA v7-preview.3 (RX 7900 XTX) and `wmma`
 rejected [D].
 
+The runtime bundled with NVIDIA's audio redistributable is **TensorRT
+10.4.0.26**: `getInferLibVersion` returns 100400 and the build version is 26.
+Every section of it (`.text`, `.rdata`, `.data`, both fatbinary sections and
+the rest) is byte-identical to the public 10.4.0 wheel on NVIDIA's PyPI index.
+Only the Authenticode signature differs. In that version's builder library,
+all 6,133 containers with sm_86 SASS also carry sm_86 PTX. Of 13,362 Ampere
+(sm_80/sm_86) SASS modules, 13,026 (97.5 %) have a PTX entry in the same
+container that defines every kernel the module contains [S].
+
 ## 4. The model packages: format analysis (phase 2b)
 
 `compat/trtpkg_probe.py` on `denoiser_48k.trtpkg` from the Ampere and Ada
@@ -171,33 +181,86 @@ Consequences:
   a ZLUDA trace records those calls. The harness summarises module kinds (PTX
   or ELF) from their first bytes and never reads or keeps their contents.
 
-## 5. Inference runtime routes
+## 5. Per-dependency compatibility map (phase 3)
 
-| Route | State |
-|---|---|
-| A. NVIDIA's runtime + models + sample app, unchanged, under ZLUDA on Windows | **ready to test** with public files; predicted failure points below |
-| B. The same on Linux (ZLUDA's cuBLAS/cuDNN support is Linux-only [D]) | blocked on access: the Linux SDK is enterprise-gated and there is no public Linux redistributable |
-| C. TensorRT-RTX | x64 Maxine packages are classic TensorRT [D]; not applicable to these packages |
-| D. Convert the engine into ONNX/MIGraphX | **blocked by the encryption**: needs decrypting the package first (section 6), on top of the undocumented engine format |
-| E. Translate SASS to AMD machine code | no production tool exists |
-| F. Reimplement the Maxine API over other models | not the goal; listed for completeness |
+Target: NVIDIA's unchanged `NVAudioEffects.dll` 1.6.1.2, its encrypted
+`denoiser_48k.trtpkg` and its bundled TensorRT 10.4.0.26, on an RX 9070 XT
+(RDNA4, `gfx1201`) through ZLUDA. The ZLUDA facts below come from reading its
+source at commit `eb89ae3` (11 Nov 2026), not from summaries.
 
-Predicted failure points for route A, in the order they should occur. These
-are [S]-based predictions to be confirmed or refuted by running:
+Categories, as requested:
 
-1. Without ZLUDA: `nvcuda.dll` is missing, so Windows refuses to start
-   `effects_demo.exe` (`STATUS_DLL_NOT_FOUND`).
-2. With ZLUDA: `cuGetExportTable`, called directly by `NVAudioEffects.dll` and
-   by the CUDA libraries, returns private driver tables ZLUDA may not provide.
-3. NVIDIA's architecture check: the loader decides whether the reported GPU
-   matches the model ("Unsupported GPU architecture found" / "model is not
-   appropriate for the GPU architecture"). The outcome depends on the compute
-   capability and name ZLUDA reports.
-4. cuBLAS and cuFFT: NVIDIA's own builds would run as ordinary CUDA programs
-   through ZLUDA. cuBLAS is almost all PTX-backed, cuFFT has 3,929 SASS-only
-   containers.
-5. TensorRT deserialising the decrypted engine and loading its kernels, in
-   whatever form the engine carries them.
+1. **Confirmed technical impossibility.**
+2. **Missing functionality that could be implemented.**
+3. **Existing compatibility-layer limitation** (true of ZLUDA today, not
+   inherent).
+4. **Untested hypothesis.**
+
+### How the stack composes under ZLUDA
+
+ZLUDA's Windows launcher (`zluda.exe [--zluda | --zluda-trace | --nvidia-trace] -- app`)
+redirects these DLL names to ZLUDA's own implementations: `nvcuda`, `nvml`,
+`cudnn64_8/9`, `cublas64_11/12/13`, `cublasLt64_11/12/13`,
+`cusparse64_10/11/12`, `cufft64_11/12`. With `--nvcuda <path>` only the driver
+is replaced. It does not touch TensorRT, NVRTC or OpenSSL.
+
+So NVIDIA's model-loading path is preserved: NVIDIA's loader decrypts the
+package with NVIDIA's bundled OpenSSL and hands it to NVIDIA's TensorRT, which
+runs as an ordinary CUDA program on ZLUDA's driver. cuBLAS, cuBLASLt and cuFFT
+calls go to ZLUDA's implementations over rocBLAS, hipBLASLt and hipFFT. On
+Windows those come from a HIP SDK; ZLUDA's own docs use the RX 9070 as the
+example for picking a `gfx120X` ROCm nightly. (An earlier revision of this
+document said ZLUDA's library support was Linux-only. That is out of date.)
+
+### The map
+
+| # | Dependency | What NVIDIA's code uses | ZLUDA today | Category |
+|---|---|---|---|---|
+| 1 | Driver API, imported by NVAudioEffects | `cuInit`, `cuCtxDestroy_v2`, `cuCtxPush/PopCurrent_v2`, `cuCtxGetCurrent`, `cuMemsetD32_v2`, `cuDeviceGetName`, `cuGetErrorName`, `cuGetExportTable` | 8 of 9 implemented. `cuGetErrorName` is not (it returns NOT_SUPPORTED), probably only used when formatting an error | 2 (trivial) / 4 whether it matters |
+| 2 | Private driver tables (`cuGetExportTable`) | IDs found in NVAudioEffects, TensorRT, cuBLAS, cuBLASLt, cuFFT, NvBroadcastCore: CUDART_INTERFACE, TOOLS_TLS, TOOLS_RUNTIME_CALLBACK_HOOKS, CONTEXT_LOCAL_STORAGE_V0301, INTEGRITY_CHECK, CONTEXT_CHECKS | all served by `dark_api`. An unknown ID would return INVALID_VALUE | covered [S]; 4 for IDs not visible statically |
+| 3 | GPU architecture check in NVIDIA's loader | compute capability and name ("Unsupported GPU architecture found") | reports CC **8.5** by default (no NVIDIA part has 8.5), overridable with `ZLUDA_CC`/`ZLUDA_SM`; name gets a ` [ZLUDA]` suffix | 4: the matrix runs default, 8.6 (Ampere package), 8.9 (Ada package) |
+| 4 | NVIDIA's own kernels in NVAudioEffects | 6 modules (gain, VAD, magnitude, dB, normalise, GCC) with PTX for sm_89 using at most `shfl`; a 7th SASS-only module that defines no kernel functions | PTX path; the SASS-only module is ignored, which costs nothing | 4 (static picture favourable) |
+| 5 | cuBLAS 12 | `cublasCreate_v2`, `cublasDestroy_v2`, `cublasSetStream_v2`, `cublasSgemm_v2` | all implemented (rocBLAS) | 4 |
+| 6 | cuFFT 11 | `cufftPlan1d`, `cufftPlanMany`, `cufftExecR2C`, `cufftExecC2R`, `cufftSetStream`, `cufftDestroy` | all implemented (hipFFT). Upstream issue #634 (`CUFFT_NOT_SUPPORTED`) concerns PyTorch, which uses `cufftXt*` functions that NVIDIA's loader does not import | 4 |
+| 7 | TensorRT 10.4 runtime | runs on ZLUDA's driver; loads `nvcuda` and cuBLASLt dynamically; references NVRTC for runtime kernels | runtime creation untested; cuBLASLt `MatmulAlgoInit`, `AlgoConfigSet/GetAttribute`, `AlgoCheck`, `AlgoCapGetAttribute`, `GetProperty` not implemented | 2 for the cuBLASLt algorithm calls *if* the engine uses cuBLASLt tactics; 4 otherwise |
+| 8 | CUDA graphs | NVIDIA's loader can use graphs; `disable_cuda_graph` exists and Broadcast retries without them | ZLUDA implements stream capture, instantiate, launch, destroy, exec update, get nodes | 4: tested both ways |
+| 9 | The engine's GPU kernels | unknown: inside the encrypted package | ZLUDA's module loader **uses PTX only and ignores SASS** (`zluda/src/impl/module.rs`). A SASS-only module loads empty and kernel lookups fail | see below |
+| 10 | Tensor-core PTX in TensorRT kernels | `mma` m16n8k16 / m16n8k8 / m16n8k32 / m8n8k16, `mma.sp`, `ldmatrix`, `cp.async` | parser and runtime implement `mma` m16n8k16 (f16, bf16 → f32), m16n8k32 (s8 → s32), `ldmatrix`, `cp.async`; the fp16 form uses a lane-shuffle fallback. **Not implemented:** m16n8k8, m8n8k16, `mma.sp`, `wmma` | 3 now, 2 in principle: the same emulation technique extends to the missing shapes, and sparse `mma.sp` can be expanded to dense |
+| 11 | HIP runtime on gfx1201 / Windows | — | upstream issue #646: access violation during initialisation on an RX 9070 with HIP SDK 7.1 and ZLUDA v6-preview.76 (candle/cuBLASLt app) | 4 for this stack; a risk, not a finding |
+| 12 | OpenSSL decryption, NVRTC | CPU only | unaffected | not a GPU dependency |
+
+**Category 1, confirmed impossibility: nothing found so far.**
+
+### Row 9, the engine's kernels, in detail
+
+Three outcomes are possible, and the run tells them apart without decrypting
+anything ourselves:
+
+- **(a) The engine carries PTX.** ZLUDA translates it. Row 10 then decides
+  which instructions still need implementing.
+- **(b) The engine carries SASS that is a copy of TensorRT 10.4.0's own library
+  kernels.** NVIDIA's public builder library of the same version ships PTX for
+  97.5 % of Ampere SASS modules, in the same container. A compatibility layer
+  could load NVIDIA's own PTX build of the identical kernel instead.
+  `kernel_index.py` decides this by name and by SHA-256 of the module ZLUDA
+  received, without keeping or reporting its contents. Category 2: a change to
+  ZLUDA's module loader that keeps NVIDIA's kernels and only changes their form.
+- **(c) The engine carries SASS with no PTX counterpart anywhere** (for
+  example, kernels generated at build time). That needs SASS-to-AMDGPU binary
+  translation. It is undocumented and large, but not impossible: category 2 in
+  principle, category 3 in practice.
+
+The Ampere package is the better first target. In TensorRT 10.4's builder
+library, all sm_86 SASS has PTX siblings, while 424 Ada containers are
+SASS-only.
+
+### What "actually executes" means here
+
+Static analysis bounds the surface. It cannot say which of TensorRT's ~43,000
+kernels a given engine uses. The traced run records the calls made, the
+modules loaded and the kernel names requested during one
+`NvAFX_Load` + `NvAFX_Run`. Only those count. `kernel_index.py match` then
+classifies each requested kernel as available-as-PTX, SASS-only, or unknown.
 
 ## 6. Legal notes on specific steps
 
@@ -232,37 +295,46 @@ A technical document, not legal advice. Each step is assessed on its own.
   content. Running NVIDIA's unchanged loader, which decrypts in its normal
   operation, and recording call-level metadata is observation (s50BA). Any GPU
   modules a ZLUDA dump writes stay on the user's machine and are not shared.
-- **Route D (conversion)** would require decryption by us, so it sits on the
-  wrong side of that line regardless of technical feasibility. It is also a
+- **Kernel matching and substitution (section 5, row 9 b).** Matching compares
+  a SHA-256 of a module that NVIDIA's own loader passed to the driver with hashes
+  of NVIDIA's public TensorRT build; nothing is extracted, kept or published.
+  Substituting NVIDIA's own public PTX for an identical kernel is the same kind
+  of act as ZLUDA translating PTX: a compatibility layer handling code the
+  program supplies during normal operation. It involves no decryption by us.
+- **Converting the engine into another format** would require decryption by us, so it
+  sits on the wrong side of that line regardless of technical feasibility. It is also a
   separate act from interoperability decompilation (s50B covers obtaining
   interface information, not making a working translated copy; s50C can be
   restricted by contract).
 
-## 7. Running phase 2c/2d
+## 7. Running the AMD matrix
 
-Everything is public. On Windows (PowerShell), with Python and 7-Zip installed:
+On the RX 9070 XT machine (Windows), install Python 3.10+ (`pip install numpy scipy`),
+7-Zip, the Adrenalin driver and a HIP SDK for `gfx1201` (ZLUDA recommends a recent
+`therock-dist-windows-gfx120X` nightly; set `HIP_PATH`). Then:
 
-1. Download the Audio Effects 1.6.1 installers for **Ampere** and **Ada** from
-   the [Broadcast Download Center](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/).
-   Extract each with 7-Zip into its own folder. Do not run the installers.
-2. `git clone https://github.com/NVIDIA-Maxine/Maxine-AFX-SDK` (prebuilt
-   `samples\effects_demo\effects_demo.exe`, sample WAVs).
-3. `python compat\afx_harness.py prepare --redist <extracted Ampere folder> --out afx-ampere`
-   (and the same for Ada).
-4. Baseline, no ZLUDA:
-   `python compat\afx_harness.py run --demo <repo>\samples\effects_demo\effects_demo.exe --sdk-dir afx-ampere --model afx-ampere\models\denoiser_48k.trtpkg --input <repo>\samples\effects_demo\input_files\denoiser\48k\Fan_48k.wav --tag amd-baseline`
-5. With ZLUDA (latest release from https://github.com/vosen/ZLUDA/releases;
-   the launcher is `zluda_with.exe` or `zluda.exe` depending on version): the
-   same command with `--tag amd-zluda --wrap "<zluda>\zluda_with.exe --nvcuda <zluda>\nvcuda.dll --"`.
-6. With tracing: `--tag amd-trace --wrap "<zluda>\zluda_with.exe --nvcuda <zluda>\zluda_trace.dll --" --env ZLUDA_LOG_DIR=runs\amd-trace\zluda`,
-   then `python compat\afx_harness.py trace-summary runs\amd-trace\zluda`.
-7. Repeat 4–6 with the Ada runtime.
-8. Share each `runs\<tag>\run.json`, `stderr.txt`, `stdout.txt` and
-   `trace_summary.json`. Delete any GPU module files ZLUDA wrote and do not
-   share them.
+```
+python compat\setup_amd_test.py --dir C:\maxine --run
+```
 
-The NVIDIA reference run (2c) is the same `run` command without `--wrap`, on
-any RTX 30 or 40 card.
+That fetches NVIDIA's public Ampere and Ada runtimes (extracted with 7-Zip, not
+installed), NVIDIA's MIT sample, TensorRT 10.4.0 (only to build the kernel index)
+and the newest ZLUDA, then runs `run_matrix.py`. The matrix contains:
+
+- environment (GPU, driver, HIP runtime and SDK libraries, ZLUDA build) and ZLUDA's `cuda_check`
+- `probes.py cuda` natively and under ZLUDA: driver init, device attributes, memory, every known private table, and two PTX kernels of our own (scale; 32-lane `shfl.sync` reduction)
+- `probes.py cublas|cufft|trt` under ZLUDA's libraries and under ZLUDA's driver with NVIDIA's own libraries
+- `probes.py nvafx`: NVIDIA's loader step by step (create, model path, supported devices, load, parameters, run over the WAV, output sanity) with CC default / 8.6 / 8.6 without CUDA graphs / 8.9 (Ada)
+- the same through ZLUDA's tracer, followed by `trace-summary` and `kernel_index.py match`
+- NVIDIA's official `effects_demo.exe` under ZLUDA
+
+It writes `C:\maxine\results\summary.md` (one row per run with the last failing
+step) and `C:\maxine\results.zip`. The zip contains no NVIDIA DLLs or models, and
+no GPU modules ZLUDA may have dumped (those are listed by name and size only).
+
+The NVIDIA reference run (2c) is `probes.py nvafx` or `afx_harness.py run` on any
+RTX 30/40 machine, without ZLUDA, and `afx_harness.py compare` against the AMD
+output.
 
 ## Sources
 
@@ -279,3 +351,9 @@ any RTX 30 or 40 card.
 - ZLUDA (releases, troubleshooting, `zluda_trace`): https://github.com/vosen/ZLUDA and https://zluda.readthedocs.io/latest/troubleshooting.html
 - Third-party ZLUDA `mma.sync` probe results: https://github.com/mathiasbourgoin/Sarek/pull/431
 - CDPA 1988 ss. 50B, 50BA, 50C, 296, 296A, 296ZA, 296ZD: https://www.legislation.gov.uk/ukpga/1988/48/contents
+- ZLUDA source read for section 5 (commit eb89ae3): https://github.com/vosen/ZLUDA (`zluda/src/lib.rs`, `zluda/src/impl/module.rs`, `dark_api/src/lib.rs`, `zluda_blas`, `zluda_blaslt`, `zluda_fft`, `ptx_parser`, `ptx/lib/zluda_ptx_impl.cpp`, `zluda_common/src/constants.rs`, `zluda_windows/src/lib.rs`, `docs/src/hip_sdk.md`)
+- ZLUDA issue #646 (RX 9070 initialisation crash): https://github.com/vosen/ZLUDA/issues/646
+- ZLUDA issue #634 (cuFFT NOT_SUPPORTED under PyTorch): https://github.com/vosen/ZLUDA/issues/634
+- ZLUDA issue #521 (cuGetProcAddress gaps, KataGo): https://github.com/vosen/ZLUDA/issues/521
+- lshqqytiger ZLUDA fork: https://github.com/lshqqytiger/ZLUDA
+- TensorRT 10.4.0 Windows wheel: https://pypi.nvidia.com/tensorrt-cu12-libs/

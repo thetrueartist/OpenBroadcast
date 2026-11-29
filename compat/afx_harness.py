@@ -13,13 +13,15 @@ an AMD GPU (through ZLUDA) are directly comparable.
     python compat/afx_harness.py run --demo <path>/effects_demo.exe --sdk-dir afx-runtime \
         --model afx-runtime/models/denoiser_48k.trtpkg --input noisy_48k.wav --tag nvidia-ref
 
-    # 2. the same run on AMD through ZLUDA (Windows launcher shown; Linux uses LD_LIBRARY_PATH)
-    python compat/afx_harness.py run --demo <...> --model <...> --input noisy_48k.wav --tag amd-zluda \
-        --wrap "C:/zluda/zluda_with.exe --nvcuda C:/zluda/nvcuda.dll --"
+    # 2. the same run on AMD through ZLUDA (current launcher; Linux uses LD_LIBRARY_PATH instead)
+    python compat/afx_harness.py run --demo <...> --sdk-dir afx-runtime --model <...> --input noisy_48k.wav \
+        --tag amd-zluda --wrap "C:/zluda/zluda.exe --" --env ZLUDA_CC=8.6
 
     # 3. the same again with ZLUDA's tracer, to see the last CUDA call before a failure
-    python compat/afx_harness.py run ... --tag amd-trace \
-        --wrap "C:/zluda/zluda_with.exe --nvcuda C:/zluda/zluda_trace.dll --" --env ZLUDA_LOG_DIR=runs/amd-trace/zluda
+    python compat/afx_harness.py run ... --tag amd-trace --wrap "C:/zluda/zluda.exe --zluda-trace --" \
+        --env ZLUDA_CC=8.6 --env ZLUDA_LOG_DIR=runs/amd-trace/zluda
+
+    # compat/run_matrix.py runs all of this (and the isolation probes) in one go.
 
     # 4. compare outputs, summarise a trace
     python compat/afx_harness.py compare runs/nvidia-ref runs/amd-zluda
