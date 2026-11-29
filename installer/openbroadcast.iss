@@ -25,7 +25,7 @@ PrivilegesRequired=admin
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
-Name: "startup"; Description: "Launch {#AppName} when I sign in"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "startup"; Description: "Launch {#AppName} when I sign in (recommended, keeps the virtual camera and mic ready)"; GroupDescription: "Startup:"
 #if HaveVcam
 Name: "vcam"; Description: "Install the ""Camera ({#AppName})"" virtual camera"; GroupDescription: "Virtual devices:"
 #endif
