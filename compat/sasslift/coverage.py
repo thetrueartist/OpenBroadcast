@@ -273,6 +273,11 @@ def build(exercised_paths: list[Path]) -> dict:
     if (DATA / "sm86_decoded_opcodes.json").is_file():
         decoded = json.loads((DATA / "sm86_decoded_opcodes.json").read_text())["mnemonics"]
 
+    # At least one uniform-datapath instruction must have been exercised before alias coverage
+    # can be claimed for the rest: that is what shows uniform operand decoding works at all.
+    uniform_proof = sorted(k for k in seen if k.startswith("U") and k != "ULDC.64")
+    uniform_decoding_proven = bool(uniform_proof)
+
     def touched(op: str) -> int:
         """How many times this opcode was exercised, counting modifier-qualified forms."""
         return sum(n for k, n in seen.items() if k == op or k.startswith(op + "."))
@@ -289,6 +294,17 @@ def build(exercised_paths: list[Path]) -> dict:
                 state = "refused"
             elif hits:
                 state = "validated"
+            elif op in aliases and touched(aliases[op]) and uniform_decoding_proven:
+                # A uniform-datapath opcode shares its handler with the vector form, and the
+                # only thing that differs is which register file the operands name -- which the
+                # operand readers handle for both. ptxas decides on its own when to use the
+                # uniform path, and no source-level arrangement reliably forces it: a kernel
+                # whose arithmetic is entirely warp-uniform still came out in vector registers.
+                # So these are reported as alias coverage: the semantics are validated through
+                # the vector form, and uniform operand decoding is validated by the U* forms
+                # that ptxas did emit. That is weaker than direct validation and stronger than
+                # nothing, and conflating it with either would be wrong.
+                state = "alias"
             else:
                 state = "untested"
             rows[category].append({
@@ -307,7 +323,8 @@ def build(exercised_paths: list[Path]) -> dict:
     extra_impl = [o for o in extra_impl if o not in listed]
     extra_decoded = sorted(o for o in decoded if o not in listed)
     return {"rows": rows, "extra_implemented": extra_impl, "extra_decoded": extra_decoded,
-            "exercised_forms": dict(sorted(seen.items())), "aliases": aliases}
+            "exercised_forms": dict(sorted(seen.items())), "aliases": aliases,
+            "uniform_proof": uniform_proof}
 
 
 def render(m: dict) -> str:
@@ -329,6 +346,13 @@ def render(m: dict) -> str:
     w("  instruction was lifted and its outputs compared against NVIDIA's own compiler output.")
     w(f"* **{counts['untested']} implemented but untested** -- a handler exists and no test")
     w("  reaches it. These are *not* evidence of anything; they are code waiting for a kernel.")
+    w(f"* **{counts['alias']} alias-covered** -- a uniform-datapath opcode sharing its handler")
+    w("  with a validated vector form. ptxas decides on its own when to use the uniform register")
+    w("  file, and no source-level arrangement reliably forces it: a kernel whose arithmetic is")
+    w("  entirely warp-uniform still came out in vector registers. The semantics are validated")
+    w("  through the vector form and uniform operand decoding through the U* forms ptxas did")
+    w(f"  emit ({', '.join('`' + x + '`' for x in m['uniform_proof'])}). Weaker than direct")
+    w("  validation, stronger than nothing.")
     w(f"* **{counts['refused']} refused** -- recognised and deliberately declined, because the")
     w("  semantics cannot be established without hardware. The reason is in the handler.")
     w(f"* **{counts['absent']} absent** -- no handler. Lifting a kernel containing one fails")

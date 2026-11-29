@@ -586,6 +586,23 @@ class Interpreter:
             self.write(a[0], _f32_bits(float(v)), 32)
             return pc + 1
 
+        if op == "shf":
+            # Funnel shift. {b, a} is a 64-bit value with b as the HIGH word, shifted by n,
+            # and the result is the high word for .l or the low word for .r:
+            #   n = clamp ? min(c, 32) : c & 31
+            #   shf.l -> hi32({b,a} << n)        shf.r -> lo32({b,a} >> n)
+            lo = self.read(a[1], 32) & MASK[32]
+            hi = self.read(a[2], 32) & MASK[32]
+            c = self.read(a[3], 32) & MASK[32]
+            n = min(c, 32) if "clamp" in mods else (c & 31)
+            v = (hi << 32) | lo
+            if "l" in mods:
+                r = ((v << n) >> 32) & MASK[32]
+            else:
+                r = (v >> n) & MASK[32]
+            self.write(a[0], r, 32)
+            return pc + 1
+
         if op in ("bfe", "bfi"):
             # bfe.TYPE d, a, pos, len     extract `len` bits of a starting at `pos`
             # bfi.TYPE f, a, b, pos, len  insert the low `len` bits of a into b at `pos`

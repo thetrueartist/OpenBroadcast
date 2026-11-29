@@ -839,3 +839,92 @@ extern "C" __global__ void half2_predicate(const __half2 *x, const __half2 *y,
     seed=24,
     extra={"elements_per_thread": 2},
 ))
+
+
+# -- 25. the uniform datapath ---------------------------------------------------------------
+# ptxas routes a value through the uniform register file when it can prove the value is the
+# same in every thread of a warp. The coverage matrix showed twelve U* opcodes whose handlers
+# had never run for that reason: every earlier kernel's arithmetic depends on threadIdx. Here
+# the heavy arithmetic depends only on blockIdx and kernel arguments, which are warp-uniform,
+# and only the final store is indexed per thread.
+
+spec(KernelSpec(
+    name="uniform_datapath",
+    source=r"""
+extern "C" __global__ void uniform_datapath(const unsigned *x, unsigned *out,
+                                            int n, unsigned k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    // Everything in `u` is identical across the warp, so ptxas may keep it in uniform
+    // registers: UIMAD, ULOP3, USHF, USEL, UISETP, UPOPC, UPRMT, UBREV and friends.
+    unsigned bid = blockIdx.x;
+    unsigned u = bid * 2654435761u + k;
+    u ^= u >> 13;
+    u = u * 1274126177u;
+    u = (u > k) ? (u | 0x55u) : (u & ~0x55u);
+    u += (unsigned)__popc(u);
+    u ^= __brev(u);
+    u = __byte_perm(u, k, 0x4321u);
+    u = (u << 7) | (u >> 25);
+    out[i] = u + x[i];
+}
+""",
+    params=[Buf("x", U32), Buf("out", U32, out=True), Scalar("n", I32, 256),
+            Scalar("k", U32, 0x9E3779B9)],
+    block=64,
+    exercises=("UIMAD", "ULOP3", "USHF", "USEL", "UPOPC", "UPRMT", "UBREV"),
+    oracle=lambda b, s, n: {"out": _uniform_model(b["x"], n, int(s["k"]))},
+    seed=25,
+))
+
+
+def _uniform_model(x, n, k):
+    M = 0xFFFFFFFF
+    out = np.zeros(n, dtype=np.uint64)
+    block = 64                                 # must match the spec's block size
+    for i in range(n):
+        bid = i // block
+        u = (bid * 2654435761 + k) & M
+        u ^= u >> 13
+        u = (u * 1274126177) & M
+        u = (u | 0x55) & M if u > k else (u & (~0x55 & M))
+        u = (u + bin(u).count("1")) & M
+        u ^= int(format(u, "032b")[::-1], 2)
+        src = u | (k << 32)                    # __byte_perm(u, k, 0x4321)
+        r = 0
+        for pos, nib in enumerate([1, 2, 3, 4]):
+            r |= ((src >> (8 * nib)) & 0xFF) << (8 * pos)
+        u = r & M
+        u = ((u << 7) | (u >> 25)) & M
+        out[i] = (u + int(x[i])) & M
+    return out.astype(np.uint32)
+
+
+# -- 26. an atomic through a generic pointer ------------------------------------------------
+# ATOM (as opposed to ATOMG or ATOMS) is the generic-space form, which needs an atomic on a
+# pointer whose space is not known until run time.
+
+spec(KernelSpec(
+    name="atomic_generic",
+    source=r"""
+extern "C" __global__ void atomic_generic(const int *x, int *scratch, int *out,
+                                          int n, int mode) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __shared__ int tile[64];
+    tile[threadIdx.x & 63] = 0;
+    scratch[i] = 0;
+    // `mode` is an argument, so the space of `p` is unknown: a generic atomic.
+    int *p = mode ? &tile[threadIdx.x & 63] : &scratch[i];
+    int old = atomicAdd(p, x[i]);
+    int seen = atomicOr(p, 0);
+    out[i] = old + seen;
+}
+""",
+    params=[Buf("x", I32), Buf("scratch", I32, out=True), Buf("out", I32, out=True),
+            Scalar("n", I32, 64), Scalar("mode", I32, 1)],
+    n=64,
+    exercises=("ATOM",),
+    oracle=lambda b, s, n: {"out": b["x"].astype(np.int32)},
+    seed=26,
+))
