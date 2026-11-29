@@ -192,7 +192,10 @@ _INSN = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:@(!?U?P\d|PT)\s+)?(.+?)\s*;?\s*$
 _LABEL = re.compile(r"^\s*(\.L_x_\d+|\.L_\d+):\s*$")
 _SECTION = re.compile(r'^\s*\.section\s+\.text\.([^,\s]+)')
 _REGCOUNT = re.compile(r'SHI_REGISTERS=(\d+)')
-_SEL = r"H0_H0|H1_H1|H0_H1|H1_H0|H0|H1|B0|B1|B2|B3|B0_B0|B1_B1|B2_B2|B3_B3"
+# Sub-word selectors (half-word and byte) plus the address-scaling modifiers ptxas uses for
+# indexed shared-memory access, where R9.X4 means the register is scaled by 4 to form the address.
+_SEL = (r"H0_H0|H1_H1|H0_H1|H1_H0|H0|H1|B0_B0|B1_B1|B2_B2|B3_B3|B0|B1|B2|B3"
+        r"|X4|X8|X16|X32|X64")
 _REG = re.compile(r"^(-)?(\|)?(~)?(R\d+|RZ)(?:\.(64|128))?(?:\.(" + _SEL + r"))?(\|)?$")
 _UREG = re.compile(r"^(-)?(UR\d+|URZ)(?:\.(64|128))?$")
 _PRED = re.compile(r"^(!)?(P\d|PT)$")
@@ -203,7 +206,7 @@ _LABELREF = re.compile(r"^`\((\.[\w.]+)\)$")
 _BARRIER = re.compile(r"^B(\d+)$")
 _SREG = re.compile(r"^SR_[\w.]+$")
 _MEM_TERM = re.compile(
-    r"(?P<reg>R(?:\d+|Z)(?:\.(?:64|128))?)"
+    r"(?P<reg>R(?:\d+|Z)(?:\.(?:64|128))?(?:\.X\d+)?)"
     r"|(?P<ureg>UR(?:\d+|Z))"
     r"|(?P<off>[-+]?(?:0[xX][0-9a-fA-F]+|\d+))")
 _FLOATIMM = re.compile(r"^[-+]?(?:\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+|INF|QNAN)$", re.I)

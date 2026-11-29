@@ -23,7 +23,7 @@ import isa  # noqa: E402
 import sassir  # noqa: E402
 from ptxbuild import LiftError, PtxBuilder  # noqa: E402
 from sassir import Kernel  # noqa: E402
-from toolchain import ParamLayout, Toolchain, kernel_params  # noqa: E402
+from toolchain import ParamLayout, Toolchain, kernel_params, shared_size  # noqa: E402
 
 PTX_VERSION = "8.5"
 
@@ -80,9 +80,17 @@ def _emit_params(b: PtxBuilder, kernel: str, layout: ParamLayout) -> list[str]:
     return decls + ["PARAMS_END"] + loads
 
 
-def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86") -> LiftResult:
+def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
+                shared_bytes: int = 0) -> LiftResult:
     res = LiftResult(kernel.name, instruction_count=len(kernel.instrs))
     b = PtxBuilder(kernel.name, layout)
+    uses_shared = any(ins.op in ("LDS", "STS", "ATOMS", "LDSM") for ins in kernel.instrs)
+    if uses_shared:
+        if shared_bytes <= 0:
+            res.error = ("kernel accesses shared memory but the cubin declares no "
+                         ".nv.shared section size")
+            return res
+        b.shared_symbol = f"{kernel.name}_smem"
     chunks = _emit_params(b, kernel.name, layout)
     split = chunks.index("PARAMS_END")
     param_decls, param_loads = chunks[:split], chunks[split + 1:]
@@ -116,6 +124,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86") -> Lif
     if b.used_upairs:
         decls.append(f"\t.reg .b32 %ur<{max(b.used_upairs) + 2}>;")
     decls.append("\t.reg .pred %p<8>;")
+    if b.shared_symbol:
+        decls.append(f"\t.shared .align 16 .b8 {b.shared_symbol}[{shared_bytes}];")
     for kind, count in sorted(b._counts.items()):
         if count:
             decls.append(f"\t.reg .{_reg_type(kind)} %{kind}<{count}>;")
@@ -143,13 +153,13 @@ def _reg_type(kind: str) -> str:
 
 
 def lift_sass(sass_text: str, params: dict[str, ParamLayout], arch: str = "sm_86",
-              only: str | None = None) -> list[LiftResult]:
+              only: str | None = None, shared: dict[str, int] | None = None) -> list[LiftResult]:
     out = []
     for k in sassir.parse_sass(sass_text):
         if only and k.name != only:
             continue
         layout = params.get(k.name, ParamLayout())
-        out.append(lift_kernel(k, layout, arch))
+        out.append(lift_kernel(k, layout, arch, (shared or {}).get(k.name, 0)))
     return out
 
 
@@ -172,7 +182,9 @@ def main() -> int:
         sass = tc.disassemble(cubin)
     if a.show_sass:
         print(sass)
-    results = lift_sass(sass, kernel_params(cubin), a.arch, a.kernel or None)
+    names = [k.name for k in sassir.parse_sass(sass)]
+    shared = {n: shared_size(cubin, n) for n in names}
+    results = lift_sass(sass, kernel_params(cubin), a.arch, a.kernel or None, shared)
     rc = 0
     for r in results:
         if r.ok:

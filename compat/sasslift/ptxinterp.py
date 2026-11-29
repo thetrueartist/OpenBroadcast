@@ -118,6 +118,7 @@ class Program:
     insns: list[Insn] = field(default_factory=list)
     labels: dict[str, int] = field(default_factory=dict)
     widths: dict[str, int] = field(default_factory=dict)  # register prefix -> bit width
+    shared: dict[str, int] = field(default_factory=dict)  # .shared variable -> size in bytes
 
     def width_of(self, reg: str) -> int:
         if reg in self.widths:
@@ -132,6 +133,7 @@ _ENTRY = re.compile(r"\.(?:visible\s+)?\.?entry\s+([\w$]+)\s*\((.*?)\)\s*\{", re
 _PARAM = re.compile(r"\.param\s+(?:\.align\s+(\d+)\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
 _REGDECL = re.compile(r"\.reg\s+\.(\w+)\s+%([A-Za-z_$]+)<(\d+)>\s*$")
 _REGDECL_NAMED = re.compile(r"\.reg\s+\.(\w+)\s+([A-Za-z_$%][\w$%, ]*)$")
+_SHAREDDECL = re.compile(r"\.shared\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
 TYPE_WIDTH = {"b8": 8, "s8": 8, "u8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 16,
               "b32": 32, "u32": 32, "s32": 32, "f32": 32, "b64": 64, "u64": 64, "s64": 64,
               "f64": 64, "pred": 1, "f16x2": 32}
@@ -188,6 +190,12 @@ def parse_ptx(text: str) -> Program:
                     nm = nm.strip()
                     if nm and "<" not in nm:
                         prog.widths[nm] = TYPE_WIDTH.get(ty, 32)
+                continue
+            sm = _SHAREDDECL.match(stmt)
+            if sm:
+                ty, name, count = sm.groups()
+                unit = TYPE_WIDTH.get(ty, 32) // 8
+                prog.shared[name] = (int(count) if count else 1) * unit
                 continue
             if stmt.startswith("."):
                 continue
@@ -257,10 +265,12 @@ class Thread:
 
 
 class Interpreter:
-    def __init__(self, prog: Program, mem: Memory, param_bytes: dict[str, bytes]):
+    def __init__(self, prog: Program, mem: Memory, param_bytes: dict[str, bytes],
+                 shared_base: dict[str, int] | None = None):
         self.p = prog
         self.mem = mem
         self.params = param_bytes
+        self.shared_base = shared_base or {}
         self.regs: dict[str, int] = {}
         self.preds: dict[str, bool] = {}
 
@@ -290,6 +300,8 @@ class Interpreter:
             if tok in self.preds:
                 return 1 if self.preds[tok] else 0
             return self.regs.get(tok, 0) & MASK[width]
+        if tok in self.shared_base:
+            return self.shared_base[tok] & MASK[width]
         if re.match(r"^[A-Za-z_$][\w$]*$", tok):
             if tok in self.preds:
                 return 1 if self.preds[tok] else 0
@@ -350,6 +362,8 @@ class Interpreter:
             offset = int(s, 16) if "x" in s.lower() else int(s)
         if base in self.params:
             return offset, base
+        if base in self.shared_base:
+            return (self.shared_base[base] + offset) & MASK[64], None
         return (self.read(base, 64) + offset) & MASK[64], None
 
     def load(self, tok: str, nbytes: int) -> bytes:
@@ -786,62 +800,101 @@ class Interpreter:
         return pc + 1
 
 
-class Warp:
-    """Lockstep execution of 32 lanes, so warp-cooperative instructions can be validated.
+class Group:
+    """Lockstep execution of several threads, so cooperative instructions can be validated.
 
-    Divergence is not modelled: every active lane must take the same branch. That covers the
-    warp-uniform control flow ptxas produces for shuffle-based reductions, and anything else
-    raises rather than silently computing with the wrong lane values.
+    A group is a whole CUDA block, which is what shared memory and barriers need, and warp-level
+    instructions address lanes within each 32-thread slice of it.
+
+    Divergence is not modelled: every active thread must take the same branch. That covers the
+    warp-uniform control flow ptxas produces for shuffle reductions and tiled shared-memory
+    kernels, and anything else raises rather than silently computing with the wrong neighbours.
+    Under true lockstep a barrier is a no-op, because every thread arrives at it together.
     """
 
-    WIDTH = 32
+    WARP = 32
 
-    def __init__(self, prog: Program, mem: Memory, params: dict[str, bytes]):
+    def __init__(self, prog: Program, mem: Memory, params: dict[str, bytes], width: int,
+                 shared_base: dict[str, int] | None = None):
         self.p = prog
-        self.lanes = [Interpreter(prog, mem, params) for _ in range(self.WIDTH)]
+        self.width = width
+        self.lanes = [Interpreter(prog, mem, params, shared_base) for _ in range(width)]
+
+    def _warp_values(self, index: int) -> range:
+        """The indices of the warp containing `index`."""
+        base = index - (index % self.WARP)
+        return range(base, min(base + self.WARP, self.width))
 
     def _shuffle(self, insn: Insn, active: list[bool]) -> None:
         mode = next((m for m in insn.mods if m in ("idx", "up", "down", "bfly")), None)
         if mode is None:
             raise InterpError(f"shfl without a mode: {insn.raw}")
-        dst = insn.args[0]
-        dst_regs = [s.strip() for s in dst.split("|")]
+        dst_regs = [s.strip() for s in insn.args[0].split("|")]
         values = [lane.read(insn.args[1], 32) for lane in self.lanes]
-        deltas = [lane.read(insn.args[2], 32) for lane in self.lanes]
-        clamps = [lane.read(insn.args[3], 32) for lane in self.lanes]
         for i, lane in enumerate(self.lanes):
             if not active[i]:
                 continue
-            b, c = deltas[i], clamps[i]
+            b = lane.read(insn.args[2], 32)
+            c = lane.read(insn.args[3], 32)
             if (c & 0x1F) != 0x1F:
                 raise InterpError(f"shfl with a sub-warp segment mask {c:#x} is not modelled")
+            warp = self._warp_values(i)
+            my_lane = i % self.WARP
             if mode == "bfly":
-                j, ok = i ^ (b & 0x1F), True
+                target, ok = my_lane ^ (b & 0x1F), True
             elif mode == "idx":
-                j, ok = b & 0x1F, True
+                target, ok = b & 0x1F, True
             elif mode == "up":
-                j = i - b
-                ok = j >= 0
+                target = my_lane - b
+                ok = target >= 0
             else:
-                j = i + b
-                ok = j < self.WIDTH
-            lane.regs[dst_regs[0]] = values[j] if ok else values[i]
+                target = my_lane + b
+                ok = target < self.WARP
+            src = warp.start + target if ok and warp.start + target < self.width else i
+            lane.regs[dst_regs[0]] = values[src]
             if len(dst_regs) > 1:
                 lane.preds[dst_regs[1]] = ok
 
-    def run(self, threads: list[Thread], max_steps: int = 1_000_000) -> None:
-        if len(threads) != self.WIDTH:
-            raise InterpError(f"warp mode needs exactly {self.WIDTH} threads")
+    def _vote(self, insn: Insn, active: list[bool]) -> None:
+        """vote.sync.{ballot.b32,any.pred,all.pred,uni.pred} d, p, membermask."""
+        kind = next((m for m in insn.mods if m in ("ballot", "any", "all", "uni")), None)
+        if kind is None:
+            raise InterpError(f"vote without a kind: {insn.raw}")
+        src = insn.args[1]
+        for i, lane in enumerate(self.lanes):
+            if not active[i]:
+                continue
+            warp = self._warp_values(i)
+            bits, votes = 0, []
+            for j in warp:
+                if not active[j]:
+                    continue
+                v = bool(self.lanes[j].preds.get(src, False))
+                votes.append(v)
+                if v:
+                    bits |= 1 << (j % self.WARP)
+            if kind == "ballot":
+                lane.regs[insn.args[0]] = bits & MASK[32]
+            elif kind == "any":
+                lane.preds[insn.args[0]] = any(votes)
+            elif kind == "all":
+                lane.preds[insn.args[0]] = all(votes)
+            else:
+                lane.preds[insn.args[0]] = all(votes) or not any(votes)
+
+    def run(self, threads: list[Thread], max_steps: int = 2_000_000) -> None:
+        if len(threads) != self.width:
+            raise InterpError(f"group of {self.width} needs that many threads")
         for lane, th in zip(self.lanes, threads):
             lane.thread = th
             lane.regs = {}
             lane.preds = {}
         pc, steps = 0, 0
-        active = [True] * self.WIDTH
+        active = [True] * self.width
         while any(active) and pc < len(self.p.insns):
             steps += 1
             if steps > max_steps:
-                raise InterpError("step limit exceeded in warp mode")
+                raise InterpError("step limit exceeded in lockstep mode")
             insn = self.p.insns[pc]
             running = list(active)
             if insn.pred is not None:
@@ -853,13 +906,18 @@ class Warp:
                 self._shuffle(insn, running)
                 pc += 1
                 continue
-            if insn.op in ("bar", "membar", "fence", "activemask"):
+            if insn.op == "vote":
+                self._vote(insn, running)
+                pc += 1
+                continue
+            if insn.op in ("bar", "barrier", "membar", "fence", "activemask"):
+                # a no-op under lockstep: every thread is already at this instruction
                 pc += 1
                 continue
             targets = set()
             if insn.op in ("bra", "ret", "exit") and any(active[i] and not running[i]
-                                                         for i in range(self.WIDTH)):
-                # lanes masked off by the predicate fall through, which is divergence
+                                                         for i in range(self.width)):
+                # threads masked off by the predicate fall through, which is divergence
                 targets.add(pc + 1)
             for i, lane in enumerate(self.lanes):
                 if not running[i]:
@@ -870,35 +928,41 @@ class Warp:
                     targets.add("exit")
                 else:
                     targets.add(nxt)
-            if not running.count(True):
+            if not any(running):
                 pc += 1
                 continue
             if len(targets) > 1:
-                raise InterpError(f"divergent control flow at {insn.raw!r}: warp mode requires "
-                                  "every active lane to take the same path")
+                raise InterpError(f"divergent control flow at {insn.raw!r}: lockstep mode "
+                                  "requires every active thread to take the same path")
             only = targets.pop()
-            if only == "exit":
-                # every lane that ran has returned; lanes skipped by a predicate continue
-                pc = pc + 1
-            else:
-                pc = only
+            pc = pc + 1 if only == "exit" else only
+
+
+Warp = Group  # the warp-width case, kept under its original name
 
 
 def run_kernel_warp(ptx: str, params: dict[str, bytes], mem: Memory,
                     grid: tuple[int, int, int], block: tuple[int, int, int]) -> None:
-    """Execute the grid a warp at a time. The block size must be a multiple of 32."""
+    """Execute the grid in lockstep groups. Each block runs as one group, so shared memory and
+    barriers behave, and the block size must be a multiple of the warp width."""
     prog = parse_ptx(ptx)
-    if (block[0] * block[1] * block[2]) % Warp.WIDTH:
-        raise InterpError("warp mode needs a block size that is a multiple of 32")
-    warp = Warp(prog, mem, params)
+    size = block[0] * block[1] * block[2]
+    if size % Group.WARP:
+        raise InterpError("lockstep mode needs a block size that is a multiple of 32")
     for bz in range(grid[2]):
         for by in range(grid[1]):
             for bx in range(grid[0]):
+                shared_base = {}
+                for name, nbytes in prog.shared.items():
+                    shared_base[name] = mem.alloc(max(nbytes, 1))
+                group = Group(prog, mem, params, size, shared_base)
                 flat = [(tx, ty, tz) for tz in range(block[2]) for ty in range(block[1])
                         for tx in range(block[0])]
-                for base in range(0, len(flat), Warp.WIDTH):
-                    chunk = flat[base:base + Warp.WIDTH]
-                    warp.run([Thread(t, (bx, by, bz), block, grid) for t in chunk])
+                group.run([Thread(t, (bx, by, bz), block, grid) for t in flat])
+
+
+run_kernel_block = run_kernel_warp
+
 
 
 def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int, int, int],

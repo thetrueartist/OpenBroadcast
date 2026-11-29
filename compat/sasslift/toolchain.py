@@ -200,6 +200,30 @@ class ParamLayout:
         return sorted(self.params, key=lambda p: p.ordinal)
 
 
+def section_sizes(elf: bytes) -> dict[str, int]:
+    """Declared size of every section, including SHT_NOBITS ones such as `.nv.shared.<kernel>`,
+    whose size is the shared-memory allocation but which hold no file content."""
+    shoff = struct.unpack_from("<Q", elf, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x3A)
+
+    def sh(i):
+        return struct.unpack_from("<IIQQQQIIQQ", elf, shoff + i * shentsize)
+
+    stroff = sh(shstrndx)[4]
+    out = {}
+    for i in range(shnum):
+        name_off = sh(i)[0]
+        size = sh(i)[5]
+        end = elf.index(b"\0", stroff + name_off)
+        out[elf[stroff + name_off:end].decode(errors="replace")] = size
+    return out
+
+
+def shared_size(elf: bytes, kernel: str) -> int:
+    """Statically allocated shared memory for one kernel, in bytes."""
+    return section_sizes(elf).get(f".nv.shared.{kernel}", 0)
+
+
 def _sections(elf: bytes) -> dict[str, bytes]:
     if elf[:4] != b"\x7fELF" or elf[4] != 2:
         raise ValueError("not a 64-bit ELF")

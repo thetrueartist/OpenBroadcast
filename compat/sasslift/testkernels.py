@@ -466,3 +466,96 @@ def _warp_xor_model(x: np.ndarray, n: int) -> np.ndarray:
             nxt[i] = np.float32(v[i] + v[partner])
         v = nxt
     return v.astype(np.float32)
+
+
+# -- 14..16. shared memory, warp vote, variable shifts --------------------------------------
+
+spec(KernelSpec(
+    name="shared_tile",
+    source=r"""
+extern "C" __global__ void shared_tile(const float *x, float *out, int n) {
+    __shared__ float tile[64];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = threadIdx.x;
+    tile[t] = (i < n) ? x[i] : 0.0f;
+    __syncthreads();
+    float acc = tile[t] + tile[(t + 1) & 63] + tile[(t + 7) & 63];
+    __syncthreads();
+    if (i < n) out[i] = acc;
+}
+""",
+    params=[Buf("x", F32), Buf("out", F32, out=True), Scalar("n", I32, 128)],
+    n=128,
+    block=64,
+    exercises=("STS", "LDS", "BAR.SYNC", "LOP3", "LEA"),
+    oracle=lambda b, s, n: {"out": _shared_tile_model(b["x"], n, 64)},
+    seed=13,
+    extra={"warp": True},
+))
+
+
+def _shared_tile_model(x, n, block):
+    v = x.astype(np.float32)
+    out = np.zeros(n, dtype=np.float32)
+    for base in range(0, n, block):
+        tile = v[base:base + block].astype(np.float32)
+        for t in range(block):
+            out[base + t] = np.float32(np.float32(tile[t] + tile[(t + 1) & 63])
+                                       + tile[(t + 7) & 63])
+    return out
+
+
+spec(KernelSpec(
+    name="warp_vote",
+    source=r"""
+extern "C" __global__ void warp_vote(const float *x, unsigned *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned ballot = __ballot_sync(0xffffffff, x[i] > 0.0f);
+    out[i] = ballot;
+}
+""",
+    params=[Buf("x", F32), Buf("out", U32, out=True), Scalar("n", I32, 128)],
+    n=128,
+    exercises=("VOTE.ANY", "FSETP"),
+    oracle=lambda b, s, n: {"out": _vote_model(b["x"], n)},
+    seed=14,
+    extra={"warp": True},
+))
+
+
+def _vote_model(x, n):
+    v = x.astype(np.float32)
+    out = np.zeros(n, dtype=np.uint32)
+    for base in range(0, n, 32):
+        mask = 0
+        for lane in range(32):
+            if v[base + lane] > 0:
+                mask |= 1 << lane
+        out[base:base + 32] = np.uint32(mask)
+    return out
+
+
+spec(KernelSpec(
+    name="var_shift",
+    source=r"""
+extern "C" __global__ void var_shift(const unsigned *x, const unsigned *s, unsigned *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned v = x[i], k = s[i] & 31u;
+    out[i] = (v >> k) | (v << (31u - k));
+}
+""",
+    params=[Buf("x", U32), Buf("s", U32), Buf("out", U32, out=True), Scalar("n", I32, 256)],
+    exercises=("SHF.R.W", "SHF.L.W", "LOP3"),
+    oracle=lambda b, s, n: {"out": _var_shift_model(b["x"], b["s"])},
+    seed=15,
+))
+
+
+def _var_shift_model(x, s):
+    v = x.astype(np.uint64)
+    k = (s.astype(np.uint64) & 31)
+    right = (v >> k) & 0xFFFFFFFF
+    left = (v << (31 - k)) & 0xFFFFFFFF
+    return (right | left).astype(np.uint32)

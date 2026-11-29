@@ -425,3 +425,102 @@ def test_half2_kernel_validates_end_to_end():
     spec = next(s for s in testkernels.SPECS if s.name == "half2_convert")
     rec = validate.validate_one(tc, spec, "sm_86", verbose=False)
     assert rec["status"] == "ok", rec
+
+
+# -- shared memory, votes and variable shifts ------------------------------------------------
+
+def test_address_scaling_modifier_parses_and_scales():
+    i = sassir.parse_instruction("   /*0000*/ LDS R9, [R9.X4] ;")
+    assert i.op == "LDS"
+    assert i.operands[1] == sassir.Mem(sassir.Reg(9, sel="X4"), 0, None)
+    b = _builder()
+    b.shared_symbol = "k_smem"
+    isa.lift_instruction(b, i)
+    body = "\n".join(b.body)
+    assert "mul.lo.u32" in body and ", 4;" in body
+    assert "ld.shared" in body
+
+
+def test_shared_access_without_shared_memory_is_refused():
+    b = _builder()
+    b.shared_symbol = None
+    with pytest.raises(ptxbuild.LiftError, match="declares no shared memory"):
+        isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ STS [R7], R2 ;"))
+
+
+def test_variable_shift_wrap_and_clamp_differ():
+    wrap, clamp = {}, {}
+    for mods, into in (("SHF.R.W.U32.HI", wrap), ("SHF.R.U32.HI", clamp)):
+        b = _builder()
+        isa.lift_instruction(b, sassir.parse_instruction(f"   /*0000*/ {mods} R0, RZ, R2, R3 ;"))
+        into["body"] = "\n".join(b.body)
+    assert "and.b32" in wrap["body"] and ", 31;" in wrap["body"]
+    assert "min.u32" in clamp["body"] and ", 32;" in clamp["body"]
+
+
+def test_vote_writes_both_a_ballot_and_a_predicate():
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ VOTE.ANY R0, P1, P0 ;"))
+    body = "\n".join(b.body)
+    assert "vote.sync.ballot.b32" in body
+    assert "vote.sync.any.pred" in body
+
+
+def test_lockstep_mode_runs_shared_memory_and_barriers():
+    ptx = """
+.visible .entry k(.param .u64 k_param_0, .param .u64 k_param_1) {
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<8>;
+	.shared .align 4 .b8 k_smem[128];
+	ld.param.u64 %rd1, [k_param_0];
+	ld.param.u64 %rd2, [k_param_1];
+	mov.u32 %r1, %tid.x;
+	mul.wide.u32 %rd3, %r1, 4;
+	add.s64 %rd4, %rd1, %rd3;
+	ld.u32 %r2, [%rd4];
+	mov.u64 %rd5, k_smem;
+	add.s64 %rd6, %rd5, %rd3;
+	st.shared.u32 [%rd6], %r2;
+	bar.sync 0;
+	mov.u64 %rd7, k_smem;
+	ld.shared.u32 %r3, [%rd7];
+	add.s64 %rd8, %rd2, %rd3;
+	st.u32 [%rd8], %r3;
+	ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    src, dst = mem.alloc(4 * 32), mem.alloc(4 * 32)
+    for i in range(32):
+        mem.write(src + 4 * i, (100 + i).to_bytes(4, "little"))
+    ptxinterp.run_kernel_block(ptx, {"k_param_0": src.to_bytes(8, "little"),
+                                     "k_param_1": dst.to_bytes(8, "little")},
+                               mem, (1, 1, 1), (32, 1, 1))
+    got = [int.from_bytes(mem.read(dst + 4 * i, 4), "little") for i in range(32)]
+    # every thread reads slot 0, which thread 0 wrote before the barrier
+    assert got == [100] * 32
+
+
+def test_lockstep_mode_computes_a_ballot():
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<4>;
+	.reg .pred %p<3>;
+	ld.param.u64 %rd1, [k_param_0];
+	mov.u32 %r1, %tid.x;
+	and.b32 %r2, %r1, 1;
+	setp.eq.u32 %p1, %r2, 0;
+	vote.sync.ballot.b32 %r3, %p1, -1;
+	mul.wide.u32 %rd2, %r1, 4;
+	add.s64 %rd3, %rd1, %rd2;
+	st.u32 [%rd3], %r3;
+	ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    dst = mem.alloc(4 * 32)
+    ptxinterp.run_kernel_block(ptx, {"k_param_0": dst.to_bytes(8, "little")}, mem,
+                               (1, 1, 1), (32, 1, 1))
+    got = {int.from_bytes(mem.read(dst + 4 * i, 4), "little") for i in range(32)}
+    assert got == {0x55555555}  # even lanes voted true

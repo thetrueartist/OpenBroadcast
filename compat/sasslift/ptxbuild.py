@@ -79,6 +79,7 @@ class PtxBuilder:
     used_preds: set[int] = field(default_factory=set)
     param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
     notes: list[str] = field(default_factory=list)
+    shared_symbol: str | None = None  # name of the .shared array this kernel declares
 
     # -- naming ---------------------------------------------------------------------------
     def _fresh(self, kind: str) -> str:
@@ -384,6 +385,42 @@ class PtxBuilder:
         self.emit(f"mov.pred {self.predicate(dst.num)}, {src};")
 
     # -- addresses ------------------------------------------------------------------------
+    ADDRESS_SCALE = {"X4": 4, "X8": 8, "X16": 16, "X32": 32, "X64": 64}
+
+    def _scaled_offset(self, reg: Reg) -> str:
+        """A 32-bit address register, honouring an `.X4`-style scaling modifier."""
+        scale = self.ADDRESS_SCALE.get(reg.sel)
+        if reg.sel and scale is None:
+            raise LiftError(f"address selector .{reg.sel} is not modelled")
+        plain = Reg(reg.num, reg.size, reg.neg, reg.absolute, reg.invert, "")
+        value = self.read_b32(plain)
+        if scale and scale > 1:
+            t = self.tmp_b32()
+            self.emit(f"mul.lo.u32 {t}, {value}, {scale};")
+            value = t
+        return value
+
+    def shared_address(self, mem: Mem) -> str:
+        """A shared-memory operand. SASS addresses shared space by byte offset from its base, so
+        the offset is added to the address of the kernel's `.shared` array."""
+        if self.shared_symbol is None:
+            raise LiftError("shared-memory access in a kernel that declares no shared memory")
+        addr = self.tmp_b64()
+        self.emit(f"mov.u64 {addr}, {self.shared_symbol};")
+        if mem.ureg is not None:
+            raise LiftError("uniform-register shared addressing")
+        if mem.base is not None and not mem.base.is_zero:
+            off = self.tmp_b64()
+            self.emit(f"cvt.u64.u32 {off}, {self._scaled_offset(mem.base)};")
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {off};")
+            addr = t
+        if mem.offset:
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {mem.offset};")
+            addr = t
+        return addr
+
     def address(self, mem: Mem) -> str:
         """Flatten a SASS memory operand to one 64-bit PTX address register."""
         if mem.base is None and mem.ureg is None:
@@ -394,7 +431,7 @@ class PtxBuilder:
             addr = self.read_b64(mem.base)
         elif mem.base is not None:
             # a 32-bit base is a shared/local-window offset; widen it unsigned
-            lo = self.read_b32(mem.base)
+            lo = self._scaled_offset(mem.base)
             addr = self.tmp_b64()
             self.emit(f"cvt.u64.u32 {addr}, {lo};")
         else:

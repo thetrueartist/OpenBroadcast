@@ -85,19 +85,18 @@ Two details of the method that turned out to matter:
 
 ### Current result
 
-`python compat/sasslift/validate.py`, sm_86, 13 self-authored kernels covering 53 distinct
-opcode-and-modifier forms:
+`python compat/sasslift/validate.py`, sm_86, 16 self-authored kernels:
 
 | | |
 |---|---:|
-| lifted PTX bit-identical to NVIDIA's PTX **and** to the independent model | **13 / 13** |
-| also reproduced ptxas's exact instruction selection on reassembly | 6 / 13 |
+| lifted PTX bit-identical to NVIDIA's PTX **and** to the independent model | **16 / 16** |
+| also reproduced ptxas's exact instruction selection on reassembly | 7 / 16 |
 
-`python compat/sasslift/to_amd.py`, the same 13 kernels through **unmodified** ZLUDA:
+`python compat/sasslift/to_amd.py`, the same 16 kernels through **unmodified** ZLUDA:
 
 | | |
 |---|---:|
-| lifted PTX compiled to AMD `gfx1201` (RDNA4) code objects | **13 / 13** |
+| lifted PTX compiled to AMD `gfx1201` (RDNA4) code objects | **16 / 16** |
 
 The code objects are real: ELF machine `0xe0` (EM_AMDGPU), OS/ABI `0x40` (AMDHSA), target
 `amdgcn-amd-amdhsa-unknown-gfx1201`, one kernel descriptor each. Compiling is not executing — no
@@ -115,6 +114,9 @@ Hypotheses the differential test **confirmed** rather than assumed:
   which is how ptxas spells an f16-to-f32 conversion. NVIDIA's own PTX for the same source is
   `cvt.f32.f16`.
 * `F2FP.PACK_AB`'s first source becomes the **high** half of the packed result.
+* `SHF`'s `.W` modifier selects *wrapping* of the shift amount (mod 32) over clamping it at 32,
+  which is what makes a variable shift amount unambiguous.
+* `VOTE.ANY Rd, Pd, Ps` writes the ballot mask to `Rd` and the reduced vote to `Pd`.
 
 ### Gaps this work found in ZLUDA's PTX front end
 
@@ -135,6 +137,8 @@ against an **unmodified** ZLUDA rather than needing a patch.
 
 Moves and special registers: `MOV` `UMOV` `S2R` `S2UR` `CS2R` `ULDC` `SEL` `USEL` `PRMT` `UPRMT`
 Half precision: `HADD2` `HMUL2` `HFMA2` (including the `.F32` forms) `HMNMX2` `HSET2` `HSETP2` `F2FP`
+Shared memory: `LDS` `STS` (with `.X4`-style address scaling)
+Warp vote: `VOTE` `VOTEU`
 Integer: `IMAD` `UIMAD` `IADD3` `UIADD3` `IMNMX` `UIMNMX` `LOP3` `ULOP3` `SHF` `USHF` `LEA`
 `ULEA` `UCLEA` `ISETP` `UISETP`
 Floating point: `FADD` `FMUL` `FFMA` `FMNMX` `FSETP` `MUFU`
@@ -151,13 +155,11 @@ answer, which is worse than a refusal.
 
 Not implemented (each refuses explicitly):
 
-* Shared and local memory: `LDS`, `STS`, `LDL`, `STL` (needs the shared-size metadata and a
-  `.shared` declaration), and descriptor-form addressing `[Rx+URy]`.
+* Local memory: `LDL`, `STL`, and descriptor-form addressing `[Rx+URy]`.
+* `P2R` and `R2P`, which move the whole predicate register file to and from a general register.
 * Double precision (`DADD`, `DMUL`, `DFMA`), integer dot products (`IDP`, `DP4A`), tensor cores
   (`HMMA`, `IMMA`, `LDSM`), sparsity (`IMAD.SP`), `ATOM*`, `RED`, surfaces and textures.
-* `VOTE`, `VOTEU`, `MATCH`, `REDUX`.
-* `SHF` with a variable shift amount: at amounts >= 32 the `.CLAMP` and `.WRAP` behaviours
-  differ and have not been established here.
+* `MATCH`, `REDUX`.
 * Non-default float rounding (`.RP`, `.RM`, `.RZ`) and `.SAT`.
 * `ISETP.EX`, the 64-bit compare chain.
 
@@ -181,10 +183,12 @@ Numerical and semantic caveats where translation succeeds:
   address is a generic address after ptxas folded `cvta.to.global` away. Generic access is valid
   in any window, where `ld.global` would be undefined outside the global one.
 
-`ptxinterp` has a warp mode that runs 32 lanes in lockstep, which is what lets `SHFL` be validated
-numerically. It does not model divergence: every active lane must take the same branch, and a
-predicated branch that only some lanes take raises rather than quietly computing with the wrong
-lane values. That covers the warp-uniform control flow ptxas produces for shuffle reductions.
+`ptxinterp` has a lockstep mode that runs a whole block together, which is what lets `SHFL`,
+`VOTE`, shared memory and barriers be validated numerically. Under true lockstep a barrier is a
+no-op, because every thread is already at it. Divergence is not modelled: every active thread must
+take the same branch, and a predicated branch that only some threads take raises rather than
+quietly computing with the wrong neighbours. That covers the warp-uniform control flow ptxas
+produces for shuffle reductions and tiled shared-memory kernels.
 
 ## Licensing of what this uses
 

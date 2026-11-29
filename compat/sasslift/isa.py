@@ -408,30 +408,43 @@ def _shf(b: PtxBuilder, i: Instr) -> None:
 
     `SHF.L.U32 d, lo, n, hi` takes the low half of ({hi,lo} << n);
     `.HI` takes the high half; `.R` shifts right, with `.S32` making it arithmetic.
-    Only immediate shift amounts are implemented: for a variable amount the `.CLAMP` and
-    `.WRAP` behaviours at n >= 32 differ and are not established empirically here.
+    `.W` selects wrapping of the shift amount (mod 32) rather than clamping it at 32, which is
+    what distinguishes the two behaviours once the amount can reach 32.
     """
-    _check_mods(i, {"L", "R", "U32", "S32", "U64", "S64", "HI", "LO", "CLAMP", "WRAP"})
+    _check_mods(i, {"L", "R", "U32", "S32", "U64", "S64", "HI", "LO", "CLAMP", "WRAP", "W"})
     ops = _drop_trailing_preds(i)
     if len(ops) != 4:
         raise LiftError(f"SHF with {len(ops)} operands")
     dst, lo, amount, hi = ops
-    if not isinstance(amount, Imm):
-        raise LiftError("SHF with a non-immediate shift amount")
-    n = int(amount.value) & 0xFF
-    if n >= 32:
-        raise LiftError(f"SHF by {n} (>= 32: clamp/wrap behaviour not established)")
     right = i.mod("R")
     arithmetic = i.mod("S32", "S64")
     take_high = i.mod("HI")
+    wrap = i.mod("W")
     lo_v, hi_v = b.read_b32(lo), b.read_b32(hi)
     v = b.tmp_b64()
     b.emit(f"mov.b64 {v}, {{{lo_v}, {hi_v}}};")
+    if isinstance(amount, Imm):
+        n = int(amount.value) & 0xFF
+        if wrap:
+            n &= 31
+        elif n > 32:
+            n = 32
+        shift: str | int = n
+    else:
+        # The `.W` modifier selects wrap (amount mod 32) over clamp (amount capped at 32), which
+        # is how a variable shift amount of 32 or more is disambiguated.
+        raw = b.read_b32(amount)
+        eff = b.tmp_b32()
+        if wrap:
+            b.emit(f"and.b32 {eff}, {raw}, 31;")
+        else:
+            b.emit(f"min.u32 {eff}, {raw}, 32;")
+        shift = eff
     shifted = b.tmp_b64()
     if right:
-        b.emit(f"shr.{'s64' if arithmetic else 'u64'} {shifted}, {v}, {n};")
+        b.emit(f"shr.{'s64' if arithmetic else 'u64'} {shifted}, {v}, {shift};")
     else:
-        b.emit(f"shl.b64 {shifted}, {v}, {n};")
+        b.emit(f"shl.b64 {shifted}, {v}, {shift};")
     rlo, rhi = b.tmp_b32(), b.tmp_b32()
     b.emit(f"mov.b64 {{{rlo}, {rhi}}}, {shifted};")
     b.write_b32(dst, rhi if take_high else rlo)
@@ -1014,6 +1027,50 @@ def _stg(b: PtxBuilder, i: Instr) -> None:
 
 # -- warp communication ---------------------------------------------------------------------
 
+@handler("LDS", "STS")
+def _shared_access(b: PtxBuilder, i: Instr) -> None:
+    """Shared-memory load and store."""
+    _check_mods(i, set(LOAD_WIDTHS) | {"U", "ZD"})
+    ops = _drop_trailing_preds(i)
+    if len(ops) != 2:
+        raise LiftError(f"{i.op} with {len(ops)} operands")
+    ptx_t, words = _access_width(i)
+    if i.op == "LDS":
+        dst, mem = ops
+        if not isinstance(mem, Mem):
+            raise LiftError(f"LDS from {mem!r}")
+        addr = b.shared_address(mem)
+        if words == 1:
+            t = b.tmp_b32()
+            load_t = ptx_t if ptx_t in ("u8", "s8", "u16", "s16") else "u32"
+            b.emit(f"ld.shared.{load_t} {t}, [{addr}];")
+            b.write_b32(dst, t)
+            return
+        if not isinstance(dst, Reg):
+            raise LiftError("wide shared load into a non-register")
+        regs = [b.reg(dst.num + k) for k in range(words)]
+        b.emit(f"ld.shared.v{words}.u32 {{{', '.join(regs)}}}, [{addr}];")
+        return
+    mem, src = ops
+    if not isinstance(mem, Mem):
+        raise LiftError(f"STS to {mem!r}")
+    addr = b.shared_address(mem)
+    if words == 1:
+        val = b.read_b32(src)
+        st_t = {"u8": "u8", "s8": "u8", "u16": "u16", "s16": "u16"}.get(ptx_t, "u32")
+        if st_t != "u32":
+            tmp = b._fresh("h" if st_t == "u16" else "c")
+            b.emit(f"cvt.u{st_t[1:]}.u32 {tmp}, {val};")
+            b.emit(f"st.shared.{st_t} [{addr}], {tmp};")
+        else:
+            b.emit(f"st.shared.u32 [{addr}], {val};")
+        return
+    if not isinstance(src, Reg):
+        raise LiftError("wide shared store from a non-register")
+    regs = [b.reg(src.num + k) for k in range(words)]
+    b.emit(f"st.shared.v{words}.u32 [{addr}], {{{', '.join(regs)}}};")
+
+
 @handler("SHFL")
 def _shfl(b: PtxBuilder, i: Instr) -> None:
     """Warp shuffle. SASS has no membermask operand; the full warp is assumed active."""
@@ -1039,9 +1096,33 @@ def _shfl(b: PtxBuilder, i: Instr) -> None:
     b.write_b32(dst, t)
 
 
-@handler("VOTEU", "VOTE")
+@handler("VOTE", "VOTEU")
 def _vote(b: PtxBuilder, i: Instr) -> None:
-    raise LiftError(f"{i.op} (warp vote) is not modelled")
+    """Warp vote: a register receives the ballot mask and a predicate the reduced result.
+
+    SASS carries no member mask, so the full warp is assumed active, as for SHFL.
+    """
+    kinds = {"ANY": "any", "ALL": "all", "EQ": "uni"}
+    _check_mods(i, set(kinds))
+    kind = next((kinds[m] for m in i.mods if m in kinds), None)
+    if kind is None:
+        raise LiftError(f"{i.key}: vote kind not recognised")
+    ops = list(i.operands)
+    if len(ops) < 3:
+        raise LiftError(f"{i.op} with {len(ops)} operands")
+    dst_reg, dst_pred, src = ops[0], ops[1], ops[2]
+    if not isinstance(src, Pred):
+        raise LiftError(f"{i.op} without a predicate source")
+    srcv = b.read_pred(src)
+    b.notes.append(f"{i.op}: lifted with a full 0xffffffff member mask (SASS carries no mask)")
+    if isinstance(dst_reg, (Reg, UReg)) and not dst_reg.is_zero:
+        t = b.tmp_b32()
+        b.emit(f"vote.sync.ballot.b32 {t}, {srcv}, 0xffffffff;")
+        b.write_b32(dst_reg, t)
+    if isinstance(dst_pred, Pred) and dst_pred.num != 7:
+        q = b.tmp_pred()
+        b.emit(f"vote.sync.{kind}.pred {q}, {srcv}, 0xffffffff;")
+        b.write_pred(dst_pred, q)
 
 
 # -- control flow ---------------------------------------------------------------------------
@@ -1095,7 +1176,11 @@ def _reconverge(b: PtxBuilder, i: Instr) -> None:
 
 @handler("BAR", "BARRIER", "MEMBAR")
 def _barrier(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"SYNC", "SYNCALL", "ARV", "RED", "POPC", "AND", "OR", "DEFER_BLOCKING",
+                    "GL", "SC", "CTA", "GPU", "SYS", "VC", "ALL"})
     if i.op in ("BAR", "BARRIER"):
+        if i.mod("RED", "POPC"):
+            raise LiftError(f"{i.key} (barrier with a reduction) is not modelled")
         b.emit("bar.sync 0;")
         return
     b.emit("membar.gl;")

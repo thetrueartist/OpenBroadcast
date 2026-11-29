@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lift  # noqa: E402
 import sassir  # noqa: E402
 import testkernels  # noqa: E402
-from toolchain import Toolchain, kernel_params  # noqa: E402
+from toolchain import Toolchain, kernel_params, shared_size  # noqa: E402
 
 ELF_AMDGPU = 0xE0
 
@@ -94,7 +94,8 @@ def main() -> int:
         try:
             _, sass, cubin = tc.cu_to_sass(spec.source, a.sm)
             kern = next(k for k in sassir.parse_sass(sass) if k.name == spec.name)
-            res = lift.lift_kernel(kern, kernel_params(cubin).get(spec.name), a.sm)
+            res = lift.lift_kernel(kern, kernel_params(cubin).get(spec.name), a.sm,
+                                   shared_size(cubin, spec.name))
             if not res.ok:
                 row.update(status="lift_refused", detail=res.error)
                 rows.append(row)
