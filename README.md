@@ -121,6 +121,13 @@ Tools: `get_broadcast_state`, `set_effects`, `describe_effects`, `list_devices`,
 | Super resolution | Lanczos + AMD FidelityFX CAS-style contrast-adaptive sharpening |
 | Frame generation | Bidirectional DIS optical flow with forward-backward occlusion weighting, paced output |
 
+## Running NVIDIA's own pipeline on AMD
+
+A separate line of work looks at whether NVIDIA's original Broadcast binaries and models can run on an AMD GPU
+through translation layers and shims, with users supplying their own install. Findings so far, the specific
+blockers and the next steps are in [docs/compat-research.md](docs/compat-research.md).
+`compat/inspect_install.py` produces a read-only inventory of a local Broadcast install for that research.
+
 ## Development
 
 ```bash
