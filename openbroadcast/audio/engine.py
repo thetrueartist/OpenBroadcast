@@ -87,7 +87,7 @@ class DriftResampler:
     """Linear-interpolating resampler whose ratio follows a FIFO fill target."""
 
     def __init__(self):
-        self.pos = 0.0
+        self.pos = 1.0  # read position inside [last, *block]; 1.0 = first sample of the block
         self.last = 0.0
         self.ratio = 1.0
         self.integ = 0.0
@@ -136,8 +136,30 @@ def _pulse_portaudio_index(kind: str) -> Optional[int]:
     return None
 
 
+def _alternate_indices(kind: str, dev: devmod.AudioDevice) -> list[int]:
+    """Same physical device through other host APIs (they resample for us)."""
+    if sd is None or sys.platform != "win32":
+        return []
+    out = []
+    prefix = dev.name[:28].lower()
+    try:
+        apis = sd.query_hostapis()
+        for i, d in enumerate(sd.query_devices()):
+            ch = d["max_input_channels"] if kind == "input" else d["max_output_channels"]
+            api = apis[d["hostapi"]]["name"]
+            if ch > 0 and i != dev.index and api in ("Windows DirectSound", "MME") and \
+                    d["name"].lower().startswith(prefix[:min(len(prefix), 28)]):
+                out.append(i)
+    except Exception:  # noqa: BLE001
+        pass
+    # DirectSound before MME (lower latency)
+    return sorted(out, key=lambda i: 0 if sd.query_hostapis(sd.query_devices(i)["hostapi"])["name"]
+                  == "Windows DirectSound" else 1)
+
+
 def open_stream(kind: str, dev: Optional[devmod.AudioDevice], callback, channels: int):
-    """Open a PortAudio stream on ``dev`` (handles PulseAudio routing on Linux)."""
+    """Open a PortAudio stream on ``dev`` (handles PulseAudio routing on Linux
+    and falls back to DirectSound/MME when WASAPI rejects 48 kHz)."""
     if sd is None:
         raise RuntimeError("PortAudio / sounddevice is not available")
     env_key = "PULSE_SOURCE" if kind == "input" else "PULSE_SINK"
@@ -148,12 +170,26 @@ def open_stream(kind: str, dev: Optional[devmod.AudioDevice], callback, channels
         os.environ[env_key] = dev.pulse_name
     elif dev is not None:
         index = dev.index
-    try:
-        cls = sd.InputStream if kind == "input" else sd.OutputStream
-        s = cls(samplerate=SR, blocksize=HOP, device=index, channels=channels, dtype="float32",
-                latency="low", callback=callback, extra_settings=_hostapi_extra(kind))
+    cls = sd.InputStream if kind == "input" else sd.OutputStream
+
+    def _open(idx, extra):
+        s = cls(samplerate=SR, blocksize=HOP, device=idx, channels=channels, dtype="float32",
+                latency="low", callback=callback, extra_settings=extra)
         s.start()
         return s
+    try:
+        try:
+            return _open(index, _hostapi_extra(kind))
+        except Exception as first:  # noqa: BLE001
+            if dev is None or dev.pulse_name:
+                raise
+            for alt in _alternate_indices(kind, dev):
+                try:
+                    log.info("WASAPI open failed for %s (%s); using host API fallback", dev.name, first)
+                    return _open(alt, None)
+                except Exception:  # noqa: BLE001
+                    continue
+            raise
     finally:
         if dev is not None and dev.pulse_name:
             if old is None:

@@ -16,6 +16,8 @@ datas += collect_data_files("imageio_ffmpeg", include_py_files=False)
 binaries += collect_dynamic_libs("imageio_ffmpeg")
 if os.path.isdir("models"):
     datas.append(("models", "models"))
+if os.path.isdir("vcam"):
+    datas.append(("vcam", "vcam"))
 if os.path.isdir("skills"):
     datas.append(("skills", "skills"))
 hiddenimports += ["PySide6.QtSvg", "scipy.special._cdflib", "scipy.signal"]

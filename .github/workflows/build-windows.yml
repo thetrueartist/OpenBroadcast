@@ -20,6 +20,15 @@ jobs:
         run: python scripts/fetch_models.py
       - name: Icon
         run: python scripts/make_icon.py
+      - name: Fetch Unity Capture virtual camera filter (MIT)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/schellingb/UnityCapture/archive/refs/heads/master.zip -OutFile uc.zip
+          Expand-Archive uc.zip -DestinationPath uc
+          New-Item -ItemType Directory -Force vcam | Out-Null
+          Copy-Item uc\UnityCapture-master\Install\UnityCaptureFilter*.dll vcam\
+          Copy-Item uc\UnityCapture-master\LICENSE* vcam\ -ErrorAction SilentlyContinue
       - name: DirectML check
         run: python -c "import onnxruntime as o; print(o.__version__, o.get_available_providers())"
       - name: PyInstaller

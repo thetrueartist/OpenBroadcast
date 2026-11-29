@@ -151,6 +151,15 @@ class SettingsPage(QWidget):
         vc.setCurrentIndex(max(0, vc.findData(s.get("virtual_camera_backend", "auto"))))
         vc.currentIndexChanged.connect(lambda i: engine.state.update_settings(virtual_camera_backend=vc.itemData(i)))
         d.row("Virtual camera", vc, "OBS Studio's virtual camera driver works everywhere; install OBS once.")
+        from ..platform import vcam_install
+        if vcam_install.available():
+            from ..branding import VIRTUAL_CAMERA_NAME
+            ib = QPushButton(f"Install \u201c{VIRTUAL_CAMERA_NAME}\u201d")
+            ib.clicked.connect(lambda: engine.notify(
+                "Virtual camera registered. Restart your video apps to see it." if vcam_install.install()
+                else "Virtual camera registration was cancelled.", "info"))
+            d.row("Named virtual camera", ib, "Registers the bundled virtual camera driver (asks for administrator "
+                                              "permission once). No OBS needed.")
         if sys.platform == "win32":
             links = QHBoxLayout()
             for text, url in (("Get VB-Audio Cable", "https://vb-audio.com/Cable/"),

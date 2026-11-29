@@ -8,6 +8,7 @@ from typing import Optional
 
 import numpy as np
 
+from ..branding import VIRTUAL_CAMERA_NAME
 from ..core.log import get_logger
 
 log = get_logger("video.vcam")
@@ -20,10 +21,20 @@ except Exception:  # noqa: BLE001
 
 def backends() -> list[str]:
     if sys.platform == "win32":
-        return ["obs", "unitycapture"]
+        return ["unitycapture", "obs"]
     if sys.platform.startswith("linux"):
         return ["v4l2loopback"]
     return ["obs"]
+
+
+def _attempts(backend: str, device) -> list[tuple[str, object]]:
+    """Ordered (backend, device) pairs to try."""
+    if backend not in ("", "auto"):
+        return [(backend, device)]
+    if sys.platform == "win32":
+        # our own named Unity Capture device first, then OBS, then any Unity Capture device
+        return [("unitycapture", VIRTUAL_CAMERA_NAME), ("obs", None), ("unitycapture", None)]
+    return [(b, device) for b in backends()]
 
 
 class VirtualCamera:
@@ -47,13 +58,12 @@ class VirtualCamera:
         if pyvirtualcam is None:
             self.error = "pyvirtualcam is not installed"
             return
-        order = backends() if self.backend in ("", "auto") else [self.backend]
         last = None
-        for b in order:
+        for b, dev in _attempts(self.backend, self.device):
             try:
                 kw = {"backend": b}
-                if self.device:
-                    kw["device"] = self.device
+                if dev:
+                    kw["device"] = dev
                 self._cam = pyvirtualcam.Camera(width=w, height=h, fps=fps, fmt=pyvirtualcam.PixelFormat.BGR,
                                                 print_fps=False, **kw)
                 self.device_name = self._cam.device

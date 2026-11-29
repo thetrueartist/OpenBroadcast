@@ -1,5 +1,6 @@
 ; Inno Setup script — built by .github/workflows/build-windows.yml
 #define AppName "OpenBroadcast"
+#define HaveVcam FileExists(AddBackslash(SourcePath) + "..\dist\OpenBroadcast\vcam\UnityCaptureFilter64.dll")
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
@@ -20,11 +21,14 @@ ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=openbroadcast.ico
 UninstallDisplayIcon={app}\OpenBroadcast.exe
 WizardStyle=modern
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
 Name: "startup"; Description: "Launch {#AppName} when I sign in"; GroupDescription: "Startup:"; Flags: unchecked
+#if HaveVcam
+Name: "vcam"; Description: "Install the ""Camera ({#AppName})"" virtual camera"; GroupDescription: "Virtual devices:"
+#endif
 
 [Files]
 Source: "..\dist\OpenBroadcast\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
@@ -38,4 +42,14 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\OpenBroadcast.exe"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\OpenBroadcast.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: startup
 
 [Run]
+#if HaveVcam
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""/i:UnityCaptureName=Camera ({#AppName})"" ""{app}\vcam\UnityCaptureFilter64.dll"""; Tasks: vcam; Flags: runhidden
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""/i:UnityCaptureName=Camera ({#AppName})"" ""{app}\vcam\UnityCaptureFilter32.dll"""; Tasks: vcam; Flags: runhidden; Check: IsWin64
+#endif
 Filename: "{app}\OpenBroadcast.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+#if HaveVcam
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter64.dll"""; Flags: runhidden; RunOnceId: "vcam64"
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter32.dll"""; Flags: runhidden; RunOnceId: "vcam32"; Check: IsWin64
+#endif

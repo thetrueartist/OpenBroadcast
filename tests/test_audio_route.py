@@ -1,0 +1,43 @@
+import time
+
+import numpy as np
+
+from openbroadcast.audio.effects import AudioChain
+from openbroadcast.audio.engine import AudioRoute, BufferInjector, DriftResampler, Fifo, Recorder
+
+
+def test_fifo_wraps():
+    f = Fifo(1000)
+    for i in range(30):
+        f.write(np.full(70, i, np.float32))
+    assert len(f) == 1000
+    out = f.read(1000)
+    assert out[-1] == 29 and out[0] == 15
+
+
+def test_drift_resampler_tracks_ratio():
+    r = DriftResampler()
+    r.update(fill=4000, target=1440)  # too full -> consume faster
+    assert r.ratio > 1.0
+    y = r(np.ones(480, np.float32))
+    assert len(y) < 480 and np.allclose(y, 1.0)
+
+
+def test_route_processes_injected_audio(monkeypatch):
+    monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
+    chain = AudioChain("microphone")
+    chain.update({"room_echo_removal": {"strength": 0.5}})
+    route = AudioRoute("microphone", chain)
+    rec = Recorder(5)
+    route.taps.append(rec.tap)
+    rec.start()
+    tone = (0.3 * np.sin(np.arange(48000) * 2 * np.pi * 300 / 48000)).astype(np.float32)
+    route.injector = BufferInjector(tone)
+    route.start(None, None)  # no devices in CI: input open fails, null output drains
+    t0 = time.time()
+    while route.injector is not None and time.time() - t0 < 10:
+        time.sleep(0.05)
+    route.stop()
+    raw, proc = rec.stop()
+    assert len(raw) >= 48000 and len(proc) == len(raw)
+    assert route.in_level > -40

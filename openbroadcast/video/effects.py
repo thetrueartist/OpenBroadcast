@@ -74,23 +74,29 @@ class VideoNoiseRemoval(VideoEffect):
             self.prev = f
         else:
             diff = cv2.cvtColor(cv2.absdiff(frame, self.prev.astype(np.uint8)), cv2.COLOR_BGR2GRAY)
-            diff = cv2.GaussianBlur(diff.astype(np.float32), (0, 0), 1.5)
+            diff = cv2.GaussianBlur(diff, (5, 5), 0).astype(np.float32)
             thresh = 5.0 + 16.0 * s
             k = np.clip(1.0 - diff / thresh, 0.0, 1.0) * (0.45 + 0.4 * s)
-            k = k[..., None]
-            self.prev = self.prev * k + f * (1 - k)
+            self.prev = cv2.blendLinear(self.prev, f, k, 1.0 - k)
             f = self.prev
         ycc = cv2.cvtColor(np.clip(f, 0, 255).astype(np.uint8), cv2.COLOR_BGR2YCrCb)
-        y = ycc[..., 0].astype(np.float32) / 255.0
-        h, w = y.shape
-        # luma: self-guided filter at reduced cost
-        eps = (0.0004 + 0.003 * s)
-        y2 = guided_filter(y, y, radius=2, eps=eps)
-        ycc[..., 0] = np.clip(y2 * 255, 0, 255).astype(np.uint8)
-        # chroma noise is the dominant low-light artefact: smooth it harder
-        sc = 0.5
+        h, w = ycc.shape[:2]
+        y = ycc[..., 0].astype(np.float32) * (1 / 255.0)
+        # fast guided filter (He & Sun 2015): coefficients at half resolution
+        sw, sh = w // 2, h // 2
+        ys = cv2.resize(y, (sw, sh), interpolation=cv2.INTER_AREA)
+        eps = 0.0004 + 0.003 * s
+        kz = (3, 3)
+        mean_I = cv2.boxFilter(ys, -1, kz)
+        var_I = cv2.boxFilter(ys * ys, -1, kz) - mean_I * mean_I
+        a = var_I / (var_I + eps)
+        b = mean_I - a * mean_I
+        a = cv2.resize(cv2.boxFilter(a, -1, kz), (w, h), interpolation=cv2.INTER_LINEAR)
+        b = cv2.resize(cv2.boxFilter(b, -1, kz), (w, h), interpolation=cv2.INTER_LINEAR)
+        ycc[..., 0] = np.clip((a * y + b) * 255.0, 0, 255).astype(np.uint8)
+        # chroma noise is the dominant low-light artefact: smooth it harder at half resolution
         for c in (1, 2):
-            ch = cv2.resize(ycc[..., c], (int(w * sc), int(h * sc)), interpolation=cv2.INTER_AREA)
+            ch = cv2.resize(ycc[..., c], (sw, sh), interpolation=cv2.INTER_AREA)
             ch = cv2.bilateralFilter(ch, 5, 8 + 20 * s, 3)
             ycc[..., c] = cv2.resize(ch, (w, h), interpolation=cv2.INTER_LINEAR)
         return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
@@ -481,25 +487,28 @@ class VirtualKeyLight(VideoEffect):
             fill = 0.45 + 0.25 * n[..., 2]
             shade = (0.75 * lam + fill)[..., None] / 1.2
             color = self._light_color()
-        lin = to_linear(frame)
+        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+        lin = to_linear(small)
         # exposure: bring the face toward a well-lit level
-        if face is not None:
-            fx, fy, fw, fh = face.box.astype(int)
+        if sface is not None:
+            fx, fy, fw, fh = sface.box.astype(int)
             roi = lin[max(fy, 0):max(fy + fh, 1), max(fx, 0):max(fx + fw, 1)]
             face_l = float(np.mean(roi)) if roi.size else 0.2
         else:
-            small_lin = cv2.resize(lin, (sw, sh), interpolation=cv2.INTER_AREA).mean(axis=2)
-            face_l = float((small_lin * m_small).sum() / (m_small.sum() + 1e-6))
+            face_l = float((lin.mean(axis=2) * m_small).sum() / (m_small.sum() + 1e-6))
         expo = float(np.clip((0.30 / max(face_l, 1e-3)) ** 0.6, 0.85, 2.2))
         gain = 1.0 + self.strength * (expo * shade * color[None, None, :] - 1.0)
         gain = 1.0 + (gain - 1.0) * m_small[..., None]
-        gain = cv2.resize(gain.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
-        out = lin * gain
-        # soft shoulder to protect highlights
+        # highlight shoulder: limit gain where the (relit) image would clip
+        relit = lin * gain
+        peak = relit.max(axis=2, keepdims=True)
         knee = 0.8
-        over = out > knee
-        out = np.where(over, knee + (1 - knee) * (1 - np.exp(-(out - knee) / (1 - knee))), out)
-        return to_srgb(out)
+        target = np.where(peak > knee, knee + (1 - knee) * (1 - np.exp(-(peak - knee) / (1 - knee))), peak)
+        gain = gain * (target / np.maximum(peak, 1e-6))
+        # apply in display space: srgb_out ~= srgb_in * gain^(1/2.2)
+        g = np.power(np.maximum(gain, 1e-4), 1 / 2.2).astype(np.float32)
+        g = cv2.resize(g, (w, h), interpolation=cv2.INTER_LINEAR)
+        return cv2.convertScaleAbs(cv2.multiply(frame.astype(np.float32), g))
 
 
 # ------------------------------------------------------- virtual background
@@ -597,27 +606,36 @@ class Background(VideoEffect):
             return frame
         h, w = frame.shape[:2]
         self.last_alpha = m
-        a = m[..., None]
-        f = frame.astype(np.float32)
+        a = np.ascontiguousarray(m, dtype=np.float32)
+        inv = 1.0 - a
+        fg = frame
         if self.effect_id == "background_blur":
-            bg = self._blur(frame, m)
+            bg = np.clip(self._blur(frame, m), 0, 255).astype(np.uint8)
         elif self.effect_id == "background_replace":
             b = self._background(w, h)
             if b is None:
-                bg = self._blur(frame, m)
+                bg = np.clip(self._blur(frame, m), 0, 255).astype(np.uint8)
             else:
-                bg = b.astype(np.float32)
+                bg = b
                 if self.mode == "quality":
-                    # light wrap: let a little of the new background spill over edges
-                    edge = (a * (1 - a)) * 2.0
-                    soft = cv2.GaussianBlur(bg, (0, 0), 6)
-                    f = f * (1 - edge) + soft * edge
+                    # light wrap: let a little of the new background spill over the edges
+                    soft = self._soft_bg(bg)
+                    edge = np.clip(a * inv * 2.0, 0, 1)
+                    fg = cv2.blendLinear(frame, soft, 1.0 - edge, edge)
         else:
-            bg = np.empty_like(f)
+            bg = np.empty_like(frame)
             bg[:] = self.fill
             ctx.alpha = m
-        out = f * a + bg * (1 - a)
-        return np.clip(out, 0, 255).astype(np.uint8)
+        return cv2.blendLinear(fg, bg, a, inv)
+
+    def _soft_bg(self, bg: np.ndarray) -> np.ndarray:
+        if self._bg_cap is None and getattr(self, "_soft_key", None) is bg:
+            return self._soft
+        h, w = bg.shape[:2]
+        small = cv2.resize(bg, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+        soft = cv2.resize(cv2.GaussianBlur(small, (0, 0), 2), (w, h), interpolation=cv2.INTER_LINEAR)
+        self._soft_key, self._soft = bg, soft
+        return soft
 
 
 # ------------------------------------------------------------------ vignette
