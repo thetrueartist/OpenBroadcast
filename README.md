@@ -7,9 +7,10 @@ Virtual key light · Vignette · Video denoise · Super resolution · Frame gene
 
 ---
 
-NVIDIA Broadcast only runs on GeForce RTX cards: its effects are NVIDIA Maxine models compiled for TensorRT/CUDA,
-and they can't be translated to run on another GPU vendor. **OpenBroadcast is a from-scratch recreation of the
-whole Broadcast 2.3 feature set** built on open models and ONNX Runtime, so it runs on:
+NVIDIA Broadcast only runs on GeForce RTX cards: its effects are NVIDIA Maxine models shipped as encrypted
+TensorRT engines, already compiled for a specific NVIDIA architecture, so there is nothing you can simply point
+at another vendor's GPU. **OpenBroadcast is a from-scratch recreation of the whole Broadcast 2.3 feature set**
+built on open models and ONNX Runtime, so it runs on:
 
 * **Windows**: any DirectX 12 GPU through **DirectML**. That's Radeon RX 5000/6000/7000/9000, Radeon iGPUs,
   and Intel/NVIDIA too.
@@ -121,12 +122,42 @@ Tools: `get_broadcast_state`, `set_effects`, `describe_effects`, `list_devices`,
 | Super resolution | Lanczos + AMD FidelityFX CAS-style contrast-adaptive sharpening |
 | Frame generation | Bidirectional DIS optical flow with forward-backward occlusion weighting, paced output |
 
-## Running NVIDIA's own pipeline on AMD
+## `compat/` — interoperability research
 
-A separate line of work looks at whether NVIDIA's original Broadcast binaries and models can run on an AMD GPU
-through translation layers and shims, with users supplying their own install. Findings so far, the specific
-blockers and the next steps are in [docs/compat-research.md](docs/compat-research.md).
-`compat/inspect_install.py` produces a read-only inventory of a local Broadcast install for that research.
+A separate line of work, in `compat/`, asks what it would actually take to run NVIDIA's own pipeline on an AMD
+GPU. **None of it is wired into the app**, which keeps running on open models; it is research, and it is kept
+deliberately separate. Findings, blockers and method are in [docs/compat-research.md](docs/compat-research.md);
+`compat/inspect_install.py` produces a read-only inventory of a local Broadcast install.
+
+The largest piece of it has outgrown that question and now stands on its own:
+
+### `compat/sasslift/` — an Ampere SASS → PTX instruction lifter
+
+A general-purpose binary translator: it reads compiled NVIDIA GPU machine code and emits equivalent PTX, which
+ZLUDA then compiles for an AMD GPU. It is built and validated **exclusively against CUDA kernels written for
+this project** and compiled with NVIDIA's public toolchain. It contains no NVIDIA model weights, no extracted
+kernels and no decryption, and it has not been applied to NVIDIA's shipping engines.
+
+Established without a GPU:
+
+* **27 hand-written kernels** lift to PTX that is bit-identical to NVIDIA's own PTX for the same source, and to
+  an independent NumPy model. 9 of them also reproduce ptxas's exact instruction selection on reassembly.
+* **54/54 corpus kernels compile to gfx1201** (RDNA4) code objects through *unmodified* ZLUDA.
+* A **4000-trial differential fuzzing campaign** over int, uint, float, half and double found 2 mismatches,
+  both since fixed, and zero disagreements with the reference model.
+* **68 Ampere opcodes validated**, with every remaining one classified — alias-covered, refused by design, or
+  untested with the reason recorded. The matrix is generated from the source, not maintained by hand.
+* Unsupported semantics **refuse by name** rather than emitting PTX that might be wrong. The correctly-rounded
+  float divide/sqrt/reciprocal expansion is refused for a specific reason explained in the code.
+
+What is **not** established: that any of it executes correctly on real hardware. No GPU has been involved.
+
+| | |
+|---|---|
+| [docs/sasslift-coverage.md](docs/sasslift-coverage.md) | instruction coverage matrix, generated from the code |
+| [docs/sasslift-performance.md](docs/sasslift-performance.md) | translation cost, code size, and two optimisations measured and declined |
+| [docs/sasslift-hardware-readiness.md](docs/sasslift-hardware-readiness.md) | the one command to run on an AMD box, and the remaining uncertainties |
+| [compat/sasslift/README.md](compat/sasslift/README.md) | architecture, and why PTX rather than LLVM IR |
 
 ## Development
 
