@@ -294,6 +294,13 @@ patch, with ZLUDA's LLVM fork) compiles PTX to AMD code objects without a GPU
 - **New `mma` forms:** they translate through the patched front end and need
   only the rebuilt GPU library to link.
 
+With the patched GPU library rebuilt by ZLUDA's own clang, **every** NVIDIA
+audio module, **all 155** TensorRT runtime modules and **118 of 120** sampled
+TensorRT builder modules compile for `gfx1201`, up from 75 of 120 before the
+patch. The two left use `.extern .func` and need CUDA's run-time linker
+(`cuLinkCreate`/`AddData`/`Complete`), which ZLUDA does not implement
+(category 2; not yet known to matter for the denoiser).
+
 On RDNA4 (`gfx1201`), ZLUDA runs every `mma` through its software fallback.
 Its hardware matrix path exists only for RDNA3 (ISA 11.x). An RDNA4 WMMA path
 would be a performance improvement, not a correctness requirement

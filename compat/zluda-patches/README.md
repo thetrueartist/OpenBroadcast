@@ -23,6 +23,16 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
 | `%clock`, `%clock64` (passes, GPU library) | `%clock64` special register added; both implemented with the shader cycle counter (`sreg_clock` was referenced but never defined, so `%clock` failed at link) | TensorRT's `delayKernelEx` uses `%clock64`; an untranslatable module can break module registration |
 | cuBLASLt (`zluda_blaslt`, `zluda_common`) | implements `cublasLtMatmulAlgoInit`, `cublasLtMatmulAlgoConfigSetAttribute/GetAttribute`, `cublasLtMatmulAlgoCapGetAttribute`, `cublasLtMatmulAlgoCheck`, `cublasLtGetProperty`; `cublasLtGetVersion` no longer panics (`todo!()`); `cublasLtMatmul` accepts a NULL algorithm (documented cuBLASLt behaviour, previously `INVALID_VALUE`). Explicitly configured algorithms carry a marker and are resolved by hipBLASLt's heuristic for the concrete descriptors, cached until a descriptor changes | TensorRT 10.4 resolves these functions to restore cuBLASLt tactics stored in an engine |
 
+## Rebuilt GPU library (`bc/`)
+
+ZLUDA's build embeds the committed `ptx/lib/zluda_ptx_impl*.bc` rather than compiling the `.cpp`, so
+the patched library is shipped here, rebuilt with ZLUDA's own clang (built from its LLVM submodule,
+`rocm7101`) and AMD device libraries from the same tree, using the procedure in the `.cpp`'s header.
+`rebuild_gpu_library.sh` reproduces it from pinned sources (ROCm HIP/clr headers at `rocm-7.1.0`); a
+rebuild from fresh clones is byte-identical to `bc/SHA256SUMS`. `build_zluda_windows.py` installs these
+files before building. The bitcode includes AMD's ROCm Device Libraries (ocml), which are under the
+University of Illinois/NCSA Open Source License, alongside ZLUDA's Apache-2.0/MIT code.
+
 ## What is verified, and how
 
 - **Parser coverage** (`ptx_census/`, ZLUDA's own `ptx_parser` over every PTX module NVIDIA ships):
@@ -39,13 +49,17 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
 - **cuBLASLt algorithm handling** (`blaslt_algo_test/`): the marker/configuration encoding is unit
   tested standalone (3 tests); `zluda_blaslt` type-checks with the changes on Linux. Its Windows-only
   version lookup is not compiled here (no Windows Rust target in this environment).
-- **Offline compilation to RDNA4** (ZLUDA's `zoc`, `--arch=gfx1201`, LLVM fork `rocm7101`):
+- **Offline compilation to RDNA4 with the rebuilt library** (`zoc --arch=gfx1201`): NVAudioEffects
+  6/6 modules; TensorRT runtime 155/155; TensorRT builder sample 118/120 (the 2 left need run-time
+  linking of `.extern .func`); all 10 `mma` test kernels; `ldmatrix` x1/x2.trans; TensorRT's
+  `delayKernelEx`. Before the patch: 75/120 builder sample, 154/155 runtime.
+- **Offline compilation to RDNA4 before the library rebuild** (ZLUDA's `zoc`, `--arch=gfx1201`, LLVM fork `rocm7101`):
   all 6 NVAudioEffects modules compile to `gfx1201` code objects with all 42 NVIDIA kernels present
   (ELF machine flag `0x4e`, `amdgcn-amd-amdhsa-unknown-gfx1201`); 154 of 155 TensorRT runtime modules
   compile; the last one (`delayKernelEx`) and the 7 new `mma` forms translate and fail only at link,
   on functions that live in the GPU library still to be rebuilt.
-- **Not yet verified:** the C++ has not been compiled (it needs the clang from ZLUDA's LLVM fork,
-  being built), and nothing has executed on an AMD GPU. `compat/probes.py mma` is the hardware test:
+- **Not verified:** nothing has executed on an AMD GPU. ZLUDA's own test suite needs a ROCm GPU stack
+  to start and was not run here. `compat/probes.py mma` is the hardware test:
   one kernel per form, checked against NumPy, runnable on NVIDIA (ground truth) and on AMD under ZLUDA.
 
 - **Translation of TensorRT builder kernels** (120-module random sample of those that parse):
