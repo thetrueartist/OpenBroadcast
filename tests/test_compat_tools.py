@@ -116,3 +116,26 @@ def test_setup_and_matrix_scripts_import():
     import importlib
     for m in ("setup_amd_test", "run_matrix", "probes", "kernel_index"):
         importlib.import_module(m)
+
+
+def test_mma_probe_host_logic_round_trips_for_every_form():
+    import numpy as np
+    import probes
+    rng = np.random.default_rng(7)
+    for name in probes.MMA_FORMS:
+        lay, a, b, c, want = probes.mma_fragments(name, rng)
+        out = probes.mma_reference_output(name, lay, want, c)
+        ok, err = probes.mma_check(name, lay, out, want)
+        assert ok, (name, err)
+        bad = out.copy()
+        if bad.dtype == np.uint32:
+            bad[5, 0] ^= np.uint32(0x40000000)  # an exponent bit: a large error for every packing
+        else:
+            bad[5, 0] += 3.0
+        assert not probes.mma_check(name, lay, bad, want)[0], name
+
+
+def test_mma_probe_ptx_has_expected_operand_counts():
+    import probes
+    ptx = probes.mma_ptx("m8n8k16.row.col.s32.s8.s8.s32", 1, 1, 2, "s32")
+    assert "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%a0}, {%b0}, {%c0, %c1};" in ptx

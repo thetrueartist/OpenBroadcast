@@ -525,6 +525,197 @@ def probe_trt(args) -> int:
     return 0
 
 
+# ---- tensor-core (mma) forms used by TensorRT's Ampere kernels ----------------------------------
+# name: (PTX form, M, K, input kind, accumulator kind). Fragment layouts follow the PTX ISA.
+MMA_FORMS = {
+    "m16n8k16_f32_f16": ("m16n8k16.row.col.f32.f16.f16.f32", 16, 16, "f16", "f32"),
+    "m16n8k16_f32_bf16": ("m16n8k16.row.col.f32.bf16.bf16.f32", 16, 16, "bf16", "f32"),
+    "m16n8k16_f16_f16": ("m16n8k16.row.col.f16.f16.f16.f16", 16, 16, "f16", "f16"),
+    "m16n8k8_f32_f16": ("m16n8k8.row.col.f32.f16.f16.f32", 16, 8, "f16", "f32"),
+    "m16n8k8_f16_f16": ("m16n8k8.row.col.f16.f16.f16.f16", 16, 8, "f16", "f16"),
+    "m16n8k8_f32_bf16": ("m16n8k8.row.col.f32.bf16.bf16.f32", 16, 8, "bf16", "f32"),
+    "m16n8k8_f32_tf32": ("m16n8k8.row.col.f32.tf32.tf32.f32", 16, 8, "tf32", "f32"),
+    "m16n8k32_s32_s8": ("m16n8k32.row.col.s32.s8.s8.s32", 16, 32, "s8", "s32"),
+    "m16n8k16_s32_s8": ("m16n8k16.row.col.s32.s8.s8.s32", 16, 16, "s8", "s32"),
+    "m8n8k16_s32_s8": ("m8n8k16.row.col.s32.s8.s8.s32", 8, 16, "s8", "s32"),
+}
+_EPC = {"f16": 2, "bf16": 2, "tf32": 1, "s8": 4}
+
+
+def mma_layout(M: int, K: int, kind: str, acc: str):
+    """Per-lane register contents as lists of (row, col) element coordinates, per the PTX ISA."""
+    epc = _EPC[kind]
+    halves = (K // epc) // 4
+    lanes = []
+    for lane in range(32):
+        g, t = lane >> 2, lane & 3
+        a, b = [], []
+        for h in range(halves):
+            for row in ([g, g + 8] if M == 16 else [g]):
+                a.append([(row, (t + 4 * h) * epc + e) for e in range(epc)])
+            b.append([((t + 4 * h) * epc + e, g) for e in range(epc)])
+        rows = [g, g + 8] if M == 16 else [g]
+        if acc == "f16":
+            c = [[(r, 2 * t), (r, 2 * t + 1)] for r in rows]
+        else:
+            c = [[(r, 2 * t + i)] for r in rows for i in range(2)]
+        lanes.append((a, b, c))
+    return lanes
+
+
+def _q(x: np.ndarray, kind: str) -> np.ndarray:
+    if kind == "f16":
+        return x.astype(np.float16).astype(np.float64)
+    if kind == "bf16":
+        return (np.ascontiguousarray(x, np.float32).view(np.uint32) & 0xFFFF0000).view(np.float32).astype(np.float64)
+    if kind == "tf32":
+        return (np.ascontiguousarray(x, np.float32).view(np.uint32) & 0xFFFFE000).view(np.float32).astype(np.float64)
+    return x.astype(np.float64)
+
+
+def _pack(vals, kind: str) -> int:
+    if kind == "f16":
+        return int(np.array(vals, np.float16).view(np.uint16)[0]) | (int(np.array(vals, np.float16).view(np.uint16)[1]) << 16)
+    if kind == "bf16":
+        u = np.array(vals, np.float32).view(np.uint32) >> 16
+        return int(u[0]) | (int(u[1]) << 16)
+    if kind == "tf32":
+        return int(np.array(vals, np.float32).view(np.uint32)[0])
+    return int(np.array(vals, np.int8).view(np.uint8).astype(np.uint32) @ np.array([1, 1 << 8, 1 << 16, 1 << 24], np.uint32))
+
+
+def mma_ptx(form: str, na: int, nb: int, nc: int, acc: str) -> str:
+    ld_c = "ld.global.f32" if acc == "f32" else "ld.global.b32"
+    st_d = "st.global.f32" if acc == "f32" else "st.global.b32"
+    regs = lambda p, n: "{" + ", ".join(f"%{p}{i}" for i in range(n)) + "}"
+    lines = [".version 7.0", ".target sm_80", ".address_size 64", "",
+             ".visible .entry mma_test(.param .u64 pa, .param .u64 pb, .param .u64 pc, .param .u64 pd)", "{",
+             f"    .reg .b32 %a<{na}>;", f"    .reg .b32 %b<{nb}>;",
+             f"    .reg .{'f32' if acc == 'f32' else 'b32'} %c<{nc}>;", f"    .reg .{'f32' if acc == 'f32' else 'b32'} %d<{nc}>;",
+             "    .reg .b32 %lane;", "    .reg .b64 %p<4>;", "    .reg .b64 %q<4>;", "    .reg .b64 %off<4>;",
+             "    mov.u32 %lane, %tid.x;"]
+    for i, (nm, n) in enumerate((("pa", na), ("pb", nb), ("pc", nc), ("pd", nc))):
+        lines += [f"    ld.param.u64 %p{i}, [{nm}];", f"    cvta.to.global.u64 %p{i}, %p{i};",
+                  f"    mul.wide.u32 %off{i}, %lane, {4 * n};", f"    add.s64 %q{i}, %p{i}, %off{i};"]
+    lines += [f"    ld.global.b32 %a{i}, [%q0+{4 * i}];" for i in range(na)]
+    lines += [f"    ld.global.b32 %b{i}, [%q1+{4 * i}];" for i in range(nb)]
+    lines += [f"    {ld_c} %c{i}, [%q2+{4 * i}];" for i in range(nc)]
+    lines += [f"    mma.sync.aligned.{form} {regs('d', nc)}, {regs('a', na)}, {regs('b', nb)}, {regs('c', nc)};"]
+    lines += [f"    {st_d} [%q3+{4 * i}], %d{i};" for i in range(nc)]
+    lines += ["    ret;", "}", ""]
+    return "\n".join(lines)
+
+
+def mma_fragments(name: str, rng):
+    """Random A, B, C for one mma form, packed into per-lane registers, plus the expected D."""
+    form, M, K, kind, acc = MMA_FORMS[name]
+    lay = mma_layout(M, K, kind, acc)
+    if kind == "s8":
+        A = rng.integers(-20, 20, (M, K)); B = rng.integers(-20, 20, (K, 8)); Cm = rng.integers(-500, 500, (M, 8))
+        want = (A @ B + Cm).astype(np.float64)
+    else:
+        A = rng.standard_normal((M, K)).astype(np.float32); B = rng.standard_normal((K, 8)).astype(np.float32)
+        Cm = rng.standard_normal((M, 8)).astype(np.float32)
+        Cq = Cm.astype(np.float16).astype(np.float64) if acc == "f16" else Cm.astype(np.float64)
+        want = _q(A, kind) @ _q(B, kind) + Cq
+    a_host = np.array([[_pack([A[r, c] for r, c in reg], kind) for reg in lay[l][0]] for l in range(32)], np.uint32)
+    b_host = np.array([[_pack([B[r, c] for r, c in reg], kind) for reg in lay[l][1]] for l in range(32)], np.uint32)
+    if acc == "f32":
+        c_host = np.array([[Cm[reg[0]] for reg in lay[l][2]] for l in range(32)], np.float32)
+    elif acc == "f16":
+        c_host = np.array([[_pack([Cm[rc] for rc in reg], "f16") for reg in lay[l][2]] for l in range(32)], np.uint32)
+    else:
+        c_host = np.array([[np.int32(Cm[reg[0]]).view(np.uint32) for reg in lay[l][2]] for l in range(32)], np.uint32)
+    return lay, a_host, b_host, c_host, want
+
+
+def mma_unpack(name: str, lay, out: np.ndarray) -> np.ndarray:
+    form, M, K, kind, acc = MMA_FORMS[name]
+    got = np.zeros((M, 8))
+    for l in range(32):
+        for i, reg in enumerate(lay[l][2]):
+            if acc == "f32":
+                got[reg[0]] = out[l, i]
+            elif acc == "f16":
+                halves = np.array([out[l, i]], np.uint32).view(np.float16)
+                got[reg[0]], got[reg[1]] = halves[0], halves[1]
+            else:
+                got[reg[0]] = np.uint32(out[l, i]).view(np.int32)
+    return got
+
+
+def mma_check(name: str, lay, out: np.ndarray, want: np.ndarray) -> tuple[bool, float]:
+    kind, acc = MMA_FORMS[name][3], MMA_FORMS[name][4]
+    got = mma_unpack(name, lay, out)
+    if kind == "s8":
+        return bool(np.array_equal(got, want)), float(np.max(np.abs(got - want)))
+    err = float(np.max(np.abs(got - want)) / (np.max(np.abs(want)) + 1e-12))
+    return err < (2e-2 if acc == "f16" else 2e-3), err
+
+
+def mma_reference_output(name: str, lay, want: np.ndarray, like: np.ndarray) -> np.ndarray:
+    """What a correct GPU would write back: D packed into the per-lane D fragment (for tests)."""
+    acc = MMA_FORMS[name][4]
+    out = np.zeros_like(like)
+    for l in range(32):
+        for i, reg in enumerate(lay[l][2]):
+            if acc == "f32":
+                out[l, i] = want[reg[0]]
+            elif acc == "f16":
+                out[l, i] = _pack([want[rc] for rc in reg], "f16")
+            else:
+                out[l, i] = np.int32(want[reg[0]]).view(np.uint32)
+    return out
+
+
+def probe_mma(args) -> int:
+    rec = Record("mma", args)
+    try:
+        cu = Cuda()
+    except OSError as e:
+        rec.step("load nvcuda", False, detail=str(e))
+        rec.finish("driver library not loadable")
+        return 0
+    rec.step("load nvcuda", True, detail=cu.path)
+    if not cu.init_context(rec):
+        rec.finish("driver init failed")
+        return 0
+    L = cu.lib
+    rng = np.random.default_rng(3)
+    forms = [f for f in MMA_FORMS if not args.forms or f in args.forms.split(",")]
+    for name in forms:
+        form, M, K, kind, acc = MMA_FORMS[name]
+        lay, a_host, b_host, c_host, want = mma_fragments(name, rng)
+        na, nb, nc = len(lay[0][0]), len(lay[0][1]), len(lay[0][2])
+        mod = C.c_void_p()
+        rc = L.cuModuleLoadData(C.byref(mod), mma_ptx(form, na, nb, nc, acc).encode())
+        if rc:
+            rec.step(f"mma {name}: load PTX", False, cu.name(rc))
+            continue
+        fn = C.c_void_p()
+        rc = L.cuModuleGetFunction(C.byref(fn), mod, b"mma_test")
+        if rc:
+            rec.step(f"mma {name}: get function", False, cu.name(rc))
+            continue
+        try:
+            bufs = [cu.alloc(x.nbytes) for x in (a_host, b_host, c_host, c_host)]
+            for d, x in zip(bufs[:3], (a_host, b_host, c_host)):
+                cu.htod(d, x)
+            ptrs = [C.c_uint64(d) for d in bufs]
+            params = (C.c_void_p * 4)(*[C.addressof(p_) for p_ in ptrs])
+            rc = L.cuLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, None, params, None) or L.cuCtxSynchronize()
+            out = np.empty_like(c_host)
+            cu.dtoh(out, bufs[3])
+        except RuntimeError as e:
+            rec.step(f"mma {name}", False, detail=str(e))
+            continue
+        ok, err = mma_check(name, lay, out, want)
+        rec.step(f"mma {name}", rc == 0 and ok, cu.name(rc), detail={"max_err": err})
+    ok = all(s["ok"] for s in rec.data["steps"])
+    rec.finish("all mma forms correct" if ok else "some mma forms unsupported or wrong")
+    return 0
+
+
 def read_wav_mono(path: str) -> tuple[np.ndarray, int]:
     with wave.open(path, "rb") as w:
         sr, ch, sw, n = w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()
@@ -655,7 +846,7 @@ def probe_nvafx(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("probe", choices=["cuda", "cublas", "cufft", "trt", "nvafx"])
+    ap.add_argument("probe", choices=["cuda", "cublas", "cufft", "trt", "nvafx", "mma"])
     ap.add_argument("--runtime", default="", help="folder from 'afx_harness.py prepare'")
     ap.add_argument("--out", default="results")
     ap.add_argument("--tag", default="")
@@ -664,9 +855,10 @@ def main() -> int:
     ap.add_argument("--effect", default="denoiser")
     ap.add_argument("--intensity", type=float, default=1.0)
     ap.add_argument("--no-cuda-graph", action="store_true")
+    ap.add_argument("--forms", default="", help="mma: comma-separated subset")
     args = ap.parse_args()
     fn = {"cuda": probe_cuda, "cublas": probe_cublas, "cufft": probe_cufft, "trt": probe_trt,
-          "nvafx": probe_nvafx}[args.probe]
+          "nvafx": probe_nvafx, "mma": probe_mma}[args.probe]
     try:
         return fn(args)
     except Exception:  # noqa: BLE001

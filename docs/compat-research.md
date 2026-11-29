@@ -254,6 +254,36 @@ The Ampere package is the better first target. In TensorRT 10.4's builder
 library, all sm_86 SASS has PTX siblings, while 424 Ada containers are
 SASS-only.
 
+### ZLUDA's parser on NVIDIA's real PTX (measured)
+
+ZLUDA's own `ptx_parser`, run over every PTX module NVIDIA ships with the
+audio runtime and TensorRT 10.4.0.26 [S, measured with ZLUDA's code]:
+
+| Source | Modules | Parsed cleanly by ZLUDA `eb89ae3` | With this project's patch |
+|---|---:|---:|---:|
+| NVAudioEffects.dll 1.6.1.2 | 6 | 5 | **6** |
+| TensorRT `nvinfer_10.dll` | 155 | 153 | **155** |
+| TensorRT builder library | 7,408 | 5,064 | **6,936** |
+
+What was missing, and its category:
+
+- `set.eq.f16.f16` in NVIDIA's own `ConvertPowerToDbKernelHalf` (cuda_fp16's
+  `hlog10`): ZLUDA already implemented `set` but listed only `.u32/.s32/.f32`
+  destinations. A one-line parser fix (category 2, done).
+- `mma` m16n8k8 (tf32, f16, bf16), f16-accumulate m16n8k16, int8 m16n8k16 and
+  m8n8k16, `.satfinite`: category 2, implemented in the patch
+  (`compat/zluda-patches/`). The lane-exchange algorithm was validated by
+  simulation; the GPU code is written but not yet compiled or run.
+- Module-level `.pragma "abi_param_reg all"`, scalar `fma.rn.bf16`: category
+  2, done.
+- Sparse `mma.sp` with `ordered_metadata` (446 builder modules): category 2,
+  not yet implemented.
+
+On RDNA4 (`gfx1201`), ZLUDA runs every `mma` through its software fallback.
+Its hardware matrix path exists only for RDNA3 (ISA 11.x). An RDNA4 WMMA path
+would be a performance improvement, not a correctness requirement
+(category 2).
+
 ### What "actually executes" means here
 
 Static analysis bounds the surface. It cannot say which of TensorRT's ~43,000

@@ -6,7 +6,8 @@
         [--runtime-ada C:\\maxine\\afx-ada] [--index trt104_index.json.gz] --out C:\\maxine\\results
 
 Runs, each in its own process with a timeout:
-  environment report; ZLUDA's own cuda_check; every probe in compat/probes.py natively, under
+  environment report; ZLUDA's own cuda_check; every probe in compat/probes.py (including one
+  tensor-core test per mma form used by TensorRT) natively, under
   ZLUDA (all libraries replaced) and under ZLUDA with only the driver replaced (NVIDIA's own
   cuBLAS/cuFFT on top); NVIDIA's loader step by step with the reported compute capability set to
   ZLUDA's default, Ampere (8.6) and Ada (8.9), with and without CUDA graphs; NVIDIA's official
@@ -181,7 +182,7 @@ def main() -> int:
         add("zluda_cuda_check", Z + [str(zl / "cuda_check.exe")], cc_unset)
     print("probes")
     add("native_cuda", probe_cmd("cuda", a, "", "native"), cc_unset, "native", "cuda")
-    for probe in ("cuda", "cublas", "cufft", "trt"):
+    for probe in ("cuda", "mma", "cublas", "cufft", "trt"):
         add(f"zluda_{probe}", Z + probe_cmd(probe, a, a.runtime, "zluda"), cc_unset, "zluda", probe)
     for probe in ("cublas", "cufft", "trt"):
         add(f"zluda_driver_only_{probe}", Z_DRIVER_ONLY + probe_cmd(probe, a, a.runtime, "zluda_driver_only"),
