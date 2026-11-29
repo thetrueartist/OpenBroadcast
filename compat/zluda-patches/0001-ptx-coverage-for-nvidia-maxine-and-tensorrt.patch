@@ -492,3 +492,639 @@ index 16ec787..bd52eed 100644
      use crate::first_optional;
      use crate::module;
      use crate::multi_variable;
+diff --git a/zluda_blaslt/src/algo.rs b/zluda_blaslt/src/algo.rs
+new file mode 100644
+index 0000000..2f0f868
+--- /dev/null
++++ b/zluda_blaslt/src/algo.rs
+@@ -0,0 +1,249 @@
++//! Explicitly configured cuBLASLt algorithms (`cublasLtMatmulAlgoInit` +
++//! `cublasLtMatmulAlgoConfigSetAttribute`), as used by applications that store a tuned algorithm
++//! and restore it later (TensorRT does this for its cuBLASLt tactics).
++//!
++//! NVIDIA's algorithm id, tile, stages, split-k etc. describe kernels that exist only in NVIDIA's
++//! cuBLASLt. On hipBLASLt they are recorded, reported back unchanged, and the actual algorithm is
++//! chosen by hipBLASLt's heuristic for the concrete problem when the algorithm is checked or used.
++//! The computed product is the same matrix multiplication; only the kernel choice differs.
++//!
++//! Layout of `cublasLtMatmulAlgo_t::data` (8 x u64):
++//!   [0], [1], [2]  hipBLASLt algorithm bytes and max workspace (existing ZLUDA encoding)
++//!   [3]            DEFERRED_MAGIC when the algorithm still has to be resolved by heuristic
++//!   [4]..[7]       recorded NVIDIA configuration (see `Config`)
++
++use cuda_types::cublaslt::*;
++
++pub const DEFERRED_MAGIC: u64 = 0x5A4C_5544_414C_4730; // "ZLUDALG0"
++
++#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Config {
++    pub algo_id: i32,
++    pub tile_id: u32,
++    pub splitk_num: u32,
++    pub reduction_scheme: u32,
++    pub cta_swizzling: u32,
++    pub custom_option: u32,
++    pub stages_id: u32,
++    pub inner_shape_id: u16,
++    pub cluster_shape_id: u16,
++}
++
++pub fn is_deferred(algo: &cublasLtMatmulAlgo_t) -> bool {
++    algo.data[3] == DEFERRED_MAGIC
++}
++
++pub fn deferred(algo_id: i32) -> cublasLtMatmulAlgo_t {
++    let mut algo = cublasLtMatmulAlgo_t { data: [0; 8] };
++    algo.data[3] = DEFERRED_MAGIC;
++    store(
++        &mut algo,
++        &Config {
++            algo_id,
++            ..Config::default()
++        },
++    );
++    algo
++}
++
++pub fn load(algo: &cublasLtMatmulAlgo_t) -> Config {
++    let d = &algo.data;
++    Config {
++        algo_id: d[4] as u32 as i32,
++        tile_id: (d[4] >> 32) as u32,
++        splitk_num: d[5] as u32,
++        reduction_scheme: (d[5] >> 32) as u32,
++        cta_swizzling: d[6] as u32,
++        custom_option: (d[6] >> 32) as u32,
++        stages_id: d[7] as u32,
++        inner_shape_id: (d[7] >> 32) as u16,
++        cluster_shape_id: (d[7] >> 48) as u16,
++    }
++}
++
++pub fn store(algo: &mut cublasLtMatmulAlgo_t, c: &Config) {
++    algo.data[4] = (c.algo_id as u32 as u64) | ((c.tile_id as u64) << 32);
++    algo.data[5] = (c.splitk_num as u64) | ((c.reduction_scheme as u64) << 32);
++    algo.data[6] = (c.cta_swizzling as u64) | ((c.custom_option as u64) << 32);
++    algo.data[7] =
++        (c.stages_id as u64) | ((c.inner_shape_id as u64) << 32) | ((c.cluster_shape_id as u64) << 48);
++}
++
++/// Size in bytes of each configuration attribute, per cuBLASLt's documentation.
++pub fn config_attribute_size(attr: cublasLtMatmulAlgoConfigAttributes_t) -> Option<usize> {
++    use cublasLtMatmulAlgoConfigAttributes_t as A;
++    Some(match attr {
++        A::CUBLASLT_ALGO_CONFIG_ID => 4,
++        A::CUBLASLT_ALGO_CONFIG_TILE_ID
++        | A::CUBLASLT_ALGO_CONFIG_SPLITK_NUM
++        | A::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME
++        | A::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING
++        | A::CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION
++        | A::CUBLASLT_ALGO_CONFIG_STAGES_ID => 4,
++        A::CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID | A::CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID => 2,
++        _ => return None,
++    })
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum AttrError {
++    Unknown,
++    BadSize,
++}
++
++pub fn set_config(
++    algo: &mut cublasLtMatmulAlgo_t,
++    attr: cublasLtMatmulAlgoConfigAttributes_t,
++    buf: &[u8],
++) -> Result<(), AttrError> {
++    use cublasLtMatmulAlgoConfigAttributes_t as A;
++    let size = config_attribute_size(attr).ok_or(AttrError::Unknown)?;
++    if buf.len() != size {
++        return Err(AttrError::BadSize);
++    }
++    let v32 = || u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
++    let v16 = || u16::from_ne_bytes([buf[0], buf[1]]);
++    let mut c = load(algo);
++    match attr {
++        A::CUBLASLT_ALGO_CONFIG_ID => c.algo_id = v32() as i32,
++        A::CUBLASLT_ALGO_CONFIG_TILE_ID => c.tile_id = v32(),
++        A::CUBLASLT_ALGO_CONFIG_SPLITK_NUM => c.splitk_num = v32(),
++        A::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME => c.reduction_scheme = v32(),
++        A::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING => c.cta_swizzling = v32(),
++        A::CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION => c.custom_option = v32(),
++        A::CUBLASLT_ALGO_CONFIG_STAGES_ID => c.stages_id = v32(),
++        A::CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID => c.inner_shape_id = v16(),
++        A::CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID => c.cluster_shape_id = v16(),
++        _ => return Err(AttrError::Unknown),
++    }
++    store(algo, &c);
++    Ok(())
++}
++
++/// Returns the attribute value as little-endian bytes of its documented size.
++pub fn get_config(
++    algo: &cublasLtMatmulAlgo_t,
++    attr: cublasLtMatmulAlgoConfigAttributes_t,
++) -> Result<Vec<u8>, AttrError> {
++    use cublasLtMatmulAlgoConfigAttributes_t as A;
++    let c = load(algo);
++    Ok(match attr {
++        A::CUBLASLT_ALGO_CONFIG_ID => c.algo_id.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_TILE_ID => c.tile_id.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_SPLITK_NUM => c.splitk_num.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME => c.reduction_scheme.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING => c.cta_swizzling.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION => c.custom_option.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_STAGES_ID => c.stages_id.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID => c.inner_shape_id.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID => c.cluster_shape_id.to_ne_bytes().to_vec(),
++        _ => return Err(AttrError::Unknown),
++    })
++}
++
++/// Capability values reported for any algorithm. They describe what this implementation accepts:
++/// the recorded tile/stages ids are reported as supported so a stored configuration validates.
++pub fn get_capability(
++    algo: &cublasLtMatmulAlgo_t,
++    attr: cublasLtMatmulAlgoCapAttributes_t,
++) -> Result<Vec<u8>, AttrError> {
++    use cublasLtMatmulAlgoCapAttributes_t as A;
++    let c = load(algo);
++    Ok(match attr {
++        A::CUBLASLT_ALGO_CAP_SPLITK_SUPPORT => 1i32.to_ne_bytes().to_vec(),
++        // CUBLASLT_REDUCTION_SCHEME_MASK: NONE | INPLACE | COMPUTE_TYPE | OUTPUT_TYPE
++        A::CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK => 0x0fu32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT => 1u32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_STRIDED_BATCH_SUPPORT => 1i32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_OUT_OF_PLACE_RESULT_SUPPORT => 1i32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_UPLO_SUPPORT => 0i32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_TILE_IDS => c.tile_id.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX => 0i32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_CUSTOM_MEMORY_ORDER => 0i32.to_ne_bytes().to_vec(),
++        // host and device pointer modes
++        A::CUBLASLT_ALGO_CAP_POINTER_MODE_MASK => 0x3u32.to_ne_bytes().to_vec(),
++        // DEFAULT | RELU | BIAS (RELU_BIAS is their combination)
++        A::CUBLASLT_ALGO_CAP_EPILOGUE_MASK => 0x7u32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_STAGES_IDS => c.stages_id.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_LD_NEGATIVE => 0i32.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS => 0u64.to_ne_bytes().to_vec(),
++        A::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES
++        | A::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES
++        | A::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES
++        | A::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES => 4u32.to_ne_bytes().to_vec(),
++        _ => return Err(AttrError::Unknown),
++    })
++}
++
++/// Copies an attribute value into a caller buffer following cuBLASLt's size-query convention:
++/// `size_in_bytes == 0` only reports the size; a too-small buffer is an error.
++pub unsafe fn write_attribute(
++    value: &[u8],
++    buf: *mut ::core::ffi::c_void,
++    size_in_bytes: usize,
++    size_written: *mut usize,
++) -> Result<(), AttrError> {
++    if !size_written.is_null() {
++        *size_written = value.len();
++    }
++    if size_in_bytes == 0 {
++        return Ok(());
++    }
++    if size_in_bytes < value.len() || buf.is_null() {
++        return Err(AttrError::BadSize);
++    }
++    std::ptr::copy_nonoverlapping(value.as_ptr(), buf.cast::<u8>(), value.len());
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use cublasLtMatmulAlgoConfigAttributes_t as A;
++
++    #[test]
++    fn deferred_round_trip() {
++        let mut algo = deferred(42);
++        assert!(is_deferred(&algo));
++        assert_eq!(load(&algo).algo_id, 42);
++        set_config(&mut algo, A::CUBLASLT_ALGO_CONFIG_TILE_ID, &17u32.to_ne_bytes()).unwrap();
++        set_config(&mut algo, A::CUBLASLT_ALGO_CONFIG_STAGES_ID, &9u32.to_ne_bytes()).unwrap();
++        set_config(&mut algo, A::CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &3u16.to_ne_bytes()).unwrap();
++        set_config(&mut algo, A::CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &4u32.to_ne_bytes()).unwrap();
++        let c = load(&algo);
++        assert_eq!((c.algo_id, c.tile_id, c.stages_id, c.cluster_shape_id, c.splitk_num), (42, 17, 9, 3, 4));
++        assert_eq!(get_config(&algo, A::CUBLASLT_ALGO_CONFIG_TILE_ID).unwrap(), 17u32.to_ne_bytes());
++        assert!(is_deferred(&algo), "configuration must not clobber the marker");
++        assert_eq!(algo.data[0], 0, "hip algorithm words stay untouched");
++    }
++
++    #[test]
++    fn sizes_are_enforced() {
++        let mut algo = deferred(1);
++        assert_eq!(set_config(&mut algo, A::CUBLASLT_ALGO_CONFIG_TILE_ID, &[1, 2]), Err(AttrError::BadSize));
++        assert_eq!(
++            set_config(&mut algo, cublasLtMatmulAlgoConfigAttributes_t(99), &[0; 4]),
++            Err(AttrError::Unknown)
++        );
++        let mut written = 0usize;
++        let v = get_config(&algo, A::CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID).unwrap();
++        unsafe { write_attribute(&v, std::ptr::null_mut(), 0, &mut written) }.unwrap();
++        assert_eq!(written, 2);
++        let mut small = [0u8; 1];
++        assert_eq!(
++            unsafe { write_attribute(&v, small.as_mut_ptr().cast(), 1, &mut written) },
++            Err(AttrError::BadSize)
++        );
++    }
++
++    #[test]
++    fn capabilities_report_recorded_ids() {
++        let mut algo = deferred(5);
++        set_config(&mut algo, A::CUBLASLT_ALGO_CONFIG_TILE_ID, &21u32.to_ne_bytes()).unwrap();
++        let tiles = get_capability(&algo, cublasLtMatmulAlgoCapAttributes_t::CUBLASLT_ALGO_CAP_TILE_IDS).unwrap();
++        assert_eq!(tiles, 21u32.to_ne_bytes());
++        let flags =
++            get_capability(&algo, cublasLtMatmulAlgoCapAttributes_t::CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS).unwrap();
++        assert_eq!(flags.len(), 8);
++    }
++}
+diff --git a/zluda_blaslt/src/impl.rs b/zluda_blaslt/src/impl.rs
+index b5cb70c..a217e10 100644
+--- a/zluda_blaslt/src/impl.rs
++++ b/zluda_blaslt/src/impl.rs
+@@ -1,7 +1,11 @@
+ use cuda_types::{cublas::*, cublaslt::*};
+ use hip_runtime_sys::hipStream_t;
+ use hipblaslt_sys::*;
+-use std::{mem, sync::OnceLock};
++use std::{
++    collections::HashMap,
++    mem, ptr,
++    sync::{Mutex, OnceLock},
++};
+ use zluda_common::{constants, FromCuda, ZludaObject};
+ 
+ fn hipblaslt() -> Result<&'static super::HipblasltVtable, hipblasLtError> {
+@@ -109,8 +113,47 @@ pub(crate) fn get_status_string(status: cublasStatus_t) -> *const ::core::ffi::c
+     get_status_name(status)
+ }
+ 
++/// cuBLASLt version reported to applications. ZLUDA ships one implementation under the 11, 12 and
++/// 13 DLL names; the major version follows the name the library was loaded under, so an
++/// application built against cuBLASLt 12 sees 12.x.
++fn emulated_version() -> (u32, u32, u32) {
++    #[cfg(windows)]
++    {
++        if let Some(path) = zluda_windows::get_module_path_for_function(emulated_version as usize) {
++            let p = path.to_string_lossy().to_ascii_lowercase();
++            if p.contains("64_11") {
++                return (11, 11, 3);
++            }
++            if p.contains("64_13") {
++                return (13, 0, 2);
++            }
++        }
++    }
++    (12, 9, 1)
++}
++
+ pub(crate) fn get_version() -> usize {
+-    todo!()
++    let (major, minor, patch) = emulated_version();
++    (major * 10000 + minor * 100 + patch) as usize
++}
++
++pub(crate) fn get_property(
++    type_: cuda_types::cublaslt::libraryPropertyType,
++    value: *mut ::core::ffi::c_int,
++) -> cublasStatus_t {
++    use cuda_types::cuda::libraryPropertyType_t as P;
++    if value.is_null() {
++        return cublasStatus_t::ERROR_INVALID_VALUE;
++    }
++    let (major, minor, patch) = emulated_version();
++    let v = match type_ {
++        P::MAJOR_VERSION => major,
++        P::MINOR_VERSION => minor,
++        P::PATCH_LEVEL => patch,
++        _ => return cublasStatus_t::ERROR_INVALID_VALUE,
++    };
++    unsafe { *value = v as ::core::ffi::c_int };
++    Ok(())
+ }
+ 
+ pub(crate) fn get_cudart_version() -> usize {
+@@ -154,6 +197,105 @@ fn cuda_algo_from_hip(hip: hipblasLtMatmulAlgo_t) -> cublasLtMatmulAlgo_t {
+     cuda
+ }
+ 
++/// `cublasLtMatmul` may be called with a NULL algorithm (cuBLASLt then runs its heuristic) or with
++/// an algorithm configured through `cublasLtMatmulAlgoInit`. Both arrive here as this sentinel and
++/// are resolved with hipBLASLt's heuristic for the concrete descriptors.
++pub(crate) const HEURISTIC_SENTINEL: hipblasLtMatmulAlgo_t = hipblasLtMatmulAlgo_t {
++    data: [0xA5; 16],
++    max_workspace_bytes: usize::MAX,
++};
++
++fn is_sentinel(algo: &hipblasLtMatmulAlgo_t) -> bool {
++    algo.max_workspace_bytes == HEURISTIC_SENTINEL.max_workspace_bytes && algo.data == HEURISTIC_SENTINEL.data
++}
++
++#[derive(Hash, PartialEq, Eq, Clone, Copy)]
++struct ResolveKey {
++    handle: usize,
++    desc: usize,
++    a: usize,
++    b: usize,
++    c: usize,
++    d: usize,
++    workspace_limit: usize,
++}
++
++/// Heuristic results keyed by descriptor addresses. Cleared whenever any descriptor or layout is
++/// destroyed or modified, so a recycled address cannot return a stale choice.
++fn resolve_cache() -> &'static Mutex<HashMap<ResolveKey, (hipblasLtMatmulAlgo_t, usize)>> {
++    static CACHE: OnceLock<Mutex<HashMap<ResolveKey, (hipblasLtMatmulAlgo_t, usize)>>> = OnceLock::new();
++    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
++}
++
++fn invalidate_resolve_cache() {
++    if let Ok(mut c) = resolve_cache().lock() {
++        c.clear();
++    }
++}
++
++fn resolve_by_heuristic(
++    light_handle: &Handle,
++    compute_desc: hipblasLtMatmulDesc_t,
++    a_desc: hipblasLtMatrixLayout_t,
++    b_desc: hipblasLtMatrixLayout_t,
++    c_desc: hipblasLtMatrixLayout_t,
++    d_desc: hipblasLtMatrixLayout_t,
++    workspace_limit: usize,
++) -> Result<(hipblasLtMatmulAlgo_t, usize), cublasError_t> {
++    let key = ResolveKey {
++        handle: light_handle.handle.0 as usize,
++        desc: compute_desc.0 as usize,
++        a: a_desc.0 as usize,
++        b: b_desc.0 as usize,
++        c: c_desc.0 as usize,
++        d: d_desc.0 as usize,
++        workspace_limit,
++    };
++    if let Some(hit) = resolve_cache().lock().ok().and_then(|c| c.get(&key).copied()) {
++        return Ok(hit);
++    }
++    let lt = hipblaslt()?;
++    let mut pref = hipblasLtMatmulPreference_t(ptr::null_mut());
++    unsafe { lt.hipblasLtMatmulPreferenceCreate(&mut pref) }?;
++    let limit = workspace_limit as u64;
++    let result = (|| {
++        unsafe {
++            lt.hipblasLtMatmulPreferenceSetAttribute(
++                pref,
++                hipblasLtMatmulPreferenceAttributes_t::HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
++                (&limit as *const u64).cast(),
++                mem::size_of::<u64>(),
++            )
++        }?;
++        let mut heuristic: hipblasLtMatmulHeuristicResult_t = unsafe { mem::zeroed() };
++        let mut returned = 0;
++        unsafe {
++            lt.hipblasLtMatmulAlgoGetHeuristic(
++                light_handle.handle,
++                compute_desc,
++                a_desc,
++                b_desc,
++                c_desc,
++                d_desc,
++                pref,
++                1,
++                &mut heuristic,
++                &mut returned,
++            )
++        }?;
++        if returned < 1 {
++            return Err(cublasError_t::NOT_SUPPORTED);
++        }
++        Ok((heuristic.algo, heuristic.workspaceSize))
++    })();
++    let _ = unsafe { lt.hipblasLtMatmulPreferenceDestroy(pref) };
++    let resolved = result?;
++    if let Ok(mut c) = resolve_cache().lock() {
++        c.insert(key, resolved);
++    }
++    Ok(resolved)
++}
++
+ pub(crate) fn matmul(
+     light_handle: &Handle,
+     compute_desc: hipblasLtMatmulDesc_t,
+@@ -172,6 +314,20 @@ pub(crate) fn matmul(
+     workspace_size_in_bytes: usize,
+     stream: hipStream_t,
+ ) -> cublasStatus_t {
++    let algo = if is_sentinel(&algo) {
++        resolve_by_heuristic(
++            light_handle,
++            compute_desc,
++            a_desc,
++            b_desc,
++            c_desc,
++            d_desc,
++            workspace_size_in_bytes,
++        )?
++        .0
++    } else {
++        algo
++    };
+     unsafe {
+         hipblaslt()?.hipblasLtMatmul(
+             light_handle.handle,
+@@ -250,6 +406,7 @@ pub(crate) fn matmul_desc_create(
+ }
+ 
+ pub(crate) fn matmul_desc_destroy(matmul_desc: hipblasLtMatmulDesc_t) -> cublasStatus_t {
++    invalidate_resolve_cache();
+     unsafe { hipblaslt()?.hipblasLtMatmulDescDestroy(matmul_desc) }?;
+     Ok(())
+ }
+@@ -260,6 +417,7 @@ pub(crate) fn matmul_desc_set_attribute(
+     buf: *const ::core::ffi::c_void,
+     size_in_bytes: usize,
+ ) -> cublasStatus_t {
++    invalidate_resolve_cache();
+     if attr == cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_SCALE_TYPE {
+         if size_in_bytes != 4 {
+             return cublasStatus_t::ERROR_INVALID_VALUE;
+@@ -369,6 +527,7 @@ pub(crate) fn matrix_layout_create(
+ }
+ 
+ pub(crate) fn matrix_layout_destroy(mat_layout: hipblasLtMatrixLayout_t) -> cublasStatus_t {
++    invalidate_resolve_cache();
+     unsafe { hipblaslt()?.hipblasLtMatrixLayoutDestroy(mat_layout) }?;
+     Ok(())
+ }
+@@ -379,8 +538,113 @@ pub(crate) fn matrix_layout_set_attribute(
+     buf: *const ::core::ffi::c_void,
+     size_in_bytes: usize,
+ ) -> cublasStatus_t {
++    invalidate_resolve_cache();
+     unsafe {
+         hipblaslt()?.hipblasLtMatrixLayoutSetAttribute(mat_layout, attr, buf, size_in_bytes)
+     }?;
+     Ok(())
+ }
++
++// ---- Explicitly configured algorithms (cublasLtMatmulAlgoInit and friends) ----
++
++pub(crate) fn matmul_algo_init(
++    light_handle: cublasLtHandle_t,
++    _compute_type: cublasComputeType_t,
++    _scale_type: cudaDataType_t,
++    _a_type: cudaDataType_t,
++    _b_type: cudaDataType_t,
++    _c_type: cudaDataType_t,
++    _d_type: cudaDataType_t,
++    algo_id: ::core::ffi::c_int,
++    algo: *mut cublasLtMatmulAlgo_t,
++) -> cublasStatus_t {
++    let _: &Handle = FromCuda::<_, cublasError_t>::from_cuda(&light_handle)?;
++    if algo.is_null() {
++        return cublasStatus_t::ERROR_INVALID_VALUE;
++    }
++    unsafe { *algo = crate::algo::deferred(algo_id) };
++    Ok(())
++}
++
++pub(crate) fn matmul_algo_config_set_attribute(
++    algo: *mut cublasLtMatmulAlgo_t,
++    attr: cublasLtMatmulAlgoConfigAttributes_t,
++    buf: *const ::core::ffi::c_void,
++    size_in_bytes: usize,
++) -> cublasStatus_t {
++    let Some(algo) = (unsafe { algo.as_mut() }) else {
++        return cublasStatus_t::ERROR_INVALID_VALUE;
++    };
++    if buf.is_null() {
++        return cublasStatus_t::ERROR_INVALID_VALUE;
++    }
++    let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size_in_bytes) };
++    crate::algo::set_config(algo, attr, bytes).map_err(|_| cublasError_t::INVALID_VALUE)
++}
++
++pub(crate) fn matmul_algo_config_get_attribute(
++    algo: *const cublasLtMatmulAlgo_t,
++    attr: cublasLtMatmulAlgoConfigAttributes_t,
++    buf: *mut ::core::ffi::c_void,
++    size_in_bytes: usize,
++    size_written: *mut usize,
++) -> cublasStatus_t {
++    let Some(algo) = (unsafe { algo.as_ref() }) else {
++        return cublasStatus_t::ERROR_INVALID_VALUE;
++    };
++    let value = crate::algo::get_config(algo, attr).map_err(|_| cublasError_t::INVALID_VALUE)?;
++    unsafe { crate::algo::write_attribute(&value, buf, size_in_bytes, size_written) }
++        .map_err(|_| cublasError_t::INVALID_VALUE)
++}
++
++pub(crate) fn matmul_algo_cap_get_attribute(
++    algo: *const cublasLtMatmulAlgo_t,
++    attr: cublasLtMatmulAlgoCapAttributes_t,
++    buf: *mut ::core::ffi::c_void,
++    size_in_bytes: usize,
++    size_written: *mut usize,
++) -> cublasStatus_t {
++    let Some(algo) = (unsafe { algo.as_ref() }) else {
++        return cublasStatus_t::ERROR_INVALID_VALUE;
++    };
++    let value = crate::algo::get_capability(algo, attr).map_err(|_| cublasError_t::INVALID_VALUE)?;
++    unsafe { crate::algo::write_attribute(&value, buf, size_in_bytes, size_written) }
++        .map_err(|_| cublasError_t::INVALID_VALUE)
++}
++
++/// Checks that an algorithm can run the given problem and reports its workspace requirement.
++/// The returned algorithm is the caller's, unchanged, so a later cublasLtMatmul resolves it for the
++/// workspace actually provided.
++pub(crate) fn matmul_algo_check(
++    light_handle: cublasLtHandle_t,
++    operation_desc: cublasLtMatmulDesc_t,
++    a_desc: cublasLtMatrixLayout_t,
++    b_desc: cublasLtMatrixLayout_t,
++    c_desc: cublasLtMatrixLayout_t,
++    d_desc: cublasLtMatrixLayout_t,
++    algo: *const cublasLtMatmulAlgo_t,
++    result: *mut cublasLtMatmulHeuristicResult_t,
++) -> cublasStatus_t {
++    let handle: &Handle = FromCuda::<_, cublasError_t>::from_cuda(&light_handle)?;
++    let desc: hipblasLtMatmulDesc_t = FromCuda::<_, cublasError_t>::from_cuda(&operation_desc)?;
++    let a: hipblasLtMatrixLayout_t = FromCuda::<_, cublasError_t>::from_cuda(&a_desc)?;
++    let b: hipblasLtMatrixLayout_t = FromCuda::<_, cublasError_t>::from_cuda(&b_desc)?;
++    let c: hipblasLtMatrixLayout_t = FromCuda::<_, cublasError_t>::from_cuda(&c_desc)?;
++    let d: hipblasLtMatrixLayout_t = FromCuda::<_, cublasError_t>::from_cuda(&d_desc)?;
++    let (Some(cuda_algo), Some(result)) = (unsafe { algo.as_ref() }, unsafe { result.as_mut() }) else {
++        return cublasStatus_t::ERROR_INVALID_VALUE;
++    };
++    let workspace = if crate::algo::is_deferred(cuda_algo) {
++        resolve_by_heuristic(handle, desc, a, b, c, d, usize::MAX >> 1)?.1
++    } else {
++        // An algorithm obtained from cublasLtMatmulAlgoGetHeuristic: hipBLASLt already chose it for
++        // these descriptors; its recorded workspace bound is the requirement.
++        cuda_algo.data[2] as usize
++    };
++    *result = unsafe { mem::zeroed() };
++    result.algo = *cuda_algo;
++    result.workspaceSize = workspace;
++    result.state = Ok(());
++    result.wavesCount = 1.0;
++    Ok(())
++}
+diff --git a/zluda_blaslt/src/lib.rs b/zluda_blaslt/src/lib.rs
+index 720ba30..6e1893f 100644
+--- a/zluda_blaslt/src/lib.rs
++++ b/zluda_blaslt/src/lib.rs
+@@ -1,3 +1,4 @@
++mod algo;
+ mod r#impl;
+ 
+ macro_rules! unimplemented {
+@@ -61,6 +62,12 @@ cuda_macros::cublaslt_function_declarations!(
+         ],
+     implemented_unmapped
+         <= [
++            cublasLtGetProperty,
++            cublasLtMatmulAlgoInit,
++            cublasLtMatmulAlgoCheck,
++            cublasLtMatmulAlgoCapGetAttribute,
++            cublasLtMatmulAlgoConfigSetAttribute,
++            cublasLtMatmulAlgoConfigGetAttribute,
+             cublasLtDisableCpuInstructionsSetMask,
+             cublasLtGetCudartVersion,
+             cublasLtGetStatusName,
+diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
+index 4332757..0557d86 100644
+--- a/zluda_common/src/lib.rs
++++ b/zluda_common/src/lib.rs
+@@ -760,11 +760,20 @@ impl<'a, E: CudaErrorType> FromCuda<'a, cublasLtMatmulPreferenceAttributes_t, E>
+ 
+ impl<'a, E: CudaErrorType> FromCuda<'a, *const cublasLtMatmulAlgo_t, E> for hipblasLtMatmulAlgo_t {
+     fn from_cuda(t: &'a *const cublasLtMatmulAlgo_t) -> Result<Self, E> {
+-        // We assume the algo came from hip_algo_to_cuda so we can discard the last six bytes
++        // NULL means "use the heuristic" (cuBLASLt documents this for cublasLtMatmul), and an algorithm
++        // configured with cublasLtMatmulAlgoInit carries a marker in data[3]. Both become a sentinel
++        // that zluda_blaslt resolves with hipBLASLt's heuristic for the concrete descriptors.
++        const DEFERRED_MAGIC: u64 = 0x5A4C_5544_414C_4730;
+         let cuda_algo = match unsafe { t.as_ref() } {
+-            Some(algo) => algo,
+-            None => return Err(E::INVALID_VALUE),
++            Some(algo) if algo.data[3] != DEFERRED_MAGIC => algo,
++            _ => {
++                return Ok(hipblasLtMatmulAlgo_t {
++                    data: [0xA5; 16],
++                    max_workspace_bytes: usize::MAX,
++                })
++            }
+         };
++        // We assume the algo came from hip_algo_to_cuda so we can discard the last six bytes
+         let mut hip = hipblasLtMatmulAlgo_t {
+             data: [0; 16],
+             max_workspace_bytes: cuda_algo.data[2] as usize,

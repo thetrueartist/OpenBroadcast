@@ -17,6 +17,7 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
 | `mma` (GPU library, `zluda_ptx_impl.cpp`) | 10 new entry points built on ZLUDA's existing fallback (DPP quad rotation + `ds_bpermute`), with a tf32 dot product (low 13 mantissa bits ignored, as on NVIDIA hardware) and saturating int8 dot products | needed for the new forms to run |
 | `.pragma` (parser) | accepted and ignored at module level | TensorRT emits `.pragma "abi_param_reg all";` before `.extern .func` |
 | `fma` (parser) | scalar `.bf16` accepted alongside `.bf16x2`/`.f16x2` | PTX ISA allows it; one TensorRT plugin uses it |
+| cuBLASLt (`zluda_blaslt`, `zluda_common`) | implements `cublasLtMatmulAlgoInit`, `cublasLtMatmulAlgoConfigSetAttribute/GetAttribute`, `cublasLtMatmulAlgoCapGetAttribute`, `cublasLtMatmulAlgoCheck`, `cublasLtGetProperty`; `cublasLtGetVersion` no longer panics (`todo!()`); `cublasLtMatmul` accepts a NULL algorithm (documented cuBLASLt behaviour, previously `INVALID_VALUE`). Explicitly configured algorithms carry a marker and are resolved by hipBLASLt's heuristic for the concrete descriptors, cached until a descriptor changes | TensorRT 10.4 resolves these functions to restore cuBLASLt tactics stored in an engine |
 
 ## What is verified, and how
 
@@ -31,6 +32,9 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
   The remaining 472 builder modules are almost all sparse `mma.sp` (not implemented yet).
 - **Fragment algorithm** (`mma_fragment_sim.py`): a 32-lane simulation of the DPP/`ds_bpermute`
   gather reproduces A·B+C exactly for all four new shapes and both existing ones.
+- **cuBLASLt algorithm handling** (`blaslt_algo_test/`): the marker/configuration encoding is unit
+  tested standalone (3 tests); `zluda_blaslt` type-checks with the changes on Linux. Its Windows-only
+  version lookup is not compiled here (no Windows Rust target in this environment).
 - **Not yet verified:** the C++ has not been compiled (it needs the clang from ZLUDA's LLVM fork,
   being built), and nothing has executed on an AMD GPU. `compat/probes.py mma` is the hardware test:
   one kernel per form, checked against NumPy, runnable on NVIDIA (ground truth) and on AMD under ZLUDA.
