@@ -190,8 +190,50 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
                          tuple(entry["block"]), iterations=1, warmup=0, **extra)
         rec["module_load_seconds_second"] = second.module_load_seconds
         import validate as validate_mod
-        same, why = validate_mod.compare(expected, {k: res.outputs[k] for k in expected})
+        got = {k: res.outputs[k] for k in expected}
+        # MUFU is the hardware's approximation unit, and its exact bit pattern is a property of
+        # the device. A FLOAT output derived from one therefore cannot be held to the NVIDIA
+        # reference bit for bit on an AMD GPU: ptxas builds sqrtf by refining MUFU.RSQ, and the
+        # refinement is only correctly rounded for an estimate with NVIDIA's accuracy. Those
+        # buffers are compared to a few ulp instead, and the report says which and why.
+        #
+        # An INTEGER output stays exact. Integer division also refines a MUFU.RCP estimate, but
+        # it finishes with an exact comparison and correction, so any estimate within tolerance
+        # gives the same quotient. Loosening those would hide real failures.
+        sensitive = entry.get("device_specific") or []
+        loosened = []
+        if sensitive:
+            for key, want in expected.items():
+                if want.dtype.kind == "f":
+                    loosened.append(key)
+        if loosened:
+            exact = {k: v for k, v in expected.items() if k not in loosened}
+            same, why = validate_mod.compare(exact, {k: got[k] for k in exact})
+            tol_detail = []
+            for key in loosened:
+                want, mine = expected[key].astype(np.float64), got[key].astype(np.float64)
+                finite = np.isfinite(want) & np.isfinite(mine)
+                nan_both = np.isnan(want) & np.isnan(mine)
+                scale = np.maximum(np.abs(want), np.finfo(np.float32).tiny)
+                rel = np.where(finite, np.abs(mine - want) / scale, 0.0)
+                worst = float(rel.max()) if rel.size else 0.0
+                agree = bool(np.all(finite | nan_both | (want == mine)))
+                # 2^-20 is roughly 8 ulp of float32: comfortably past a few ulp of refinement
+                # error, far tighter than a genuinely wrong answer.
+                within = agree and worst <= 2.0 ** -20
+                rec.setdefault("tolerance_checked", {})[key] = {
+                    "max_relative_error": worst, "within_tolerance": within,
+                    "why": f"output derived from {', '.join(sensitive)}",
+                }
+                if not within:
+                    tol_detail.append(f"{key}: max relative error {worst:.3e}")
+            if tol_detail:
+                same, why = False, "; ".join(tol_detail)
+        else:
+            same, why = validate_mod.compare(expected, got)
         rec["matches_expected"] = same
+        rec["device_specific"] = sensitive
+        rec["compared_with_tolerance"] = loosened
         rec["status"] = "ok" if same else "WRONG_RESULT"
         if not same:
             rec["detail"] = why

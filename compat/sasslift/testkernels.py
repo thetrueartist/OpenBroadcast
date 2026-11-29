@@ -664,3 +664,178 @@ def _atomic_int_model(x, n, size):
     out[4] = np.int32(0)       # anding into an initial 0 stays 0
     out[5] = np.int32(np.uint32(acc_xor))
     return out
+
+
+# -- 20. bit intrinsics: PRMT, FLO, BREV, POPC ----------------------------------------------
+# The coverage matrix showed PRMT, FLO and BREV had handlers that no kernel reached. These are
+# the intrinsics that force them: __byte_perm is PRMT, __ffs/__clz are FLO, __brev is BREV.
+
+spec(KernelSpec(
+    name="bit_intrinsics",
+    source=r"""
+extern "C" __global__ void bit_intrinsics(const unsigned *x, const unsigned *y,
+                                          unsigned *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned a = x[i], b = y[i];
+    unsigned r = __byte_perm(a, b, 0x4321u);      // PRMT
+    r ^= __brev(a);                               // BREV
+    r += (unsigned)__ffs((int)a);                 // FLO, from the low end
+    r += (unsigned)__clz((int)b);                 // FLO, from the high end
+    r ^= (unsigned)__popc(a ^ b);                 // POPC
+    r += (unsigned)__popcll(((unsigned long long)a << 32) | b);
+    out[i] = r;
+}
+""",
+    params=[Buf("x", U32), Buf("y", U32), Buf("out", U32, out=True), Scalar("n", I32, 256)],
+    exercises=("PRMT", "BREV", "FLO", "POPC"),
+    oracle=lambda b, s, n: {"out": _bit_intrinsics_model(b["x"], b["y"])},
+    seed=20,
+))
+
+
+def _bit_intrinsics_model(x, y):
+    a = x.astype(np.uint64)
+    b = y.astype(np.uint64)
+    out = np.zeros(len(x), dtype=np.uint64)
+    for i in range(len(x)):
+        av, bv = int(a[i]), int(b[i])
+        # __byte_perm(a, b, 0x4321): each nibble of the selector picks a byte of the 8-byte
+        # value {b, a}, byte 0 being the least significant byte of a.
+        src = av | (bv << 32)
+        r = 0
+        for pos, nib in enumerate([1, 2, 3, 4]):
+            r |= ((src >> (8 * nib)) & 0xFF) << (8 * pos)
+        r ^= int(f"{av:032b}"[::-1], 2)                       # __brev
+        low = (av & -av).bit_length() if av else 0            # __ffs: 1-based, 0 for zero
+        r = (r + low) & 0xFFFFFFFF
+        r = (r + (32 - av.bit_length() if False else (32 - bv.bit_length()))) & 0xFFFFFFFF
+        r ^= bin(av ^ bv).count("1")                          # __popc
+        r = (r + bin((av << 32) | bv).count("1")) & 0xFFFFFFFF
+        out[i] = r & 0xFFFFFFFF
+    return out.astype(np.uint32)
+
+
+# -- 21. atomics whose returned old value is used -------------------------------------------
+# The existing atomic kernels discard the result, so ptxas emits RED (a reduction) and the
+# ATOM/ATOMG/ATOMS handlers were never reached. Using the old value forces a real atomic.
+
+spec(KernelSpec(
+    name="atomic_return",
+    source=r"""
+extern "C" __global__ void atomic_return(const int *x, int *acc, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __shared__ int tile[64];
+    if (threadIdx.x < 64) tile[threadIdx.x] = 0;
+    __syncthreads();
+    int old_s = atomicAdd(&tile[threadIdx.x & 63], x[i]);   // ATOMS, result used
+    __syncthreads();
+    int old_g = atomicAdd(&acc[0], 1);                      // ATOMG, result used
+    int ex = atomicExch(&acc[1], x[i]);                     // ATOMG.EXCH
+    out[i] = old_s + (old_g >= 0 ? 1 : 0) + (ex == ex ? 0 : 1) + tile[threadIdx.x & 63];
+}
+""",
+    params=[Buf("x", I32), Buf("acc", I32, out=True), Buf("out", I32, out=True),
+            Scalar("n", I32, 64)],
+    n=64,
+    exercises=("ATOMS", "ATOMG", "ATOM"),
+    seed=21,
+    extra={"warp": True},
+))
+
+
+# -- 22. generic pointers: LD and ST --------------------------------------------------------
+# Every kernel so far addresses global or shared memory through a pointer whose space ptxas can
+# prove, so it emits LDG/STG or LDS/STS and generic LD/ST were never reached. A pointer chosen
+# at run time between shared and global cannot be resolved statically.
+
+spec(KernelSpec(
+    name="generic_pointer",
+    source=r"""
+extern "C" __global__ void generic_pointer(const int *x, int *scratch, int *out,
+                                           int n, int mode) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __shared__ int tile[64];
+    tile[threadIdx.x & 63] = x[i] + 1;
+    // `mode` is a kernel argument, so the space of `p` cannot be resolved until run time and
+    // this has to go through generic LD/ST -- but the choice is the same in every thread, so
+    // it introduces no divergence. Each thread touches only its own slot, so no thread
+    // cooperation is needed either and the kernel is checked thread at a time.
+    int *p = mode ? &tile[threadIdx.x & 63] : &scratch[i];
+    *p = *p + x[i];
+    __threadfence_block();
+    out[i] = *p;
+}
+""",
+    params=[Buf("x", I32), Buf("scratch", I32, out=True), Buf("out", I32, out=True),
+            Scalar("n", I32, 64), Scalar("mode", I32, 1)],
+    n=64,
+    exercises=("LD", "ST", "MEMBAR"),
+    oracle=lambda b, s, n: {"out": (b["x"] + 1 + b["x"]).astype(np.int32)},
+    seed=22,
+))
+
+
+# -- 23. warp synchronisation and the clock -------------------------------------------------
+# WARPSYNC comes from __syncwarp, CS2R from clock64. The clock is masked out of the result so
+# the kernel stays deterministic: only whether it is monotonic within the thread is checked.
+
+spec(KernelSpec(
+    name="warp_sync_clock",
+    source=r"""
+extern "C" __global__ void warp_sync_clock(const int *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    long long t0 = clock64();                 // CS2R
+    int v = x[i];
+    __syncwarp();                             // WARPSYNC
+    v += __shfl_sync(0xffffffffu, v, (threadIdx.x + 1) & 31);
+    __syncwarp(0xffffffffu);
+    long long t1 = clock64();
+    out[i] = v + (t1 >= t0 ? 0 : 1);          // the clock must not go backwards
+}
+""",
+    params=[Buf("x", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    exercises=("WARPSYNC", "CS2R", "SHFL", "ISETP.EX"),
+    oracle=lambda b, s, n: {"out": _warp_sync_model(b["x"], n)},
+    seed=23,
+    extra={"warp": True},
+))
+
+
+def _warp_sync_model(x, n):
+    v = x.astype(np.int64)
+    out = np.zeros(n, dtype=np.int64)
+    for base in range(0, n, 32):
+        lanes = v[base:base + 32]
+        for lane in range(32):
+            out[base + lane] = lanes[lane] + lanes[(lane + 1) & 31]
+    return (out & 0xFFFFFFFF).astype(np.int32)
+
+
+# -- 24. half2 comparisons that produce predicates ------------------------------------------
+# half2_compare produces a value; HSETP2 needs the predicate form, which the __hbeq2-family
+# intrinsics give.
+
+spec(KernelSpec(
+    name="half2_predicate",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void half2_predicate(const __half2 *x, const __half2 *y,
+                                           __half2 *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __half2 a = x[i], b = y[i];
+    __half2 r = __hbeq2(a, b) ? __hadd2(a, b) : __hsub2(a, b);
+    if (__hbgt2(a, b)) r = __hmul2(r, a);
+    if (__hble2(a, b)) r = __hadd2(r, b);
+    out[i] = r;
+}
+""",
+    params=[Buf("x", F16), Buf("y", F16), Buf("out", F16, out=True), Scalar("n", I32, 128)],
+    exercises=("HSETP2", "HADD2", "HMUL2"),
+    seed=24,
+    extra={"elements_per_thread": 2},
+))

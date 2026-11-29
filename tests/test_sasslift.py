@@ -813,3 +813,139 @@ def test_directed_rounding_without_mufu_is_not_refused():
 """
     kern = sassir.parse_sass(sass)[0]
     assert lift.hardware_dependent_refinement(kern) == ""
+
+
+# -- interpreter semantics the differential test caught -------------------------------------
+
+def test_popc_brev_clz_use_the_instruction_width_not_32():
+    """popc.b64 counted only the low word, so __popcll disagreed with the lifted kernel."""
+    import numpy as np
+    import ptxinterp
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+    .reg .b64 %rd<4>;
+    .reg .b32 %r<6>;
+    ld.param.u64 %rd1, [k_param_0];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u64 %rd3, 0x100000001;
+    popc.b64 %r1, %rd3;
+    clz.b64 %r2, %rd3;
+    brev.b64 %rd3, %rd3;
+    cvt.u32.u64 %r3, %rd3;
+    st.global.u32 [%rd2], %r1;
+    st.global.u32 [%rd2+4], %r2;
+    st.global.u32 [%rd2+8], %r3;
+    ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    base = mem.alloc(16)
+    ptxinterp.run_kernel(ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1),
+                         (1, 1, 1))
+    got = np.frombuffer(mem.read(base, 12), dtype=np.uint32)
+    assert got[0] == 2, "popc.b64 of 0x100000001 has two bits set"
+    assert got[1] == 31, "clz.b64 of 0x100000001 is 31"
+    # brev.b64 of 0x0000000100000001 is 0x8000000080000000; the low word is 0x80000000.
+    assert got[2] == 0x80000000
+
+
+def test_bfi_and_bfe_round_trip():
+    """bfi was missing entirely, which made __popcll's kernel unrunnable."""
+    import numpy as np
+    import ptxinterp
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+    .reg .b64 %rd<6>;
+    .reg .b32 %r<8>;
+    ld.param.u64 %rd1, [k_param_0];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.b32 %r1, 0xFF;
+    mov.b32 %r2, 0;
+    bfi.b32 %r3, %r1, %r2, 8, 4;       // insert 0xF at bit 8
+    bfe.u32 %r4, %r3, 8, 4;            // read it back
+    mov.b32 %r5, 0xF0;
+    bfe.s32 %r6, %r5, 4, 4;            // 0xF as a 4-bit signed field is -1
+    st.global.u32 [%rd2], %r3;
+    st.global.u32 [%rd2+4], %r4;
+    st.global.u32 [%rd2+8], %r6;
+    ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    base = mem.alloc(16)
+    ptxinterp.run_kernel(ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1),
+                         (1, 1, 1))
+    got = np.frombuffer(mem.read(base, 12), dtype=np.uint32)
+    assert got[0] == 0x0F00
+    assert got[1] == 0xF
+    assert got[2] == 0xFFFFFFFF
+
+
+def test_shared_memory_is_allocated_without_lockstep():
+    """A kernel may use shared memory without its threads cooperating."""
+    import numpy as np
+    import ptxinterp
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+    .shared .align 4 .b8 tile[128];
+    .reg .b64 %rd<8>;
+    .reg .b32 %r<8>;
+    ld.param.u64 %rd1, [k_param_0];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    mul.wide.u32 %rd3, %r1, 4;
+    mov.u64 %rd4, tile;
+    add.s64 %rd5, %rd4, %rd3;
+    add.s32 %r2, %r1, 100;
+    st.shared.u32 [%rd5], %r2;
+    ld.shared.u32 %r3, [%rd5];
+    add.s64 %rd6, %rd2, %rd3;
+    st.global.u32 [%rd6], %r3;
+    ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    base = mem.alloc(32)
+    ptxinterp.run_kernel(ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1),
+                         (8, 1, 1))
+    got = np.frombuffer(mem.read(base, 32), dtype=np.uint32)
+    assert got.tolist() == [100 + i for i in range(8)]
+
+
+def test_clock_is_monotonic_and_reproducible():
+    """A real clock is not reproducible, so the interpreter uses a monotonic counter."""
+    import ptxinterp
+    a = ptxinterp.Interpreter.__new__(ptxinterp.Interpreter)
+    a.clock = 1000
+    a.thread = type("T", (), {"tid": (0, 0, 0), "ntid": (1, 1, 1)})()
+    first = a._special("%clock64")
+    second = a._special("%clock64")
+    assert second > first
+
+
+# -- the extended 64-bit compare ------------------------------------------------------------
+
+def test_isetp_ex_is_the_second_half_of_a_64_bit_compare():
+    """ISETP.EX takes the low word's predicate and the high words, per the 64-bit rule."""
+    import isa
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=24"
+        /*0000*/                   ISETP.GE.U32.AND P0, PT, R2, R4, PT ;
+        /*0010*/                   ISETP.GE.AND.EX P0, PT, R3, R5, PT, P0 ;
+        /*0020*/                   EXIT ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    ex = kern.instrs[1]
+    assert ex.mod("EX")
+    b = isa.PtxBuilder("k", None)
+    isa.lift_instruction(b, kern.instrs[0])
+    isa.lift_instruction(b, ex)
+    text = "\n".join(b.body)
+    # The result must be the high-word compare unless the high words are equal, in which case
+    # it is the low-word predicate.
+    assert "setp.eq.u32" in text, text
+    assert "or.pred" in text and "and.pred" in text, text
+    assert lift.hardware_dependent_refinement(kern) == ""

@@ -325,6 +325,9 @@ class Interpreter:
         self.shared_base = shared_base or {}
         self.regs: dict[str, int] = {}
         self.preds: dict[str, bool] = {}
+        #: Stands in for the hardware clock: a monotonic counter advanced on every read. See
+        #: `_special`. Starts above zero so a kernel comparing against 0 is not fooled.
+        self.clock = 1000
 
     # -- operand access ---------------------------------------------------------------
     def _imm(self, tok: str) -> int | None:
@@ -347,7 +350,9 @@ class Interpreter:
         if tok.startswith("%"):
             if tok in ("%tid.x", "%tid.y", "%tid.z", "%ctaid.x", "%ctaid.y", "%ctaid.z",
                        "%ntid.x", "%ntid.y", "%ntid.z", "%nctaid.x", "%nctaid.y", "%nctaid.z",
-                       "%laneid", "%warpid", "%smid", "%nsmid"):
+                       "%laneid", "%warpid", "%smid", "%nsmid",
+                       "%clock", "%clock64", "%globaltimer", "%globaltimer_lo",
+                       "%globaltimer_hi", "%clock_hi"):
                 return self._special(tok) & MASK[width]
             if tok in self.preds:
                 return 1 if self.preds[tok] else 0
@@ -378,6 +383,15 @@ class Interpreter:
         if name == "warpid":
             lin = t.tid[0] + t.ntid[0] * (t.tid[1] + t.ntid[1] * t.tid[2])
             return lin // 32
+        if name in ("clock", "clock64", "globaltimer", "globaltimer_lo"):
+            # A real clock is not reproducible, and a differential test needs both sides to
+            # agree. So this is a monotonic counter: it advances on every read, which is the
+            # one property a kernel can legitimately rely on, and it advances identically for
+            # NVIDIA's PTX and for the lifted PTX because both perform the same reads.
+            self.clock += 1
+            return self.clock
+        if name in ("clock_hi", "globaltimer_hi"):
+            return self.clock >> 32
         return 0
 
     def write(self, tok: str, value: int, width: int) -> None:
@@ -572,27 +586,60 @@ class Interpreter:
             self.write(a[0], _f32_bits(float(v)), 32)
             return pc + 1
 
+        if op in ("bfe", "bfi"):
+            # bfe.TYPE d, a, pos, len     extract `len` bits of a starting at `pos`
+            # bfi.TYPE f, a, b, pos, len  insert the low `len` bits of a into b at `pos`
+            bw = TYPE_WIDTH.get(ty, 32)
+            # MASK is keyed by type width, so a field of arbitrary length needs its own mask.
+            def field(n: int) -> int:
+                return (1 << n) - 1 if n > 0 else 0
+            if op == "bfe":
+                src = self.read(a[1], bw)
+                pos = self.read(a[2], 32) & 0xFF
+                ln = min(self.read(a[3], 32) & 0xFF, bw)
+                v = ((src >> pos) & field(ln)) if pos < bw and ln else 0
+                if ty.startswith("s") and ln and pos < bw:
+                    # The sign bit of the extracted field is replicated, per the PTX spec.
+                    top = min(pos + ln - 1, bw - 1)
+                    if (src >> top) & 1:
+                        v |= ~field(ln) & MASK[bw]
+                self.write(a[0], v & MASK[bw], bw)
+                return pc + 1
+            ins = self.read(a[1], bw)
+            base = self.read(a[2], bw)
+            pos = self.read(a[3], 32) & 0xFF
+            ln = self.read(a[4], 32) & 0xFF
+            if pos >= bw or ln == 0:
+                self.write(a[0], base & MASK[bw], bw)
+                return pc + 1
+            ln = min(ln, bw - pos)
+            hole = (field(ln) << pos) & MASK[bw]
+            self.write(a[0], ((base & ~hole) | ((ins & field(ln)) << pos)) & MASK[bw], bw)
+            return pc + 1
+
         if op in ("bfind", "popc", "brev", "clz"):
-            x = self.read(a[1], w if op != "bfind" else 32)
-            width = 32 if op != "bfind" else TYPE_WIDTH.get(ty, 32)
+            # The operand width comes from the instruction's own type: popc.b64, brev.b64 and
+            # clz.b64 all exist, and taking 32 here silently ignored the high word.
+            width = TYPE_WIDTH.get(ty, 32)
+            x = self.read(a[1], width) & MASK[width]
+            # popc, clz and bfind always produce .u32; brev produces the operand's own width.
+            out_width = width if op == "brev" else 32
             if op == "popc":
-                r = bin(x & MASK[width]).count("1")
+                r = bin(x).count("1")
             elif op == "brev":
-                r = int(format(x & MASK[width], "0%db" % width)[::-1], 2)
+                r = int(format(x, "0%db" % width)[::-1], 2)
             elif op == "clz":
-                bw = TYPE_WIDTH.get(ty, 32)
-                r = bw - (x & MASK[bw]).bit_length()
+                r = width - x.bit_length()
             else:
-                v = x & MASK[width]
+                v = x
                 if ty.startswith("s"):
-                    sv = _signed(v, width)
-                    v = (~v & MASK[width]) if sv < 0 else v
+                    v = (~v & MASK[width]) if _signed(v, width) < 0 else v
                 if v == 0:
                     r = MASK[32]
                 else:
                     pos = v.bit_length() - 1
                     r = (width - 1 - pos) if "shiftamt" in mods else pos
-            self.write(a[0], r & MASK[32], 32)
+            self.write(a[0], r & MASK[out_width], out_width)
             return pc + 1
         if op in ("atom", "red"):
             return self._atomic(i, pc, op, mods)
@@ -1154,15 +1201,23 @@ run_kernel_block = run_kernel_warp
 
 def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int, int, int],
                block: tuple[int, int, int]) -> None:
-    """Execute every thread of the grid, one at a time, over a shared memory image."""
+    """Execute every thread of the grid, one at a time, over a shared memory image.
+
+    Shared arrays are allocated per block, exactly as in lockstep mode. A kernel can use shared
+    memory without the threads cooperating -- each thread touching only its own slot -- and such
+    a kernel must run here rather than being forced into lockstep, which would refuse the
+    ordinary divergence of a guard branch.
+    """
     prog = parse_ptx(ptx)
     missing = [p.name for p in prog.params if p.name not in params]
     if missing:
         raise InterpError(f"no value supplied for parameter(s) {missing}")
-    interp = Interpreter(prog, mem, params)
     for bz in range(grid[2]):
         for by in range(grid[1]):
             for bx in range(grid[0]):
+                shared_base = {name: mem.alloc(max(nbytes, 1))
+                               for name, nbytes in prog.shared.items()}
+                interp = Interpreter(prog, mem, params, shared_base)
                 for tz in range(block[2]):
                     for tyi in range(block[1]):
                         for tx in range(block[0]):

@@ -36,6 +36,22 @@ BANK0_SPECIAL = {
     0x00: "%ntid.x", 0x04: "%ntid.y", 0x08: "%ntid.z",
     0x0C: "%nctaid.x", 0x10: "%nctaid.y", 0x14: "%nctaid.z",
 }
+
+#: Bank 0 offsets 0x18 and 0x1C hold the base of the generic address window for shared memory:
+#: the 64-bit value ptxas adds to a shared byte offset to turn it into a generic pointer, which
+#: is what `cvta.shared.u64` does at the PTX level.
+#:
+#: That meaning is not documented, so it is an inference -- but a well-evidenced one. For a
+#: kernel whose pointer's space cannot be resolved statically, NVIDIA's own PTX for the same
+#: source emits `cvta.shared.u64`, and the only use of this constant anywhere in the resulting
+#: SASS is a 64-bit add onto an address that is otherwise used with STS/LDS. The inference is
+#: then checked the same way everything else here is: the lifted kernel has to produce
+#: bit-identical results to NVIDIA's own PTX on real data, or it is wrong and gets refused.
+#:
+#: The lift expresses it without needing the driver's runtime value, because the generic
+#: address of the shared array is exactly that base: `cvta.shared.u64` of the declared shared
+#: symbol, split into its low and high words.
+SHARED_WINDOW_BASE = {0x18: "lo", 0x1C: "hi"}
 # Slots whose value no lifted kernel needs: the local stack pointer initialiser and the global
 # memory descriptor ptxas materialises into UR4. Reading them yields zero, which is correct for
 # kernels that use no local memory and no descriptor-form addressing (both are rejected in lift).
@@ -48,6 +64,17 @@ SREG_MAP = {
     "SR_NTID.Y": "%ntid.y", "SR_NTID.Z": "%ntid.z", "SR_EQMASK": "%lanemask_eq",
     "SR_LTMASK": "%lanemask_lt", "SR_LEMASK": "%lanemask_le", "SR_GTMASK": "%lanemask_gt",
     "SR_GEMASK": "%lanemask_ge", "SR_SMID": "%smid", "SR_VIRTID": "%nsmid",
+    # clock64() reads the 64-bit counter as two halves; PTX exposes it as one 64-bit register,
+    # so the halves are taken from it by shifting. CS2R.64 reads both at once.
+    "SR_CLOCKLO": "%clock", "SR_CLOCKHI": "%clock_hi", "SR_CLOCK": "%clock",
+    "SR_GLOBALTIMERLO": "%globaltimer_lo", "SR_GLOBALTIMERHI": "%globaltimer_hi",
+}
+
+#: Special registers that PTX only exposes as one 64-bit value, so a 32-bit SASS read of the
+#: high or low half has to be taken from it. Maps the SASS name to (ptx 64-bit reg, shift).
+SREG_HALVES = {
+    "SR_CLOCKLO": ("%clock64", 0), "SR_CLOCKHI": ("%clock64", 32),
+    "SR_GLOBALTIMERLO": ("%globaltimer", 0), "SR_GLOBALTIMERHI": ("%globaltimer", 32),
 }
 
 
@@ -86,6 +113,8 @@ class PtxBuilder:
     param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
     notes: list[str] = field(default_factory=list)
     shared_symbol: str | None = None  # name of the .shared array this kernel declares
+    #: Cached (low, high) words of the shared generic-window base, see _shared_window_half.
+    _shared_window: tuple[str, str] | None = None
     label_prefix: str = ""            # distinguishes the labels of each inlined instance
     return_label: str | None = None   # where a RET inside an inlined subroutine branches to
 
@@ -197,6 +226,28 @@ class PtxBuilder:
             return t
         raise LiftError(f"32-bit read of {op!r}")
 
+    def _shared_window_half(self, half: str) -> str:
+        """The low or high word of the generic-window base for shared memory.
+
+        See SHARED_WINDOW_BASE. The base is the generic address the shared array starts at, so
+        it is produced with `cvta.shared.u64` rather than read from anywhere.
+        """
+        if not self.shared_symbol:
+            raise LiftError(
+                "the kernel reads the shared-memory generic window base at c[0x0][0x18] but "
+                "declares no shared memory, so there is no symbol to take the base of")
+        if self._shared_window is None:
+            addr, generic = self.tmp_b64(), self.tmp_b64()
+            self.emit(f"mov.u64 {addr}, {self.shared_symbol};")
+            self.emit(f"cvta.shared.u64 {generic}, {addr};")
+            lo, hi = self.tmp_b32(), self.tmp_b32()
+            self.emit(f"cvt.u32.u64 {lo}, {generic};")
+            shifted = self.tmp_b64()
+            self.emit(f"shr.u64 {shifted}, {generic}, 32;")
+            self.emit(f"cvt.u32.u64 {hi}, {shifted};")
+            self._shared_window = (lo, hi)
+        return self._shared_window[0 if half == "lo" else 1]
+
     def _read_const32(self, op: Const) -> str:
         if op.bank != 0:
             raise LiftError(f"constant bank {op.bank:#x} (only bank 0 is modelled)")
@@ -205,6 +256,8 @@ class PtxBuilder:
             t = self.tmp_b32()
             self.emit(f"mov.u32 {t}, {BANK0_SPECIAL[off]};")
             return t
+        if off in SHARED_WINDOW_BASE:
+            return self._shared_window_half(SHARED_WINDOW_BASE[off])
         if off in BANK0_ZERO:
             return "0"
         base = self.layout.cbank_base

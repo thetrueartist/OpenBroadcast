@@ -98,7 +98,29 @@ def _s2r(b: PtxBuilder, i: Instr) -> None:
     dst, src = i.operands[0], i.operands[1]
     if not isinstance(src, SReg):
         raise LiftError(f"{i.op} from {src!r}")
-    b.write_b32(dst, b.read_b32(src))
+    half = _sreg_half(b, src)
+    b.write_b32(dst, half if half is not None else b.read_b32(src))
+
+
+def _sreg_half(b: PtxBuilder, src) -> str | None:
+    """Read one 32-bit half of a special register PTX only exposes as 64 bits.
+
+    clock64() is the reason this exists: SASS reads SR_CLOCKLO and SR_CLOCKHI separately, while
+    PTX has only %clock64. Taking both halves from one read also keeps them consistent, which
+    reading a changing counter twice would not.
+    """
+    from ptxbuild import SREG_HALVES
+    entry = SREG_HALVES.get(getattr(src, "name", ""))
+    if entry is None:
+        return None
+    reg, shift = entry
+    wide = b.tmp_b64()
+    b.emit(f"mov.u64 {wide}, {reg};")
+    if shift:
+        b.emit(f"shr.u64 {wide}, {wide}, {shift};")
+    out = b.tmp_b32()
+    b.emit(f"cvt.u32.u64 {out}, {wide};")
+    return out
 
 
 @handler("CS2R")
@@ -106,6 +128,19 @@ def _cs2r(b: PtxBuilder, i: Instr) -> None:
     """Constant special register read. The only common form is a 64-bit zero (SRZ)."""
     _check_mods(i, {"32", "64"})
     dst, src = i.operands[0], i.operands[1]
+    if isinstance(src, SReg) and src.name in ("SR_CLOCKLO", "SR_CLOCK", "SR_GLOBALTIMERLO"):
+        # CS2R.64 of the clock reads the whole 64-bit counter into a register pair.
+        reg = "%clock64" if src.name != "SR_GLOBALTIMERLO" else "%globaltimer"
+        wide = b.tmp_b64()
+        b.emit(f"mov.u64 {wide}, {reg};")
+        if i.mod("64"):
+            b.write_b64(dst, wide)
+        else:
+            out = b.tmp_b32()
+            b.emit(f"cvt.u32.u64 {out}, {wide};")
+            b.write_b32(dst, out)
+        b.notes.append(f"{i.key}: reads the hardware clock, which is not reproducible")
+        return
     if isinstance(src, SReg) and src.name in ("SRZ", "SR_ZERO"):
         if i.mod("64"):
             rd = b.tmp_b64()
@@ -606,8 +641,6 @@ def _isetp(b: PtxBuilder, i: Instr) -> None:
     cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge"}
     combines = {"AND": "and", "OR": "or", "XOR": "xor"}
     _check_mods(i, set(cmps) | set(combines) | {"U32", "AND", "EX"})
-    if i.mod("EX"):
-        raise LiftError("ISETP.EX (extended/64-bit compare chain) is not modelled")
     cmp = next((cmps[m] for m in i.mods if m in cmps), None)
     comb = next((combines[m] for m in i.mods if m in combines), None)
     if cmp is None or comb is None:
@@ -623,6 +656,29 @@ def _isetp(b: PtxBuilder, i: Instr) -> None:
         raise LiftError("ISETP without a combining predicate")
     base = b.tmp_pred()
     b.emit(f"setp.{cmp}.{sfx} {base}, {b.read_b32(a)}, {b.read_b32(bb)};")
+    if i.mod("EX"):
+        # The extended form is the second half of a 64-bit compare. The first instruction
+        # compares the low words unsigned into a predicate, and this one compares the high
+        # words and takes that predicate as a fourth source:
+        #
+        #   ISETP.GE.U32.AND     P0, PT, Ra_lo, Rb_lo, PT
+        #   ISETP.GE.U32.AND.EX  P0, PT, Ra_hi, Rb_hi, PT, P0
+        #
+        # The result is the high-word comparison unless the high words are equal, in which
+        # case it is the low-word predicate. That one rule is correct for every comparison,
+        # EQ and NE included: for NE, equal high words leave (lo != lo), and differing high
+        # words make (hi != hi) true on their own.
+        if len(ops) < 4 or not isinstance(ops[3], Pred):
+            raise LiftError(f"ISETP.EX without the extension predicate: {i}")
+        ext = b.read_pred(ops[3])
+        same, nsame = b.tmp_pred(), b.tmp_pred()
+        lo_side, hi_side, merged = b.tmp_pred(), b.tmp_pred(), b.tmp_pred()
+        b.emit(f"setp.eq.u32 {same}, {b.read_b32(a)}, {b.read_b32(bb)};")
+        b.emit(f"not.pred {nsame}, {same};")
+        b.emit(f"and.pred {lo_side}, {same}, {ext};")
+        b.emit(f"and.pred {hi_side}, {nsame}, {base};")
+        b.emit(f"or.pred {merged}, {lo_side}, {hi_side};")
+        base = merged
     pcv = b.read_pred(pc)
     if isinstance(dst, Pred) and dst.num != 7:
         r = b.tmp_pred()

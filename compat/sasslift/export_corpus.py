@@ -104,6 +104,12 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
         sass_instructions=len(kern.instrs),
         opcodes=sorted(kern.opcode_histogram()),
         notes=res.notes,
+        # MUFU forms the kernel contains. MUFU is the hardware's approximation unit, so a
+        # float output derived from one cannot be held to a bit-exact comparison against
+        # NVIDIA reference values on another vendor's GPU: see lift.hardware_sensitive_ops.
+        # An INTEGER output is still exact -- integer division refines a MUFU estimate but
+        # ends in an exact correction -- so the harness only loosens float buffers.
+        device_specific=res.device_specific,
     )
     return entry
 
