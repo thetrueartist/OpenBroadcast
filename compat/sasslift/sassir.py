@@ -214,7 +214,11 @@ _HEXIMM = re.compile(r"^(-?)(0x[0-9a-f]+)$")
 _DECIMM = re.compile(r"^-?\d+$")
 _LABELREF = re.compile(r"^`\(([\w$.]+)\)$")
 _BARRIER = re.compile(r"^B(\d+)$")
-_SREG = re.compile(r"^SR_[\w.]+$")
+#: A special register. Most are spelled SR_<name>, but the constant zero that CS2R reads is
+#: spelled SRZ with no underscore -- it appears in double-precision kernels, where ptxas uses
+#: `CS2R.64 Rd, SRZ` to zero a register pair, and failing to parse it made those kernels
+#: unparseable rather than merely unlifted.
+_SREG = re.compile(r"^(?:SR_[\w.]+|SRZ)$")
 _MEM_TERM = re.compile(
     r"(?P<reg>R(?:\d+|Z)(?:\.(?:64|128))?(?:\.X\d+)?)"
     r"|(?P<ureg>UR(?:\d+|Z))"

@@ -1424,3 +1424,68 @@ def test_f64_transcendentals_use_the_full_width():
     got = np.frombuffer(mem.read(base, 16), dtype=np.float64)
     assert got[0] == np.inf, got
     assert got[1] == 2.0, got
+
+
+def test_corpus_export_is_byte_reproducible():
+    """Two exports of the same corpus must be identical, or a saved result means nothing.
+
+    The hardware run compares the GPU against expected outputs that were produced here. If
+    exporting twice could give different PTX or different expected values, a failure on the GPU
+    could not be attributed, and re-exporting to investigate one kernel would perturb the rest.
+    """
+    import subprocess
+    import toolchain
+    tc = toolchain.Toolchain(fetch_missing=False)
+    if not tc.available():
+        pytest.skip("pinned NVIDIA tools not present")
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        out = []
+        for which in ("a", "b"):
+            d = Path(tmp) / which
+            r = subprocess.run([sys.executable, str(SL / "export_corpus.py"),
+                                "--out", str(d), "--fuzz", "4",
+                                "--zip", str(Path(tmp) / f"{which}.zip")],
+                               capture_output=True, text=True, timeout=2400)
+            assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+            out.append(d)
+        a, b = out
+        files = sorted(p.relative_to(a) for p in a.rglob("*") if p.is_file())
+        assert files, "export produced nothing"
+        differing = [str(f) for f in files
+                     if (a / f).read_bytes() != (b / f).read_bytes()]
+        assert not differing, f"not reproducible: {differing[:5]}"
+        assert any(f.name == "lifted.ptx" for f in files)
+
+
+def test_srz_the_special_zero_register_parses():
+    """SRZ has no underscore, unlike every other special register, and was unparseable.
+
+    ptxas uses `CS2R.64 Rd, SRZ` to zero a register pair in double-precision kernels. The
+    parser's SR_<name> pattern rejected it, which made those kernels fail to parse at all --
+    and the fuzzer counted that as a harness error rather than reporting it, so 32 of 4000
+    double-precision trials were silently never tested.
+    """
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=16"
+        /*0000*/                   CS2R.64 R4, SRZ ;
+        /*0010*/                   EXIT ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    src = kern.instrs[0].operands[1]
+    assert isinstance(src, sassir.SReg) and src.name == "SRZ"
+
+
+def test_a_fuzz_harness_error_is_reported_not_just_counted():
+    """A swallowed exception count is where a real crash hides, so it must carry details."""
+    import inspect
+    import fuzz
+    src = inspect.getsource(fuzz.main)
+    assert "harness_errors.append" in src, "harness errors are not recorded"
+    # The print must not be behind the --quiet check, or a long campaign hides them.
+    block = src[src.index("harness_error"):src.index("harness_error") + 900]
+    printed = [ln for ln in block.splitlines() if "print(" in ln and "harness error" in ln]
+    assert printed, "harness errors are not printed"
+    assert not any("a.quiet" in ln for ln in printed), "harness errors are hidden by --quiet"

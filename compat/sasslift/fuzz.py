@@ -611,6 +611,7 @@ def main() -> int:
     seeds = [a.replay] if a.replay else list(range(a.start_seed, a.start_seed + a.trials))
     counts: dict[str, int] = {}
     failures: list[Trial] = []
+    harness_errors: list[dict] = []
     opcode_seen: set[str] = set()
     started = time.time()
     for idx, seed in enumerate(seeds):
@@ -618,9 +619,13 @@ def main() -> int:
         try:
             trial, tree, spec = run_trial(tc, seed, dtype, a.arch, a.depth, a.n, a.edge_fraction)
         except Exception as e:  # noqa: BLE001
+            # Recorded with its seed and message, and printed even under --quiet. A bare count
+            # of swallowed exceptions is exactly where a real crash would hide: these have to
+            # be readable from the summary, not just tallied.
             counts["harness_error"] = counts.get("harness_error", 0) + 1
-            if not a.quiet:
-                print(f"  harness error on seed {seed}: {type(e).__name__}: {e}"[:160])
+            harness_errors.append({"seed": seed, "dtype": dtype,
+                                   "error": f"{type(e).__name__}: {e}"[:300]})
+            print(f"  harness error on seed {seed} ({dtype}): {type(e).__name__}: {e}"[:200])
             continue
         counts[trial.status] = counts.get(trial.status, 0) + 1
         opcode_seen.update(trial.opcodes)
@@ -664,7 +669,8 @@ def main() -> int:
     if a.json:
         Path(a.json).write_text(json.dumps(
             {"trials": len(seeds), "counts": counts, "opcodes": sorted(opcode_seen),
-             "failures": [vars(f) for f in failures]}, indent=1))
+             "failures": [vars(f) for f in failures],
+             "harness_errors": harness_errors}, indent=1))
     return 1 if failures else 0
 
 
