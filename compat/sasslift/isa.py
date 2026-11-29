@@ -44,23 +44,26 @@ def handler(*ops: str):
     return deco
 
 
-def _predicated(b: PtxBuilder, i: Instr) -> str | None:
-    """Emit a guard for an instruction-level predicate; returns the skip label, if any."""
-    if i.pred is None or i.pred.is_true:
-        return None
-    if i.pred.num == 7 and i.pred.negated:
-        return "DEAD"  # @!PT never executes
-    p = b.read_pred(i.pred)
-    skip = b.fresh_label()
-    np = b.tmp_pred()
-    b.emit(f"not.pred {np}, {p};")
-    b.emit(f"@{np} bra {skip};")
-    return skip
+def _guard_predicate(b: PtxBuilder, guard: str | None, first_line: int) -> None:
+    """Apply a SASS instruction-level predicate to everything the handler emitted.
 
-
-def _end_predicate(b: PtxBuilder, skip: str | None) -> None:
-    if skip and skip != "DEAD":
-        b.body.append(skip + ":")
+    PTX takes an optional guard predicate on any instruction, so SASS predication maps straight
+    onto it. Lowering it to a branch instead would invent control flow that is not in the
+    original: it costs instructions, and it turns predicated execution into real divergence,
+    which a lockstep interpreter must then reject. Predicating every line the handler produced
+    is safe because all of a predicated instruction's effects are conditional, so the
+    temporaries it computes are simply left unset.
+    """
+    if guard is None:
+        return
+    for idx in range(first_line, len(b.body)):
+        line = b.body[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//") or stripped.endswith(":"):
+            continue
+        if stripped.startswith("@"):
+            continue
+        b.body[idx] = f"\t@{guard} {stripped}"
 
 
 def _drop_trailing_preds(i: Instr) -> tuple:
@@ -715,6 +718,72 @@ def _imnmx(b: PtxBuilder, i: Instr) -> None:
     b.write_b32(dst, t)
 
 
+@handler("FLO")
+def _flo(b: PtxBuilder, i: Instr) -> None:
+    """Find leading one: the bit position of the most significant set bit.
+
+    PTX spells this `bfind`, which returns 0xFFFFFFFF for a zero input, and `bfind.shiftamt`
+    returns 31 minus that position, which is the `.SH` form.
+    """
+    _check_mods(i, {"U32", "S32", "SH", "NZ"})
+    ops = list(i.operands)
+    dst = ops.pop(0)
+    pred_out = ops.pop(0) if ops and isinstance(ops[0], Pred) else None
+    srcs = [o for o in ops if not isinstance(o, Pred)]
+    if not srcs:
+        raise LiftError(f"{i.key} without a source")
+    signed = i.mod("S32")
+    value = b.read_b32(srcs[0])
+    # Lowered through clz rather than emitted as bfind, which fewer consumers implement.
+    # PTX defines bfind as the index of the most significant set bit, with 0xFFFFFFFF when there
+    # is none, and the .shiftamt form as 31 minus that index. For a signed source the magnitude
+    # is used, so a negative value is complemented first.
+    if signed:
+        neg = b.tmp_pred()
+        b.emit(f"setp.lt.s32 {neg}, {value}, 0;")
+        inv = b.tmp_b32()
+        b.emit(f"not.b32 {inv}, {value};")
+        chosen = b.tmp_b32()
+        b.emit(f"selp.b32 {chosen}, {inv}, {value}, {neg};")
+        value = chosen
+    lead = b.tmp_b32()
+    b.emit(f"clz.b32 {lead}, {value};")
+    t = b.tmp_b32()
+    if i.mod("SH"):
+        # clz already is the shift amount, except that a zero source must give 0xFFFFFFFF
+        zero = b.tmp_pred()
+        b.emit(f"setp.eq.u32 {zero}, {value}, 0;")
+        b.emit(f"selp.b32 {t}, -1, {lead}, {zero};")
+    else:
+        # 31 - clz; clz(0) is 32, so a zero source yields -1 == 0xFFFFFFFF as PTX requires
+        b.emit(f"sub.s32 {t}, 31, {lead};")
+    if pred_out is not None and pred_out.num != 7:
+        p = b.tmp_pred()
+        b.emit(f"setp.ne.u32 {p}, {value}, 0;")
+        b.write_pred(pred_out, p)
+    b.write_b32(dst, t)
+
+
+@handler("POPC")
+def _popc(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"U32", "S32"})
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    t = b.tmp_b32()
+    b.emit(f"popc.b32 {t}, {b.read_b32(a)};")
+    b.write_b32(dst, t)
+
+
+@handler("BREV")
+def _brev(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"U32", "S32"})
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    t = b.tmp_b32()
+    b.emit(f"brev.b32 {t}, {b.read_b32(a)};")
+    b.write_b32(dst, t)
+
+
 @handler("IABS")
 def _iabs(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, {"S32", "U32"})
@@ -1011,6 +1080,82 @@ def _fp_round_guard(i: Instr) -> None:
         raise LiftError(f"{i.op}.SAT is not modelled")
 
 
+# -- double precision -----------------------------------------------------------------------
+
+@handler("DADD", "DMUL", "DFMA")
+def _double_arith(b: PtxBuilder, i: Instr) -> None:
+    """Double-precision add, multiply and fused multiply-add on aligned register pairs."""
+    _check_mods(i, {"RP", "RM", "RZ"})
+    for m in ("RP", "RM", "RZ"):
+        if i.mod(m):
+            raise LiftError(f"{i.op}.{m}: non-default rounding mode is not modelled")
+    ops = _drop_trailing_preds(i)
+    want = 4 if i.op == "DFMA" else 3
+    if len(ops) != want:
+        raise LiftError(f"{i.op} with {len(ops)} operands")
+    dst, srcs = ops[0], ops[1:]
+    ptx_op = {"DADD": "add", "DMUL": "mul", "DFMA": "fma.rn"}[i.op]
+    # a + (-b) is a subtraction, for the same reason as the f32 and f16x2 cases
+    if (i.op == "DADD" and getattr(srcs[1], "neg", False)
+            and not getattr(srcs[0], "neg", False)):
+        vals = [b.read_f64(srcs[0]), b.read_f64(_without_neg(srcs[1]))]
+        out = b.tmp_f64()
+        b.emit(f"sub.f64 {out}, {vals[0]}, {vals[1]};")
+        b.write_f64(dst, out)
+        return
+    vals = [b.read_f64(s) for s in srcs]
+    out = b.tmp_f64()
+    b.emit(f"{ptx_op}.f64 {out}, {', '.join(vals)};")
+    b.write_f64(dst, out)
+
+
+@handler("DSETP")
+def _dsetp(b: PtxBuilder, i: Instr) -> None:
+    """Double-precision compare producing predicates.
+
+    The plain comparison forms are translated. `.MIN` and `.MAX` are not: ptxas uses them with a
+    second predicate output and a NaN-quieting LOP3 to build fmin/fmax, and the exact meaning of
+    that second output has not been established here, so guessing it is refused.
+    """
+    cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge",
+            "EQU": "equ", "NEU": "neu", "LTU": "ltu", "LEU": "leu", "GTU": "gtu",
+            "GEU": "geu", "NUM": "num", "NAN": "nan"}
+    combines = {"AND": "and", "OR": "or", "XOR": "xor"}
+    _check_mods(i, set(cmps) | set(combines) | {"MIN", "MAX"})
+    if i.mod("MIN", "MAX"):
+        raise LiftError(f"{i.key}: the min/max form has a second predicate output whose "
+                        "meaning is not established, so it is not translated")
+    cmp = next((cmps[m] for m in i.mods if m in cmps), None)
+    comb = next((combines[m] for m in i.mods if m in combines), None)
+    if cmp is None or comb is None:
+        raise LiftError(f"DSETP without a comparison or combine: {i.key}")
+    ops = list(i.operands)
+    dst = ops.pop(0)
+    sec = ops.pop(0) if ops and isinstance(ops[0], Pred) else None
+    a, c = ops[0], ops[1]
+    pc = next((o for o in ops[2:] if isinstance(o, Pred)), None)
+    if pc is None:
+        raise LiftError("DSETP without a combining predicate")
+    base = b.tmp_pred()
+    b.emit(f"setp.{cmp}.f64 {base}, {b.read_f64(a)}, {b.read_f64(c)};")
+    pcv = b.read_pred(pc)
+    if isinstance(dst, Pred) and dst.num != 7:
+        r = b.tmp_pred()
+        b.emit(f"{comb}.pred {r}, {base}, {pcv};")
+        b.write_pred(dst, r)
+    if sec is not None and sec.num != 7:
+        nb = b.tmp_pred()
+        b.emit(f"not.pred {nb}, {base};")
+        r2 = b.tmp_pred()
+        b.emit(f"{comb}.pred {r2}, {nb}, {pcv};")
+        b.write_pred(sec, r2)
+
+
+@handler("MUFU64H", "DRCP")
+def _double_mufu(b: PtxBuilder, i: Instr) -> None:
+    raise LiftError(f"{i.key}: double-precision reciprocal helpers are not modelled")
+
+
 # -- conversions ----------------------------------------------------------------------------
 
 @handler("I2F", "I2FP")
@@ -1054,10 +1199,21 @@ def _f2i(b: PtxBuilder, i: Instr) -> None:
 def _f2f(b: PtxBuilder, i: Instr) -> None:
     """f32 <-> f16 conversion. The f16 result occupies the low half of the destination."""
     _check_mods(i, {"F32", "F16", "F64", "FTZ", "RP", "RM", "RZ", "PACK_AB"})
-    if i.mod("F64"):
-        raise LiftError("F2F with f64 is not modelled")
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
+    if i.mod("F64"):
+        order = [m for m in i.mods if m in ("F32", "F16", "F64")]
+        if order[:2] == ["F64", "F32"]:      # widen f32 -> f64
+            out = b.tmp_f64()
+            b.emit(f"cvt.f64.f32 {out}, {b.read_f32(a)};")
+            b.write_f64(dst, out)
+            return
+        if order[:2] == ["F32", "F64"]:      # narrow f64 -> f32
+            out = b.tmp_f32()
+            b.emit(f"cvt.rn.f32.f64 {out}, {b.read_f64(a)};")
+            b.write_b32(dst, out)
+            return
+        raise LiftError(f"F2F form {i.key} is not modelled")
     mods = [m for m in i.mods if m in ("F32", "F16")]
     if mods == ["F16", "F32"]:  # F2F.F16.F32: narrow f32 -> f16
         h = b._fresh("h")
@@ -1146,6 +1302,103 @@ def _stg(b: PtxBuilder, i: Instr) -> None:
     b.emit(f"st.v{words}.u32 [{addr}], {{{', '.join(regs)}}};")
 
 
+# -- atomics --------------------------------------------------------------------------------
+
+ATOMIC_OPS = {"ADD": "add", "MIN": "min", "MAX": "max", "AND": "and", "OR": "or", "XOR": "xor",
+              "EXCH": "exch", "CAS": "cas", "INC": "inc", "DEC": "dec"}
+ATOMIC_TYPES = {"F32": "f32", "F64": "f64", "F16": "f16", "S32": "s32", "U32": "u32",
+                "S64": "s64", "U64": "u64", "64": "u64", "32": "u32", "128": None}
+# Scope and ordering modifiers. They do not change the value a single kernel computes, but they
+# do govern visibility to other threads, so dropping them is recorded.
+ATOMIC_SCOPE = {"STRONG", "WEAK", "GPU", "CTA", "SYS", "VC", "E", "RN", "FTZ", "SPIN", "PRIVATE"}
+
+
+def _atomic_space(op: str) -> str:
+    return "shared" if op == "ATOMS" else "global"
+
+
+@handler("ATOM", "ATOMG", "ATOMS", "RED", "REDS")
+def _atomic(b: PtxBuilder, i: Instr) -> None:
+    """Atomic read-modify-write, and the reduction form that returns nothing.
+
+    SASS spells the returning form "ATOMG.E.ADD.STRONG.GPU Pout, Rdst, [addr], val" and the
+    non-returning one "RED.E.ADD.F32... [addr], val". Scope and ordering modifiers are dropped,
+    which does not change what one kernel computes but does relax cross-thread visibility.
+    """
+    unknown = [m for m in i.mods
+               if m not in ATOMIC_OPS and m not in ATOMIC_TYPES and m not in ATOMIC_SCOPE]
+    if unknown:
+        raise LiftError(f"{i.key}: unhandled atomic modifier(s) {'.'.join(unknown)}")
+    if i.mod("POPC"):
+        raise LiftError(f"{i.key}: the warp-aggregated POPC form is not modelled")
+    kind = next((ATOMIC_OPS[m] for m in i.mods if m in ATOMIC_OPS), None)
+    if kind is None:
+        raise LiftError(f"{i.key}: atomic operation not recognised")
+    ptx_type = next((ATOMIC_TYPES[m] for m in i.mods if m in ATOMIC_TYPES), "u32")
+    if ptx_type is None:
+        raise LiftError(f"{i.key}: 128-bit atomics are not modelled")
+    if kind in ("and", "or", "xor", "exch", "cas") and ptx_type in ("u32", "s32"):
+        ptx_type = "b32"
+    elif kind in ("and", "or", "xor", "exch", "cas") and ptx_type in ("u64", "s64"):
+        ptx_type = "b64"
+    space = _atomic_space(i.op)
+    scope_dropped = [m for m in i.mods if m in ATOMIC_SCOPE and m not in ("E", "RN", "FTZ")]
+    if scope_dropped:
+        b.notes.append(f"{i.key}: scope/ordering modifiers {'.'.join(scope_dropped)} dropped; "
+                       "cross-thread visibility is relaxed")
+    ops = list(i.operands)
+    returning = i.op not in ("RED", "REDS")
+    dst = None
+    if returning:
+        if ops and isinstance(ops[0], Pred):
+            ops.pop(0)          # the predicate output reports success; unused by ptxas here
+        dst = ops.pop(0)
+    mem = ops.pop(0) if ops else None
+    if not isinstance(mem, Mem):
+        raise LiftError(f"{i.key}: expected a memory operand, got {mem!r}")
+    addr = b.shared_address(mem) if space == "shared" else b.address(mem)
+    width = 64 if ptx_type in ("u64", "s64", "b64", "f64") else 32
+    if kind == "cas":
+        if len(ops) != 2:
+            raise LiftError(f"{i.key}: CAS needs a compare and a value operand")
+        cmp_v, val_v = (b.read_b64(o) if width == 64 else b.read_b32(o) for o in ops)
+        out = b.tmp_b64() if width == 64 else b.tmp_b32()
+        b.emit(f"atom.{space}.cas.{ptx_type} {out}, [{addr}], {cmp_v}, {val_v};")
+    elif kind in ("inc", "dec"):
+        val_v = b.read_b32(ops[0]) if ops else "0"
+        out = b.tmp_b32()
+        b.emit(f"atom.{space}.{kind}.u32 {out}, [{addr}], {val_v};")
+    else:
+        if not ops:
+            raise LiftError(f"{i.key}: missing the value operand")
+        src = ops[0]
+        if ptx_type == "f32":
+            val_v = b.read_f32(src)
+            out = b.tmp_f32()
+        elif ptx_type == "f64":
+            val_v = b.read_f64(src)
+            out = b.tmp_f64()
+        elif width == 64:
+            val_v = b.read_b64(src)
+            out = b.tmp_b64()
+        else:
+            val_v = b.read_b32(src)
+            out = b.tmp_b32()
+        # The non-returning form is emitted as an atomic whose result is discarded: exactly
+        # equivalent, and `atom` is implemented by more PTX consumers than `red` is.
+        b.emit(f"atom.{space}.{kind}.{ptx_type} {out}, [{addr}], {val_v};")
+        if not returning:
+            return
+    if dst is not None:
+        if width == 64:
+            if ptx_type == "f64":
+                b.write_f64(dst, out)
+            else:
+                b.write_b64(dst, out)
+        else:
+            b.write_b32(dst, out)
+
+
 # -- warp communication ---------------------------------------------------------------------
 
 @handler("LDS", "STS")
@@ -1214,6 +1467,48 @@ def _shfl(b: PtxBuilder, i: Instr) -> None:
     b.notes.append("SHFL: lifted with a full 0xffffffff member mask (SASS carries no mask)")
     if out_pred is not None and out_pred.num != 7:
         b.write_pred(out_pred, p)
+    b.write_b32(dst, t)
+
+
+@handler("REDUX")
+def _redux(b: PtxBuilder, i: Instr) -> None:
+    """Warp-level reduction into a uniform register.
+
+    ptxas uses it to collapse a warp's contributions before a single atomic. SASS carries no
+    member mask, so the full warp is assumed active, as for SHFL and VOTE.
+    """
+    kinds = {"ADD": "add", "MIN": "min", "MAX": "max", "AND": "and", "OR": "or", "XOR": "xor"}
+    _check_mods(i, set(kinds) | {"U32", "S32"})
+    # A bare REDUX is the AND reduction: in a kernel using every atomic in turn, ptxas emits
+    # REDUX.ADD-less POPC, REDUX.MAX.S32, REDUX.MIN.S32, REDUX.OR, REDUX, REDUX.XOR against
+    # source order atomicAdd, Max, Min, Or, And, Xor, so the unmodified form is And.
+    kind = next((kinds[m] for m in i.mods if m in kinds), "and")
+    sfx = "s32" if i.mod("S32") else "u32"
+    if kind in ("and", "or", "xor"):
+        sfx = "b32"
+    ops = _drop_trailing_preds(i)
+    if len(ops) < 2:
+        raise LiftError(f"REDUX with {len(ops)} operands")
+    dst, src = ops[0], ops[1]
+    b.notes.append("REDUX: lifted with a full 0xffffffff member mask (SASS carries no mask)")
+    value = b.read_b32(src)
+    if kind in ("and", "or", "xor"):
+        # The bitwise reductions are lowered to a shuffle butterfly rather than emitted as
+        # redux.sync, which fewer consumers implement for the .b32 forms. After five xor-indexed
+        # exchanges every lane holds the whole warp's reduction, and bitwise operations are
+        # associative and exact, so this is equivalent and not an approximation.
+        acc = value
+        for delta in (16, 8, 4, 2, 1):
+            partner = b.tmp_b32()
+            q = b.tmp_pred()
+            b.emit(f"shfl.sync.bfly.b32 {partner}|{q}, {acc}, {delta}, 31, 0xffffffff;")
+            nxt = b.tmp_b32()
+            b.emit(f"{kind}.b32 {nxt}, {acc}, {partner};")
+            acc = nxt
+        b.write_b32(dst, acc)
+        return
+    t = b.tmp_b32()
+    b.emit(f"redux.sync.{kind}.{sfx} {t}, {value}, 0xffffffff;")
     b.write_b32(dst, t)
 
 
@@ -1324,7 +1619,7 @@ def _barrier(b: PtxBuilder, i: Instr) -> None:
 UNIFORM_ALIASES = {
     "UMOV": "MOV", "UIADD3": "IADD3", "UIMAD": "IMAD", "ULOP3": "LOP3", "USHF": "SHF",
     "UPRMT": "PRMT", "UISETP": "ISETP", "USEL": "SEL", "ULEA": "LEA", "UIMNMX": "IMNMX",
-    "UF2FP": "F2FP", "UHADD2": "HADD2", "UFLO": "FLO", "UPOPC": "POPC", "UCLEA": "LEA", "UPLOP3": "PLOP3",
+    "UF2FP": "F2FP", "UHADD2": "HADD2", "UFLO": "FLO", "UPOPC": "POPC", "UBREV": "BREV", "UCLEA": "LEA", "UPLOP3": "PLOP3",
 }
 for _u, _v in UNIFORM_ALIASES.items():
     if _v in HANDLERS:
@@ -1340,11 +1635,16 @@ def lift_instruction(b: PtxBuilder, i: Instr) -> None:
     if i.op in ("EXIT", "BRA"):
         h(b, i)
         return
-    skip = _predicated(b, i)
-    if skip == "DEAD":
-        return
+    if i.pred is not None and i.pred.num == 7 and i.pred.negated:
+        return  # @!PT never executes
+    # Materialise the guard before the handler runs, so that reading it (which for a negated
+    # predicate emits a not.pred) is itself unpredicated and precedes its uses.
+    guard = None
+    if i.pred is not None and not i.pred.is_true:
+        guard = b.read_pred(i.pred)
+    first = len(b.body)
     h(b, i)
-    _end_predicate(b, skip)
+    _guard_predicate(b, guard, first)
 
 
 def implemented_opcodes() -> list[str]:

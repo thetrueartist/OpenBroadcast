@@ -572,6 +572,30 @@ class Interpreter:
             self.write(a[0], _f32_bits(float(v)), 32)
             return pc + 1
 
+        if op in ("bfind", "popc", "brev", "clz"):
+            x = self.read(a[1], w if op != "bfind" else 32)
+            width = 32 if op != "bfind" else TYPE_WIDTH.get(ty, 32)
+            if op == "popc":
+                r = bin(x & MASK[width]).count("1")
+            elif op == "brev":
+                r = int(format(x & MASK[width], "0%db" % width)[::-1], 2)
+            elif op == "clz":
+                bw = TYPE_WIDTH.get(ty, 32)
+                r = bw - (x & MASK[bw]).bit_length()
+            else:
+                v = x & MASK[width]
+                if ty.startswith("s"):
+                    sv = _signed(v, width)
+                    v = (~v & MASK[width]) if sv < 0 else v
+                if v == 0:
+                    r = MASK[32]
+                else:
+                    pos = v.bit_length() - 1
+                    r = (width - 1 - pos) if "shiftamt" in mods else pos
+            self.write(a[0], r & MASK[32], 32)
+            return pc + 1
+        if op in ("atom", "red"):
+            return self._atomic(i, pc, op, mods)
         if op in ("bar", "membar", "fence"):
             return pc + 1  # single-thread execution: nothing to synchronise
         if op in ("shfl", "vote", "match", "activemask", "redux"):
@@ -806,6 +830,62 @@ class Interpreter:
             self.preds[dsts[1]] = not base
         return pc + 1
 
+    ATOMIC_KINDS = ("add", "min", "max", "and", "or", "xor", "exch", "cas", "inc", "dec")
+
+    def _atomic(self, i: Insn, pc: int, op: str, mods: list[str]) -> int:
+        """Read-modify-write. Threads run one at a time here, so the sequence is already
+        serialised and the old value returned to each thread is the one it would observe."""
+        kind = next((m for m in mods if m in self.ATOMIC_KINDS), None)
+        if kind is None:
+            raise InterpError(f"atomic without an operation: {i.raw}")
+        ty = mods[-1]
+        w = TYPE_WIDTH.get(ty, 32)
+        nbytes = w // 8
+        returning = op == "atom"
+        a = i.args
+        dst = a[0] if returning else None
+        addr_tok = a[1] if returning else a[0]
+        vals = a[2:] if returning else a[1:]
+        old = int.from_bytes(self.load(addr_tok, nbytes), "little")
+        is_float = ty in ("f32", "f64", "f16")
+        if is_float:
+            to_f = {"f32": _bits_f32, "f64": _bits_f64, "f16": _bits_f16}[ty]
+            of_f = {"f32": _f32_bits, "f64": _f64_bits, "f16": _f16_bits}[ty]
+            x = to_f(old)
+            y = to_f(self.read(vals[0], w))
+            if kind == "add":
+                new = of_f(x + y)
+            elif kind == "min":
+                new = of_f(_fmin(x, y))
+            elif kind == "max":
+                new = of_f(_fmax(x, y))
+            elif kind == "exch":
+                new = self.read(vals[0], w)
+            else:
+                raise InterpError(f"float atomic {kind} is not modelled")
+        elif kind == "cas":
+            cmp_v = self.read(vals[0], w)
+            val_v = self.read(vals[1], w)
+            new = val_v if old == cmp_v else old
+        elif kind == "exch":
+            new = self.read(vals[0], w)
+        elif kind in ("inc", "dec"):
+            limit = self.read(vals[0], w)
+            if kind == "inc":
+                new = 0 if old >= limit else old + 1
+            else:
+                new = limit if old == 0 else old - 1
+        else:
+            y = self.read(vals[0], w)
+            signed = ty.startswith("s")
+            xs, ys = (_signed(old, w), _signed(y, w)) if signed else (old, y)
+            new = {"add": xs + ys, "and": xs & ys, "or": xs | ys, "xor": xs ^ ys,
+                   "min": min(xs, ys), "max": max(xs, ys)}[kind]
+        self.store(addr_tok, (new & MASK[w]).to_bytes(nbytes, "little"))
+        if returning and dst is not None:
+            self.write(dst, old, w)
+        return pc + 1
+
     def _cvt(self, i: Insn, pc: int, mods: list[str]) -> int:
         a = i.args
         types = [m for m in mods if m in TYPE_WIDTH]
@@ -948,6 +1028,36 @@ class Group:
             else:
                 lane.preds[insn.args[0]] = all(votes) or not any(votes)
 
+    def _redux(self, insn: Insn, active: list[bool]) -> None:
+        """redux.sync.{add,min,max,and,or,xor}.{u32,s32,b32} d, a, membermask."""
+        kinds = ("add", "min", "max", "and", "or", "xor")
+        kind = next((m for m in insn.mods if m in kinds), None)
+        if kind is None:
+            raise InterpError(f"redux without a kind: {insn.raw}")
+        ty = next((m for m in insn.mods if m in ("u32", "s32", "b32")), "u32")
+        for i, lane in enumerate(self.lanes):
+            if not active[i]:
+                continue
+            vals = []
+            for j in self._warp_values(i):
+                if not active[j]:
+                    continue
+                v = self.lanes[j].read(insn.args[1], 32)
+                vals.append(_signed(v, 32) if ty == "s32" else v)
+            if not vals:
+                continue
+            if kind == "add":
+                r = sum(vals)
+            elif kind == "min":
+                r = min(vals)
+            elif kind == "max":
+                r = max(vals)
+            else:
+                r = vals[0]
+                for v in vals[1:]:
+                    r = {"and": r & v, "or": r | v, "xor": r ^ v}[kind]
+            lane.regs[insn.args[0]] = r & MASK[32]
+
     def run(self, threads: list[Thread], max_steps: int = 2_000_000) -> None:
         if len(threads) != self.width:
             raise InterpError(f"group of {self.width} needs that many threads")
@@ -974,6 +1084,10 @@ class Group:
                 continue
             if insn.op == "vote":
                 self._vote(insn, running)
+                pc += 1
+                continue
+            if insn.op == "redux":
+                self._redux(insn, running)
                 pc += 1
                 continue
             if insn.op in ("bar", "barrier", "membar", "fence", "activemask"):

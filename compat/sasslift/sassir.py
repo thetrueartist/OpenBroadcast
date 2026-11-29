@@ -71,13 +71,15 @@ class UReg:
 class Pred:
     num: int
     negated: bool = False
+    uniform: bool = False   # UP0..UP6 / UPT live in the uniform datapath's own predicate file
 
     @property
     def is_true(self) -> bool:
         return self.num == PT_NUM and not self.negated
 
     def __str__(self) -> str:
-        name = "PT" if self.num == PT_NUM else f"P{self.num}"
+        stem = "UP" if self.uniform else "P"
+        name = f"{stem}T" if self.num == PT_NUM else f"{stem}{self.num}"
         return ("!" if self.negated else "") + name
 
 
@@ -188,7 +190,7 @@ class Kernel:
 # -- lexing ---------------------------------------------------------------------------------
 
 _CTRL = re.compile(r"/\*\s*0x[0-9a-f]+\s*\*/")
-_INSN = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:@(!?U?P\d|PT)\s+)?(.+?)\s*;?\s*$")
+_INSN = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:@(!?(?:UP\d|UPT|P\d|PT))\s+)?(.+?)\s*;?\s*$")
 _LABEL = re.compile(r"^\s*(\.L_x_\d+|\.L_\d+):\s*$")
 _SECTION = re.compile(r'^\s*\.section\s+\.text\.([^,\s]+)')
 _REGCOUNT = re.compile(r'SHI_REGISTERS=(\d+)')
@@ -198,7 +200,7 @@ _SEL = (r"H0_H0|H1_H1|H0_H1|H1_H0|H0|H1|B0_B0|B1_B1|B2_B2|B3_B3|B0|B1|B2|B3"
         r"|X4|X8|X16|X32|X64")
 _REG = re.compile(r"^(-)?(\|)?(~)?(R\d+|RZ)(?:\.(64|128))?(?:\.(" + _SEL + r"))?(\|)?$")
 _UREG = re.compile(r"^(-)?(UR\d+|URZ)(?:\.(64|128))?$")
-_PRED = re.compile(r"^(!)?(P\d|PT)$")
+_PRED = re.compile(r"^(!)?(UP\d|UPT|P\d|PT)$")
 _CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\](\|)?$")
 _HEXIMM = re.compile(r"^(-?)(0x[0-9a-f]+)$")
 _DECIMM = re.compile(r"^-?\d+$")
@@ -254,7 +256,10 @@ def parse_operand(tok: str) -> Operand:
     m = _PRED.match(tok)
     if m:
         neg, name = m.groups()
-        return Pred(PT_NUM if name == "PT" else int(name[1:]), neg == "!")
+        uniform = name.startswith("UP")
+        digits = name[2:] if uniform else name[1:]
+        num = PT_NUM if digits == "T" else int(digits)
+        return Pred(num, neg == "!", uniform)
     m = _CONST.match(tok)
     if m:
         neg, abs1, bank, off, abs2 = m.groups()

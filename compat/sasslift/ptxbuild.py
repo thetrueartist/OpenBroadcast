@@ -64,6 +64,11 @@ def f32_literal(value: float) -> str:
     return "0f%08X" % struct.unpack("<I", struct.pack("<f", value))[0]
 
 
+def f64_literal(value: float) -> str:
+    """PTX hexadecimal double literal, so the bit pattern survives exactly."""
+    return "0d%016X" % struct.unpack("<Q", struct.pack("<d", value))[0]
+
+
 def f16x2_split(bits: int) -> tuple[int, int]:
     return bits & 0xFFFF, (bits >> 16) & 0xFFFF
 
@@ -77,6 +82,7 @@ class PtxBuilder:
     used_regs: set[int] = field(default_factory=set)
     used_upairs: set[int] = field(default_factory=set)
     used_preds: set[int] = field(default_factory=set)
+    used_upreds: set[int] = field(default_factory=set)
     param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
     notes: list[str] = field(default_factory=list)
     shared_symbol: str | None = None  # name of the .shared array this kernel declares
@@ -128,7 +134,11 @@ class PtxBuilder:
         self.used_upairs.add(num)
         return f"%ur{num}"
 
-    def predicate(self, num: int) -> str:
+    def predicate(self, num: int, uniform: bool = False) -> str:
+        """Uniform predicates (UP0..UP6) are a separate register file from P0..P6."""
+        if uniform:
+            self.used_upreds.add(num)
+            return f"%upp{num}"
         self.used_preds.add(num)
         return f"%p{num}"
 
@@ -323,6 +333,33 @@ class PtxBuilder:
             f = t
         return f
 
+    def read_f64(self, op) -> str:
+        """A 64-bit value viewed as .f64. Register operands name an aligned pair, as for b64.
+
+        An immediate follows the same rule as f32: it is the value, so `DADD R2, R2, -0x1`
+        subtracts 1.0.
+        """
+        if isinstance(op, Imm):
+            return f64_literal(float(op.value))
+        plain = _strip_float_mods(op)
+        bits = self.read_b64(plain)
+        fd = self.tmp_f64()
+        self.emit(f"mov.b64 {fd}, {bits};")
+        if getattr(op, "absolute", False):
+            t = self.tmp_f64()
+            self.emit(f"abs.f64 {t}, {fd};")
+            fd = t
+        if getattr(op, "neg", False):
+            t = self.tmp_f64()
+            self.emit(f"neg.f64 {t}, {fd};")
+            fd = t
+        return fd
+
+    def write_f64(self, dst, src_fd: str) -> None:
+        rd = self.tmp_b64()
+        self.emit(f"mov.b64 {rd}, {src_fd};")
+        self.write_b64(dst, rd)
+
     def read_b64(self, op) -> str:
         """A 64-bit value: an aligned SASS register pair, a uniform pair or 8 bytes of params."""
         rd = self.tmp_b64()
@@ -354,11 +391,11 @@ class PtxBuilder:
         raise LiftError(f"64-bit read of {op!r}")
 
     def read_pred(self, op: Pred) -> str:
-        if op.num == 7:  # PT / !PT
+        if op.num == 7:  # PT / !PT (and the uniform equivalents)
             p = self.tmp_pred()
             self.emit(f"setp.eq.u32 {p}, {0 if op.negated else 1}, 1;")
             return p
-        base = self.predicate(op.num)
+        base = self.predicate(op.num, op.uniform)
         if op.negated:
             p = self.tmp_pred()
             self.emit(f"not.pred {p}, {base};")
@@ -395,7 +432,7 @@ class PtxBuilder:
     def write_pred(self, dst: Pred, src: str) -> None:
         if dst.num == 7:
             return  # PT sink
-        self.emit(f"mov.pred {self.predicate(dst.num)}, {src};")
+        self.emit(f"mov.pred {self.predicate(dst.num, dst.uniform)}, {src};")
 
     # -- addresses ------------------------------------------------------------------------
     ADDRESS_SCALE = {"X4": 4, "X8": 8, "X16": 16, "X32": 32, "X64": 64}
@@ -420,7 +457,7 @@ class PtxBuilder:
             raise LiftError("shared-memory access in a kernel that declares no shared memory")
         addr = self.tmp_b64()
         self.emit(f"mov.u64 {addr}, {self.shared_symbol};")
-        if mem.ureg is not None:
+        if mem.ureg is not None and not mem.ureg.is_zero:
             raise LiftError("uniform-register shared addressing")
         if mem.base is not None and not mem.base.is_zero:
             off = self.tmp_b64()
@@ -436,7 +473,7 @@ class PtxBuilder:
 
     def address(self, mem: Mem) -> str:
         """Flatten a SASS memory operand to one 64-bit PTX address register."""
-        if mem.base is None and mem.ureg is None:
+        if mem.base is None and (mem.ureg is None or mem.ureg.is_zero):
             rd = self.tmp_b64()
             self.emit(f"mov.u64 {rd}, {mem.offset};")
             return rd
@@ -449,7 +486,7 @@ class PtxBuilder:
             self.emit(f"cvt.u64.u32 {addr}, {lo};")
         else:
             addr = self.read_b64(mem.ureg)
-        if mem.base is not None and mem.ureg is not None:
+        if mem.base is not None and mem.ureg is not None and not mem.ureg.is_zero:
             raise LiftError("descriptor-form addressing [Rx+URy]")
         if mem.offset:
             t = self.tmp_b64()

@@ -559,3 +559,108 @@ def _var_shift_model(x, s):
     right = (v >> k) & 0xFFFFFFFF
     left = (v << (31 - k)) & 0xFFFFFFFF
     return (right | left).astype(np.uint32)
+
+
+# -- 17. double precision -------------------------------------------------------------------
+# Inputs and outputs stay f32 so the harness buffers are uniform; the arithmetic is f64.
+
+spec(KernelSpec(
+    name="double_arith",
+    source=r"""
+extern "C" __global__ void double_arith(const float *x, const float *y, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double a = (double)x[i], b = (double)y[i];
+    double r = a + b;
+    r = r * a;
+    r = fma(a, b, r);
+    r = r - 1.0;
+    r = r * 0.5;
+    out[i] = (float)r;
+}
+""",
+    params=[Buf("x", F32), Buf("y", F32), Buf("out", F32, out=True), Scalar("n", I32, 128)],
+    n=128,
+    exercises=("DADD", "DMUL", "DFMA", "F2F.F64.F32", "F2F.F32.F64"),
+    oracle=lambda b, s, n: {"out": _double_model(b["x"], b["y"])},
+    seed=16,
+))
+
+
+def _double_model(x, y):
+    import math
+    a = x.astype(np.float64)
+    bb = y.astype(np.float64)
+    r = a + bb
+    r = r * a
+    r = np.array([math.fma(ai, bi, ri) for ai, bi, ri in zip(a, bb, r)], dtype=np.float64)
+    r = r - 1.0
+    r = r * 0.5
+    return r.astype(np.float32)
+
+
+# -- 18..19. atomics --------------------------------------------------------------------------
+
+spec(KernelSpec(
+    name="atomic_float_add",
+    source=r"""
+extern "C" __global__ void atomic_float_add(const float *x, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    atomicAdd(&out[i & 7], x[i]);
+}
+""",
+    params=[Buf("x", F32), Buf("out", F32, out=True), Scalar("n", I32, 64)],
+    n=64,
+    exercises=("RED.E.ADD.F32",),
+    oracle=lambda b, s, n: {"out": _atomic_float_model(b["x"], n)},
+    seed=17,
+    notes="accumulation order is thread order, which the interpreter and the model share",
+))
+
+
+def _atomic_float_model(x, n):
+    out = np.zeros(len(x), dtype=np.float32)
+    for i in range(n):
+        out[i & 7] = np.float32(out[i & 7] + x[i])
+    return out
+
+
+spec(KernelSpec(
+    name="atomic_int_ops",
+    source=r"""
+extern "C" __global__ void atomic_int_ops(const int *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    atomicAdd(&out[0], 1);
+    atomicMax(&out[1], x[i]);
+    atomicMin(&out[2], x[i]);
+    atomicOr(&out[3], x[i]);
+    atomicAnd(&out[4], x[i]);
+    atomicXor(&out[5], x[i]);
+}
+""",
+    params=[Buf("x", I32), Buf("out", I32, out=True), Scalar("n", I32, 64)],
+    n=64,
+    exercises=("RED.E.ADD", "RED.E.MAX", "RED.E.MIN", "RED.E.OR", "RED.E.AND", "RED.E.XOR",
+               "REDUX", "VOTE"),
+    oracle=lambda b, s, n: {"out": _atomic_int_model(b["x"], n, len(b["x"]))},
+    seed=18,
+    extra={"warp": True},
+))
+
+
+def _atomic_int_model(x, n, size):
+    out = np.zeros(size, dtype=np.int32)
+    v = x.astype(np.int64)
+    out[0] = n
+    out[1] = max(0, int(v[:n].max()))
+    out[2] = min(0, int(v[:n].min()))
+    acc_or, acc_and, acc_xor = 0, 0, 0
+    for i in range(n):
+        acc_or |= int(x[i]) & 0xFFFFFFFF
+        acc_xor ^= int(x[i]) & 0xFFFFFFFF
+    out[3] = np.int32(np.uint32(acc_or))
+    out[4] = np.int32(0)       # anding into an initial 0 stays 0
+    out[5] = np.int32(np.uint32(acc_xor))
+    return out

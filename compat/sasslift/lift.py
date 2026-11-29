@@ -124,6 +124,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     if b.used_upairs:
         decls.append(f"\t.reg .b32 %ur<{max(b.used_upairs) + 2}>;")
     decls.append("\t.reg .pred %p<8>;")
+    if b.used_upreds:
+        decls.append(f"\t.reg .pred %upp<{max(b.used_upreds) + 2}>;")
     if b.shared_symbol:
         decls.append(f"\t.shared .align 16 .b8 {b.shared_symbol}[{shared_bytes}];")
     for kind, count in sorted(b._counts.items()):
