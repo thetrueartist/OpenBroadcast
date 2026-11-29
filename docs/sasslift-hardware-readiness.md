@@ -93,7 +93,7 @@ speed and mean nothing. Real figures will be microseconds.
 | claim | evidence | strength |
 | --- | --- | --- |
 | The lifted PTX computes what the SASS computes | 26/26 hand-written kernels bit-identical to NVIDIA's own PTX for the same source, and to an independent NumPy model where one exists | strong, but it is the *interpreter's* reading of both |
-| …including on adversarial inputs | differential fuzzing over thousands of random programs with NaN, infinity, subnormal, signed-zero, INT_MIN and overflow input pools; found five lifter bugs and five interpreter bugs, all fixed and retained as regressions | strong |
+| …including on adversarial inputs | differential fuzzing: a 4000-trial campaign over int, uint, float, half and double at expression depth 4 gave 2625 ok, 1341 refused, **2 mismatches and zero model disagreements**, and both mismatches were already-known issues since fixed. Input pools include NaN, both infinities, subnormals, signed zeros, INT_MIN and overflow boundaries | strong |
 | The lifted PTX is accepted by ZLUDA | all 26 compile to gfx1201 code objects through **unmodified** ZLUDA | strong, and it is a real compile, not a parse |
 | The lifted PTX *runs correctly* on an RX 9070 XT | **none** | this is what the run is for |
 | Translation is deterministic | byte-identical across repeated lifts, repeated parses and different orderings | strong |
@@ -101,6 +101,35 @@ speed and mean nothing. Real figures will be microseconds.
 
 The gap in that table is deliberate and is the point: everything above the fourth row is
 checkable here, and the fourth row is not checkable here at all.
+
+## What the fuzzing found
+
+Across the campaigns, differential fuzzing found **six defects in the lifter** and **six in this
+project's own interpreter**. The interpreter ones matter as much: each was a case where the
+lifted PTX was right and the reference reading of NVIDIA's PTX was wrong, which is only
+detectable because the two are compared against each other rather than against an assumption.
+
+Lifter: `IMAD.HI`'s addend is a 64-bit register pair, not a word; `LOP3`'s predicate polarity;
+float immediates read as bit patterns; `FSEL`'s immediate read as an integer; `I2F` ignoring its
+rounding mode; and a guard-predicate regression that emitted a second `not.pred`.
+
+Interpreter: `min`/`max` NaN order-dependence; float-to-float integral rounding being a no-op;
+the sign of zero dropped; `popc`, `brev` and `clz` hardcoding 32 bits so `.b64` forms read only
+the low word; `rcp`, `sqrt` and the rest hardcoding 32 bits so `rcp.rn.f64` of zero came back as
+a denormal; and missing `bfe`, `bfi` and `shf` entirely.
+
+Two findings were neither: C++ **undefined behaviour**, where NVIDIA's own PTX and its own SASS
+are two legal and differing compilations of the same source. `abs(a*a)` compiles with no `IABS`
+at all because a product "cannot" be negative, and `abs(b) % x` with `b = INT_MIN` keeps
+`abs.s32` + `rem.s32` in the PTX while the SASS drops the dividend's sign fix-up. Elements whose
+value is reachable only through overflow are excluded from both comparisons, because no answer
+there is the correct one.
+
+The 33% refusal rate is almost entirely one thing: the correctly-rounded float and double
+divide, sqrt and reciprocal expansion, which is refused by design (below). Refusals occur only
+for float and double trees — never for int, uint or half. The largest non-MUFU cause is
+`DSETP.MIN`/`DSETP.MAX`, double-precision min/max, which was investigated in depth and is
+documented as refused in `isa.py` rather than guessed at.
 
 ## Remaining uncertainties
 
