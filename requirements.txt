@@ -1,0 +1,11 @@
+numpy>=1.26
+scipy>=1.11
+opencv-python>=4.9
+PySide6>=6.6
+sounddevice>=0.4.6
+soundfile>=0.12
+imageio-ffmpeg>=0.5
+pyvirtualcam>=0.11
+cv2-enumerate-cameras>=1.1
+onnxruntime-directml>=1.17 ; sys_platform == "win32"
+onnxruntime>=1.17 ; sys_platform != "win32"

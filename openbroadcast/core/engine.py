@@ -1,0 +1,390 @@
+"""Application engine: wires persistent state to the audio/video pipelines,
+file processing and the agent gateway. UI-agnostic (used headless too)."""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from . import catalog, inference, models
+from .log import get_logger
+from .paths import pictures_dir, recordings_dir
+from .state import StateStore
+
+log = get_logger("engine")
+
+EventFn = Callable[[str, Any], None]
+
+
+class Engine:
+    def __init__(self, state: Optional[StateStore] = None, enable_audio: bool = True, enable_video: bool = True):
+        self.state = state or StateStore()
+        s = self.state.settings()
+        inference.configure(preferred=s.get("gpu_provider") or None, device_id=int(s.get("gpu_device_id", 0)))
+        if s.get("audio_on_gpu"):
+            os.environ["OPENBROADCAST_AUDIO_GPU"] = "1"
+        self.enable_audio = enable_audio
+        self.enable_video = enable_video
+        self._listeners: list[EventFn] = []
+        self._lock = threading.RLock()
+        self.notifications: list[dict] = []
+        self.mic_route = None
+        self.speaker_route = None
+        self.video = None
+        self.files = None
+        self.gateway = None
+        self._cameras_cache: list = []
+        self._cameras_ts = 0.0
+        self.started = False
+        self.state.subscribe(self._on_state)
+
+    # ----------------------------------------------------------------- events
+    def subscribe(self, fn: EventFn) -> Callable[[], None]:
+        self._listeners.append(fn)
+        return lambda: self._listeners.remove(fn) if fn in self._listeners else None
+
+    def emit(self, topic: str, payload: Any = None) -> None:
+        for fn in list(self._listeners):
+            try:
+                fn(topic, payload)
+            except Exception:  # noqa: BLE001
+                log.exception("listener failed for %s", topic)
+
+    def notify(self, message: str, level: str = "info", key: str = "") -> None:
+        n = {"message": message, "level": level, "key": key, "ts": time.time()}
+        self.notifications.append(n)
+        self.notifications = self.notifications[-50:]
+        log.log(30 if level == "warning" else 20, "notify: %s", message)
+        self.emit("notification", n)
+
+    # -------------------------------------------------------------- lifecycle
+    def start(self) -> None:
+        if self.started:
+            return
+        self.started = True
+        if self.enable_audio:
+            self._start_audio()
+        if self.enable_video:
+            self._start_video()
+        self._start_files()
+        if self.state.setting("gateway_enabled", True):
+            self.start_gateway()
+        self.emit("engine:started")
+
+    def stop(self) -> None:
+        for r in (self.mic_route, self.speaker_route):
+            if r is not None:
+                r.stop()
+        if self.video is not None:
+            self.video.stop()
+        if self.files is not None:
+            self.files.shutdown()
+        if self.gateway is not None:
+            self.gateway.stop()
+        self.state.flush()
+        self.started = False
+
+    # ---------------------------------------------------------------- audio
+    def _start_audio(self) -> None:
+        from ..audio import devices as ad
+        from ..audio.effects import AudioChain
+        from ..audio.engine import AudioRoute
+        if sys.platform.startswith("linux"):
+            try:
+                ad.ensure_linux_virtual_devices()
+            except Exception as e:  # noqa: BLE001
+                log.warning("virtual device setup failed: %s", e)
+        self.mic_route = AudioRoute("microphone", AudioChain(catalog.MICROPHONE))
+        self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER))
+        self._apply_audio_effects(catalog.MICROPHONE)
+        self._apply_audio_effects(catalog.SPEAKER)
+        threading.Thread(target=self._restart_mic, daemon=True).start()
+        threading.Thread(target=self._restart_speaker, daemon=True).start()
+
+    def _apply_audio_effects(self, section: str) -> None:
+        route = self.mic_route if section == catalog.MICROPHONE else self.speaker_route
+        if route is None:
+            return
+        try:
+            route.chain.update(self.state.enabled_effects(section))
+        except Exception as e:  # noqa: BLE001
+            log.exception("audio effect update failed")
+            self.notify(f"Failed to update effect: {e}", "warning", "EFFECT_UPDATE_FAILED")
+
+    def _restart_mic(self) -> None:
+        from ..audio import devices as ad
+        if self.mic_route is None:
+            return
+        s = self.state.settings()
+        sel = ad.find("input", self.state.section(catalog.MICROPHONE)["device"])
+        vout = ad.virtual_mic_output(s.get("virtual_mic_device", ""))
+        if sel is None:
+            sel = ad.default_device("input")
+            if sel is not None and self.state.section(catalog.MICROPHONE)["device"] is None:
+                self.state.set_device(catalog.MICROPHONE, sel.id)
+        if ad.would_self_loop(sel, vout) or (sel is not None and sel.is_virtual):
+            alt = ad.default_device("input", physical=True)
+            if alt is not None and alt.id != (sel and sel.id):
+                self.notify(f"To avoid a device self-loop, the microphone has been changed to {alt.name}",
+                            "warning", "input-device-mic-endpoint-loop-msg")
+                sel = alt
+                self.state.set_device(catalog.MICROPHONE, alt.id)
+        if vout is None:
+            self.notify("Virtual microphone not found. " + ad.setup_instructions(), "warning",
+                        "VIRTUAL_MICROPHONE_MISSING")
+        self.mic_route.start(sel, vout)
+        self.emit("audio:mic", self.mic_route.status())
+
+    def _restart_speaker(self) -> None:
+        from ..audio import devices as ad
+        if self.speaker_route is None:
+            return
+        s = self.state.settings()
+        sel = ad.find("output", self.state.section(catalog.SPEAKER)["device"])
+        if sel is None:
+            sel = ad.default_device("output")
+            if sel is not None and self.state.section(catalog.SPEAKER)["device"] is None:
+                self.state.set_device(catalog.SPEAKER, sel.id)
+        if sel is not None and sel.is_virtual:
+            alt = ad.default_device("output", physical=True)
+            if alt is not None:
+                self.notify(f"To avoid a device self-loop, the speaker has been changed to {alt.name}", "warning",
+                            "speaker-endpoint-loop-msg")
+                sel = alt
+                self.state.set_device(catalog.SPEAKER, alt.id)
+        vin = ad.virtual_speaker_input(s.get("virtual_speaker_device", ""), ad.virtual_mic_output(
+            s.get("virtual_mic_device", "")))
+        if vin is None:
+            # nothing to process; keep the route idle but usable for the speaker test
+            self.speaker_route.start(None, sel) if self.state.enabled_effects(catalog.SPEAKER) else None
+            return
+        self.speaker_route.start(vin, sel)
+        self.emit("audio:speaker", self.speaker_route.status())
+
+    # ---------------------------------------------------------------- video
+    def _start_video(self) -> None:
+        from ..video.pipeline import VideoPipeline
+        from ..video.vcam import VirtualCamera
+        s = self.state.settings()
+        self.video = VideoPipeline(vcam=VirtualCamera(s.get("virtual_camera_backend", "auto")))
+        self._apply_video_effects()
+        self.video.start()
+        threading.Thread(target=self._restart_camera, daemon=True).start()
+
+    def cameras(self, refresh: bool = False) -> list:
+        from ..video.camera import list_cameras
+        if refresh or not self._cameras_cache or time.time() - self._cameras_ts > 10:
+            try:
+                self._cameras_cache = list_cameras()
+            except Exception as e:  # noqa: BLE001
+                log.warning("camera enumeration failed: %s", e)
+                self._cameras_cache = []
+            self._cameras_ts = time.time()
+        return self._cameras_cache
+
+    def _camera_info(self, device_id: Optional[str]):
+        for c in self.cameras():
+            if c.id == device_id:
+                return c
+        return None
+
+    def _restart_camera(self) -> None:
+        if self.video is None:
+            return
+        sec = self.state.section(catalog.CAMERA)
+        info = self._camera_info(sec["device"])
+        if info is None:
+            cams = self.cameras(refresh=True)
+            info = cams[0] if cams else None
+            if info is not None:
+                self.state.set_device(catalog.CAMERA, info.id)
+        res = sec.get("resolution") or {}
+        w = int(res.get("width") or 1280)
+        h = int(res.get("height") or 720)
+        fps = float(res.get("frameRate") or 30)
+        ok = self.video.open_camera(info, w, h, fps)
+        if info is not None and not ok:
+            self.notify(self.video.capture.error or "Camera unavailable", "warning", "CAMERA_UNAVAILABLE")
+        self.emit("camera:opened", self.video.status())
+
+    def _apply_video_effects(self) -> None:
+        if self.video is None:
+            return
+        sec = self.state.section(catalog.CAMERA)
+        enabled = {k: v for k, v in sec["effects"].items() if v.get("enabled")}
+        try:
+            self.video.set_effects(enabled, sec.get("enabled", True))
+        except Exception as e:  # noqa: BLE001
+            log.exception("video effect update failed")
+            self.notify(f"Failed to update effect: {e}", "warning", "EFFECT_UPDATE_FAILED")
+
+    # ---------------------------------------------------------------- files
+    def _start_files(self) -> None:
+        from ..files.processor import FileProcessor
+        self.files = FileProcessor(self)
+
+    # -------------------------------------------------------------- gateway
+    def start_gateway(self) -> None:
+        from ..gateway.server import GatewayServer
+        if self.gateway is not None:
+            return
+        try:
+            self.gateway = GatewayServer(self)
+            self.gateway.start()
+        except Exception as e:  # noqa: BLE001
+            log.warning("agent gateway failed to start: %s", e)
+            self.gateway = None
+
+    def stop_gateway(self) -> None:
+        if self.gateway is not None:
+            self.gateway.stop()
+            self.gateway = None
+
+    # ------------------------------------------------------- state reactions
+    def _on_state(self, topic: str, payload: Any) -> None:
+        if topic in (f"effects:{catalog.MICROPHONE}", f"section:{catalog.MICROPHONE}"):
+            self._apply_audio_effects(catalog.MICROPHONE)
+        elif topic in (f"effects:{catalog.SPEAKER}", f"section:{catalog.SPEAKER}"):
+            self._apply_audio_effects(catalog.SPEAKER)
+            if self.speaker_route is not None and not self.speaker_route.running:
+                threading.Thread(target=self._restart_speaker, daemon=True).start()
+        elif topic in (f"effects:{catalog.CAMERA}", f"section:{catalog.CAMERA}"):
+            prev_fg = bool(self.video and self.video.framegen)
+            self._apply_video_effects()
+            if self.video and bool(self.video.framegen) != prev_fg:
+                threading.Thread(target=self._restart_camera, daemon=True).start()
+        elif topic == f"device:{catalog.MICROPHONE}" and self.started:
+            threading.Thread(target=self._restart_mic, daemon=True).start()
+        elif topic == f"device:{catalog.SPEAKER}" and self.started:
+            threading.Thread(target=self._restart_speaker, daemon=True).start()
+        elif topic in (f"device:{catalog.CAMERA}", "camera:resolution") and self.started:
+            threading.Thread(target=self._restart_camera, daemon=True).start()
+        elif topic == "settings":
+            p = payload or {}
+            if "gpu_provider" in p or "gpu_device_id" in p:
+                s = self.state.settings()
+                inference.configure(preferred=s.get("gpu_provider") or "", device_id=int(s.get("gpu_device_id", 0)))
+                self.notify("GPU settings change applies after restarting the app.", "info", "RESTART_REQUIRED")
+            if ("virtual_mic_device" in p or "virtual_speaker_device" in p) and self.started:
+                threading.Thread(target=self._restart_mic, daemon=True).start()
+                threading.Thread(target=self._restart_speaker, daemon=True).start()
+            if "virtual_camera_backend" in p and self.video is not None:
+                self.video.vcam.close()
+                self.video.vcam.backend = p["virtual_camera_backend"]
+                self.video.vcam.enabled = p["virtual_camera_backend"] != "none"
+            if "gateway_enabled" in p:
+                (self.start_gateway if p["gateway_enabled"] else self.stop_gateway)()
+        self.emit(topic, payload)
+
+    # ================================================== public API (UI + MCP)
+    def list_devices(self, kind: str = "all") -> dict:
+        from ..audio import devices as ad
+        out: dict = {}
+        if kind in ("all", "camera"):
+            sel = self.state.section(catalog.CAMERA)
+            cur = None
+            if self.video is not None and self.video.capture.is_open:
+                c = self.video.capture
+                from ..video.camera import res_label
+                cur = {"width": c.width, "height": c.height, "frameRate": round(c.fps), "label": res_label(c.width, c.height)}
+            out["cameras"] = [c.public(c.id == sel["device"], cur if c.id == sel["device"] else None)
+                              for c in self.cameras()]
+        if kind in ("all", "microphone"):
+            sel = self.state.section(catalog.MICROPHONE)["device"]
+            out["microphones"] = [{"id": d.id, "name": d.name, "active": d.id == sel}
+                                  for d in ad.list_devices("input") if not d.is_virtual]
+        if kind in ("all", "speaker"):
+            sel = self.state.section(catalog.SPEAKER)["device"]
+            out["speakers"] = [{"id": d.id, "name": d.name, "active": d.id == sel}
+                               for d in ad.list_devices("output") if not d.is_virtual]
+        if not any(out.get(k) for k in out):
+            out["note"] = "No devices detected yet. The app may still be initializing — retry in a moment."
+        return out
+
+    def device_selected(self, section: str) -> bool:
+        dev = self.state.section(section)["device"]
+        if not dev:
+            return False
+        if section == catalog.CAMERA:
+            return any(c.id == dev for c in self.cameras())
+        from ..audio import devices as ad
+        return ad.find("input" if section == catalog.MICROPHONE else "output", dev) is not None
+
+    def effect_state(self, section: Optional[str] = None) -> dict:
+        sections = [section] if section and section != "all" else list(catalog.SECTIONS)
+        out: dict = {}
+        warnings = []
+        for s in sections:
+            sec = self.state.section(s)
+            effs = {}
+            for eid, v in sec["effects"].items():
+                spec = catalog.BY_ID[eid]
+                d = {"enabled": bool(v.get("enabled")) and sec.get("enabled", True)}
+                for p in spec.params:
+                    if p.name in v and not (p.type == "string" and not v[p.name] and p.name != "imagePath"):
+                        d[p.name] = v[p.name]
+                effs[eid] = d
+            out[s] = effs
+            enabled = [k for k, v in effs.items() if v["enabled"]]
+            if enabled and not self.device_selected(s):
+                warnings.append({"code": "device_not_selected", "deviceType": s, "affectedEffects": enabled,
+                                 "message": f"No {s} is selected. The listed effects are configured as enabled "
+                                            "but are not currently applied."})
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    def set_effect_ui(self, effect_id: str, enabled: Optional[bool] = None, params: Optional[dict] = None) -> dict:
+        """UI semantics: enabling an effect turns conflicting effects off."""
+        if enabled and effect_id == "background_replace":
+            p = (params or {}).get("imagePath") or self.state.effect(effect_id).get("imagePath")
+            if p and not os.path.isfile(p):
+                self.notify("Selected image is not available on disk", "warning", "BACKGROUND_MISSING")
+        return self.state.set_effect(effect_id, enabled, params, exclusive=True)
+
+    def available_effects(self) -> set[str]:
+        return set(catalog.BY_ID)
+
+    # -------------------------------------------------------------- devices
+    def set_active_device(self, kind: str, device_id: str) -> Optional[str]:
+        section = {"camera": catalog.CAMERA, "microphone": catalog.MICROPHONE, "speaker": catalog.SPEAKER}[kind]
+        self.state.set_device(section, device_id)
+        return device_id
+
+    def set_camera_resolution(self, width: int, height: int, fps: Optional[float]) -> None:
+        self.state.set_camera_resolution(width, height, fps)
+
+    # --------------------------------------------------------------- extras
+    def snapshot(self) -> Optional[str]:
+        if self.video is None:
+            return None
+        path = pictures_dir() / f"snapshot_{datetime.now():%Y-%m-%d_%H_%M_%S}.png"
+        if self.video.snapshot(str(path)):
+            self.notify(f"Saved snapshot at {path}", "info", "SNAPSHOT_SAVED")
+            return str(path)
+        self.notify("Unable to save snapshot. Check permissions of the 'Pictures' user folder and that the disk "
+                    "is not full.", "warning", "SNAPSHOT_FAILED")
+        return None
+
+    def toggle_section(self, section: str) -> bool:
+        cur = self.state.section(section).get("enabled", True)
+        self.state.set_section_enabled(section, not cur)
+        return not cur
+
+    def status(self) -> dict:
+        return {
+            "backend": inference.describe_backend(),
+            "providers": inference.available_providers(),
+            "microphone": self.mic_route.status() if self.mic_route else None,
+            "speaker": self.speaker_route.status() if self.speaker_route else None,
+            "camera": self.video.status() if self.video else None,
+            "models": [m.__dict__ for m in models.status()],
+            "gateway": self.gateway.url if self.gateway else None,
+        }
+
+    def recordings_path(self) -> Path:
+        return recordings_dir()

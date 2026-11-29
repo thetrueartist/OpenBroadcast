@@ -1,0 +1,263 @@
+"""Live camera pipeline: capture -> effects -> (frame generation) -> outputs."""
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+
+from ..core import catalog
+from ..core.log import get_logger
+from . import effects as fx
+from .camera import CameraCapture, CameraInfo, placeholder_frame
+from .vcam import VirtualCamera
+from .vision import VisionHub
+
+log = get_logger("video.pipeline")
+
+
+class EffectRunner:
+    """Applies the enabled camera effects (except frame generation) to frames."""
+
+    def __init__(self, hub: Optional[VisionHub] = None):
+        self.hub = hub or VisionHub()
+        self._effects: dict[str, fx.VideoEffect] = {}
+        self._enabled: dict[str, dict] = {}
+        self._lock = threading.Lock()
+        self.timings: dict[str, float] = {}
+        self.errors: deque = deque(maxlen=20)
+        self.last_alpha: Optional[np.ndarray] = None
+
+    def update(self, enabled: dict[str, dict]) -> None:
+        with self._lock:
+            new = {k: v for k, v in enabled.items() if k != "video_frame_generation"}
+            for eid, params in new.items():
+                eff = self._effects.get(eid)
+                if eff is None:
+                    eff = fx.create_effect(eid)
+                    self._effects[eid] = eff
+                    eff.reset()
+                elif eid not in self._enabled:
+                    eff.reset()
+                eff.configure(params)
+            if any(k in new for k in ("background_blur", "background_replace", "background_remove")):
+                pass
+            self._enabled = new
+
+    @property
+    def enabled_ids(self) -> list[str]:
+        return [e for e in catalog.CAMERA_PIPELINE_ORDER if e in self._enabled]
+
+    def output_size(self, w: int, h: int) -> tuple[int, int]:
+        if "video_super_resolution" in self._enabled:
+            sr = self._effects.get("video_super_resolution")
+            if isinstance(sr, fx.SuperResolution):
+                s = sr.output_size(w, h)
+                if s:
+                    return s
+        return w, h
+
+    def process(self, frame: np.ndarray) -> tuple[np.ndarray, Optional[np.ndarray]]:
+        with self._lock:
+            order = [e for e in catalog.CAMERA_PIPELINE_ORDER if e in self._enabled]
+            effs = [(e, self._effects[e]) for e in order]
+        ctx = self.hub.context(frame)
+        out = frame
+        for eid, eff in effs:
+            t0 = time.perf_counter()
+            try:
+                res = eff.process(out, ctx)
+                if res is not None:
+                    out = res
+                ctx.frame = out
+            except Exception as e:  # noqa: BLE001
+                self.errors.append(f"{eid}: {e}")
+                log.exception("effect %s failed", eid)
+            self.timings[eid] = 0.8 * self.timings.get(eid, 0.0) + 0.2 * (time.perf_counter() - t0) * 1000
+        alpha = ctx.alpha
+        if alpha is not None and alpha.shape[:2] != out.shape[:2]:
+            alpha = cv2.resize(alpha, (out.shape[1], out.shape[0]))
+        self.last_alpha = alpha
+        return out, alpha
+
+    def reset(self) -> None:
+        for e in self._effects.values():
+            e.reset()
+        self.hub.reset()
+
+
+FrameCallback = Callable[[np.ndarray, Optional[np.ndarray], np.ndarray], None]
+
+
+class VideoPipeline:
+    def __init__(self, hub: Optional[VisionHub] = None, vcam: Optional[VirtualCamera] = None):
+        self.capture = CameraCapture()
+        self.runner = EffectRunner(hub)
+        self.vcam = vcam or VirtualCamera()
+        self.interp = fx.FrameInterpolator()
+        self.framegen: Optional[dict] = None
+        self.bypass = False  # camera section master switch off -> raw frames
+        self.preview_callbacks: list[FrameCallback] = []
+        self._thread: Optional[threading.Thread] = None
+        self._out_thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._outq: deque = deque()
+        self._outcv = threading.Condition()
+        self.last_output: Optional[np.ndarray] = None
+        self.last_raw: Optional[np.ndarray] = None
+        self.stats = {"inFps": 0.0, "outFps": 0.0, "procMs": 0.0}
+        self.output_fps = 30.0
+        self.running = False
+        self.placeholder_size = (1280, 720)
+
+    # ------------------------------------------------------------ control
+    def set_effects(self, enabled: dict[str, dict], section_on: bool = True) -> None:
+        self.bypass = not section_on
+        self.runner.update(enabled if section_on else {})
+        self.framegen = enabled.get("video_frame_generation") if section_on else None
+        if self.framegen:
+            self.interp.set_model(str(self.framegen.get("model", "balanced")))
+
+    def open_camera(self, info: Optional[CameraInfo], width: int, height: int, fps: float) -> bool:
+        if info is None:
+            self.capture.close()
+            return False
+        if self.framegen and fps >= 50:
+            # like the original: generate 60 FPS from a lower-rate camera mode
+            fps = fps / int(self.framegen.get("multiplier", 2))
+        ok = self.capture.open(info, width, height, fps)
+        self.runner.reset()
+        return ok
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="video-proc", daemon=True)
+        self._out_thread = threading.Thread(target=self._out_loop, name="video-out", daemon=True)
+        self._thread.start()
+        self._out_thread.start()
+        self.running = True
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._outcv:
+            self._outcv.notify_all()
+        for t in (self._thread, self._out_thread):
+            if t is not None:
+                t.join(timeout=1.5)
+        self.capture.close()
+        self.vcam.close()
+        self.running = False
+
+    # ------------------------------------------------------------ threads
+    def _loop(self):
+        seq = 0
+        prev_out: Optional[np.ndarray] = None
+        n_in = 0
+        t_stat = time.monotonic()
+        while not self._stop.is_set():
+            if not self.capture.is_open:
+                w, h = self.placeholder_size
+                ph = placeholder_frame(w, h, self.capture.error or "Camera output unavailable")
+                self._emit_now(ph, None, ph, 30.0)
+                time.sleep(1 / 15)
+                prev_out = None
+                continue
+            frame, seq, ts = self.capture.read(seq, timeout=0.5)
+            if frame is None:
+                continue
+            n_in += 1
+            t0 = time.perf_counter()
+            if self.bypass:
+                out, alpha = frame, None
+            else:
+                out, alpha = self.runner.process(frame)
+            self.stats["procMs"] = 0.85 * self.stats["procMs"] + 0.15 * (time.perf_counter() - t0) * 1000
+            cam_fps = max(1.0, self.capture.fps or 30.0)
+            fg = self.framegen
+            if fg and prev_out is not None and prev_out.shape == out.shape:
+                m = int(fg.get("multiplier", 2))
+                ts_list = [j / m for j in range(1, m)]
+                try:
+                    mids = self.interp.interpolate(prev_out, out, ts_list)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("frame generation failed: %s", e)
+                    mids = []
+                self._schedule(mids + [out], alpha, frame, cam_fps * m, 1.0 / cam_fps)
+            else:
+                self._emit_now(out, alpha, frame, cam_fps * (int(fg.get("multiplier", 2)) if fg else 1))
+            prev_out = out
+            now = time.monotonic()
+            if now - t_stat >= 1.0:
+                self.stats["inFps"] = n_in / (now - t_stat)
+                n_in = 0
+                t_stat = now
+
+    def _schedule(self, frames: list, alpha, raw, out_fps: float, span: float):
+        now = time.monotonic()
+        step = span / len(frames)
+        with self._outcv:
+            self._outq.clear()  # drop anything late
+            for i, f in enumerate(frames):
+                self._outq.append((now + i * step, f, alpha, raw, out_fps))
+            self._outcv.notify_all()
+
+    def _emit_now(self, frame, alpha, raw, out_fps):
+        with self._outcv:
+            self._outq.clear()
+            self._outq.append((time.monotonic(), frame, alpha, raw, out_fps))
+            self._outcv.notify_all()
+
+    def _out_loop(self):
+        n_out = 0
+        t_stat = time.monotonic()
+        while not self._stop.is_set():
+            with self._outcv:
+                if not self._outq:
+                    self._outcv.wait(0.2)
+                    continue
+                when, frame, alpha, raw, fps = self._outq[0]
+                delay = when - time.monotonic()
+                if delay > 0.0005:
+                    self._outcv.wait(delay)
+                    continue
+                self._outq.popleft()
+            self.output_fps = fps
+            self.last_output = frame
+            self.last_raw = raw
+            try:
+                self.vcam.send(frame, fps)
+            except Exception as e:  # noqa: BLE001
+                log.debug("vcam send failed: %s", e)
+            for cb in list(self.preview_callbacks):
+                try:
+                    cb(frame, alpha, raw)
+                except Exception:  # noqa: BLE001
+                    log.exception("preview callback failed")
+            n_out += 1
+            now = time.monotonic()
+            if now - t_stat >= 1.0:
+                self.stats["outFps"] = n_out / (now - t_stat)
+                n_out = 0
+                t_stat = now
+
+    # ------------------------------------------------------------ helpers
+    def snapshot(self, path: str) -> bool:
+        f = self.last_output
+        if f is None:
+            return False
+        return bool(cv2.imwrite(path, f))
+
+    def status(self) -> dict:
+        return {"running": self.running, "camera": self.capture.info.name if self.capture.info else None,
+                "resolution": [self.capture.width, self.capture.height], "cameraFps": self.capture.fps,
+                "measuredFps": round(self.capture.measured_fps, 1), "inFps": round(self.stats["inFps"], 1),
+                "outFps": round(self.stats["outFps"], 1), "procMs": round(self.stats["procMs"], 1),
+                "effects": self.runner.enabled_ids + (["video_frame_generation"] if self.framegen else []),
+                "effectMs": {k: round(v, 1) for k, v in self.runner.timings.items()},
+                "segmenter": self.runner.hub.segmenter_backend, "virtualCamera": self.vcam.device_name,
+                "virtualCameraError": self.vcam.error, "error": self.capture.error}
