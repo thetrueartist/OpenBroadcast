@@ -99,23 +99,91 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     for name, idx in kernel.labels.items():
         index_to_labels.setdefault(idx, []).append(name)
 
-    try:
-        for idx, instr in enumerate(kernel.instrs):
+    # ptxas emits the correctly-rounded float divide, sqrt and reciprocal slow paths as local
+    # subroutines in the same text section, called with CALL.REL.NOINC and returned from with
+    # RET.REL.NODEC Rn `(base)`, where the caller had placed the return offset in Rn. They are
+    # inlined here rather than translated as PTX functions: SASS's convention is a flat register
+    # file, so the body needs no parameter marshalling, and giving each call site its own copy
+    # removes the computed return address entirely.
+    call_targets: dict[str, int] = {}
+    for instr in kernel.instrs:
+        if instr.op == "CALL":
+            for op in instr.operands:
+                if isinstance(op, sassir.Label):
+                    if op.name not in kernel.labels:
+                        res.error = (f"CALL to {op.name!r}, which this section does not define: "
+                                     "cross-section calls are not implemented")
+                        return res
+                    call_targets[op.name] = kernel.labels[op.name]
+    subroutine_starts = sorted(set(call_targets.values()))
+
+    def subroutine_range(start: int) -> tuple[int, int]:
+        """A subroutine runs from its label to the next subroutine label or the stream's end."""
+        later = [s for s in subroutine_starts if s > start]
+        return start, (later[0] if later else len(kernel.instrs))
+
+    skip: set[int] = set()
+    for start in subroutine_starts:
+        lo, hi = subroutine_range(start)
+        skip.update(range(lo, hi))
+
+    instance = [0]
+
+    def emit_range(lo: int, hi: int, depth: int) -> None:
+        if depth > 4:
+            raise LiftError("inlined subroutines nested more than 4 deep")
+        for idx in range(lo, hi):
+            instr = kernel.instrs[idx]
             for lbl in index_to_labels.get(idx, []):
                 b.label(lbl)
             if instr.op == "NOP":
+                continue
+            if instr.op == "CALL":
+                target = next((o.name for o in instr.operands if isinstance(o, sassir.Label)),
+                              None)
+                if target is None:
+                    raise LiftError(f"CALL without a target label: {instr}")
+                if instr.pred is not None and not instr.pred.is_true:
+                    raise LiftError(f"predicated CALL is not implemented: {instr}")
+                instance[0] += 1
+                sub_lo, sub_hi = subroutine_range(kernel.labels[target])
+                saved_prefix, saved_return = b.label_prefix, b.return_label
+                b.label_prefix = f"{saved_prefix}in{instance[0]}_"
+                cont = f"{b.label_prefix}ret"
+                b.return_label = cont
+                b.comment(f"inlined {target} (call site {instance[0]})")
+                emit_range(sub_lo, sub_hi, depth + 1)
+                b.body.append(cont + ":")
+                b.label_prefix, b.return_label = saved_prefix, saved_return
+                res.translated += 1
                 continue
             before = len(b.body)
             isa.lift_instruction(b, instr)
             if len(b.body) > before:
                 b.body.insert(before, f"\t// {instr}")
             res.translated += 1
+
+    try:
+        # the main body is everything that is not part of a subroutine
+        idx = 0
+        while idx < len(kernel.instrs):
+            if idx in skip:
+                idx += 1
+                continue
+            end = idx
+            while end < len(kernel.instrs) and end not in skip:
+                end += 1
+            emit_range(idx, end, 0)
+            idx = end
         for lbl in index_to_labels.get(len(kernel.instrs), []):
             b.label(lbl)
     except LiftError as e:
         res.error = str(e)
         res.notes = sorted(set(b.notes))
         return res
+    if subroutine_starts:
+        b.notes.append(f"{len(subroutine_starts)} local subroutine(s) inlined at "
+                       f"{instance[0]} call site(s)")
 
     # Declarations are emitted last because the temporary counts are only known now.
     decls = []

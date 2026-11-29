@@ -86,6 +86,8 @@ class PtxBuilder:
     param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
     notes: list[str] = field(default_factory=list)
     shared_symbol: str | None = None  # name of the .shared array this kernel declares
+    label_prefix: str = ""            # distinguishes the labels of each inlined instance
+    return_label: str | None = None   # where a RET inside an inlined subroutine branches to
 
     # -- naming ---------------------------------------------------------------------------
     def _fresh(self, kind: str) -> str:
@@ -120,10 +122,11 @@ class PtxBuilder:
         self.body.append("\t// " + text)
 
     def label(self, name: str) -> None:
-        self.body.append(name.replace(".", "L_") + ":")
+        self.body.append(self.label_name(name) + ":")
 
     def label_name(self, name: str) -> str:
-        return name.replace(".", "L_")
+        clean = name.replace(".", "L_").replace("$", "S_")
+        return f"{self.label_prefix}{clean}"
 
     # -- register file --------------------------------------------------------------------
     def reg(self, num: int) -> str:

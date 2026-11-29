@@ -141,6 +141,14 @@ class Label:
 
 
 @dataclass(frozen=True)
+class PredFile:
+    """The whole predicate register file, named `PR` by P2R and R2P."""
+
+    def __str__(self) -> str:
+        return "PR"
+
+
+@dataclass(frozen=True)
 class Barrier:
     num: int
 
@@ -148,7 +156,7 @@ class Barrier:
         return f"B{self.num}"
 
 
-Operand = Reg | UReg | Pred | Const | Imm | SReg | Mem | Label | Barrier
+Operand = Reg | UReg | Pred | Const | Imm | SReg | Mem | Label | Barrier | PredFile
 
 
 @dataclass
@@ -191,7 +199,7 @@ class Kernel:
 
 _CTRL = re.compile(r"/\*\s*0x[0-9a-f]+\s*\*/")
 _INSN = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:@(!?(?:UP\d|UPT|P\d|PT))\s+)?(.+?)\s*;?\s*$")
-_LABEL = re.compile(r"^\s*(\.L_x_\d+|\.L_\d+):\s*$")
+_LABEL = re.compile(r"^\s*([.$A-Za-z_][\w$.]*):\s*$")
 _SECTION = re.compile(r'^\s*\.section\s+\.text\.([^,\s]+)')
 _REGCOUNT = re.compile(r'SHI_REGISTERS=(\d+)')
 # Sub-word selectors (half-word and byte) plus the address-scaling modifiers ptxas uses for
@@ -277,6 +285,8 @@ def parse_operand(tok: str) -> Operand:
     m = _BARRIER.match(tok)
     if m:
         return Barrier(int(m.group(1)))
+    if tok in ("PR", "UPR"):
+        return PredFile()
     if _SREG.match(tok):
         return SReg(tok)
     if _FLOATIMM.match(tok):
@@ -355,7 +365,9 @@ def parse_sass(text: str) -> list[Kernel]:
             continue
         m = _LABEL.match(line)
         if m:
-            pending_labels.append(m.group(1))
+            name = m.group(1)
+            if name != f".text.{cur.name}":   # the section's own self-label
+                pending_labels.append(name)
             continue
         insn = parse_instruction(line)
         if insn is None:

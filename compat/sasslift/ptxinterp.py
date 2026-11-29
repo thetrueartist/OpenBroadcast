@@ -457,7 +457,7 @@ class Interpreter:
 
     def execute(self, i: Insn, pc: int) -> int | None:
         op, mods, a = i.op, i.mods, i.args
-        ty = mods[-1] if mods else "b32"
+        ty = next((m for m in reversed(mods) if m in TYPE_WIDTH), mods[-1] if mods else "b32")
         w = TYPE_WIDTH.get(ty, 32)
 
         if op == "ret":
@@ -705,7 +705,12 @@ class Interpreter:
             elif op == "mul":
                 v = xs[0] * xs[1]
             elif op in ("mad", "fma"):
-                v = math.fma(xs[0], xs[1], xs[2]) if hasattr(math, "fma") else xs[0] * xs[1] + xs[2]
+                try:
+                    v = math.fma(xs[0], xs[1], xs[2])
+                except (ValueError, OverflowError):
+                    # math.fma rejects combinations IEEE defines as invalid, such as
+                    # inf * 0 + anything, whose result is a NaN
+                    v = math.nan
             elif op == "div":
                 v = xs[0] / xs[1] if xs[1] != 0 else math.copysign(math.inf, xs[0] or 1.0)
             elif op == "min":
@@ -796,6 +801,8 @@ class Interpreter:
     def _setp(self, i: Insn, pc: int, mods: list[str], ty: str, w: int) -> int:
         a = i.args
         cmp = mods[0]
+        if cmp in ("ftz", "sat") and len(mods) > 1:
+            cmp = mods[1]
         dsts = [a[0]]
         rest = a[1:]
         if "|" in a[0]:

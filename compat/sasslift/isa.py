@@ -23,7 +23,7 @@ import struct
 from typing import Callable
 
 from ptxbuild import LiftError, PtxBuilder, f32_literal
-from sassir import Const, Imm, Instr, Mem, Pred, Reg, SReg, UReg
+from sassir import RZ_NUM, Const, Imm, Instr, Label, Mem, Pred, Reg, SReg, UReg
 
 Handler = Callable[[PtxBuilder, Instr], None]
 HANDLERS: dict[str, Handler] = {}
@@ -485,9 +485,15 @@ def _lea(b: PtxBuilder, i: Instr) -> None:
         carry_in = ops.pop()
     if i.mod("HI"):
         # LEA.HI d, a, c, hi_of_a, n : d = c + (({hi_of_a, a}) >> (32 - n))
-        if len(ops) != 4:
+        # The three-source form omits the high register, which then comes from sign- or
+        # zero-extending the low one, exactly as .SX32 selects.
+        if len(ops) == 3:
+            a, c, shift = ops
+            ahi = Reg(RZ_NUM) if not i.mod("SX32") else a
+        elif len(ops) == 4:
+            a, c, ahi, shift = ops
+        else:
             raise LiftError(f"LEA.HI with {len(ops)} sources: {i}")
-        a, c, ahi, shift = ops
         if not isinstance(shift, Imm):
             raise LiftError("LEA.HI with a non-immediate shift")
         n = int(shift.value) & 0x1F
@@ -635,38 +641,43 @@ def _isetp(b: PtxBuilder, i: Instr) -> None:
 @handler("FADD")
 def _fadd(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT"})
-    _fp_round_guard(i)
+    rnd = _fp_rounding(i)
     ops = _drop_trailing_preds(i)
     dst, a, c = ops[0], ops[1], ops[2]
     t = b.tmp_f32()
     # a + (-b) is a subtraction: one instruction rather than a negate and an add, and it does
     # not create a negated NaN, whose sign IEEE 754 leaves unspecified.
+    suffix = (f".{rnd}{_ftz(i)}{_fp_sat(i)}.f32" if rnd != "rn"
+              else f"{_ftz(i)}{_fp_sat(i)}.f32")
     if getattr(c, "neg", False) and not getattr(a, "neg", False):
-        b.emit(f"sub.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(_without_neg(c))};")
+        b.emit(f"sub{suffix} {t}, {b.read_f32(a)}, {b.read_f32(_without_neg(c))};")
     else:
-        b.emit(f"add.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
+        b.emit(f"add{suffix} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
     b.write_b32(dst, t)
 
 
 @handler("FMUL")
 def _fmul(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT"})
-    _fp_round_guard(i)
+    rnd = _fp_rounding(i)
     ops = _drop_trailing_preds(i)
     dst, a, c = ops[0], ops[1], ops[2]
     t = b.tmp_f32()
-    b.emit(f"mul.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
+    suffix = (f".{rnd}{_ftz(i)}{_fp_sat(i)}.f32" if rnd != "rn"
+              else f"{_ftz(i)}{_fp_sat(i)}.f32")
+    b.emit(f"mul{suffix} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
     b.write_b32(dst, t)
 
 
 @handler("FFMA")
 def _ffma(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT"})
-    _fp_round_guard(i)
+    rnd = _fp_rounding(i)
     ops = _drop_trailing_preds(i)
     dst, a, m, c = ops[0], ops[1], ops[2], ops[3]
     t = b.tmp_f32()
-    b.emit(f"fma.rn.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(m)}, {b.read_f32(c)};")
+    b.emit(f"fma.{rnd}{_ftz(i)}{_fp_sat(i)}.f32 {t}, {b.read_f32(a)}, {b.read_f32(m)}, "
+           f"{b.read_f32(c)};")
     b.write_b32(dst, t)
 
 
@@ -682,12 +693,12 @@ def _fmnmx(b: PtxBuilder, i: Instr) -> None:
     fixed = _constant_predicate(p)
     if fixed is not None:
         t = b.tmp_f32()
-        b.emit(f"{'min' if fixed else 'max'}.f32{_ftz(i)} {t}, {av}, {cv};")
+        b.emit(f"{'min' if fixed else 'max'}{_ftz(i)}.f32 {t}, {av}, {cv};")
         b.write_b32(dst, t)
         return
     mn, mx = b.tmp_f32(), b.tmp_f32()
-    b.emit(f"min.f32{_ftz(i)} {mn}, {av}, {cv};")
-    b.emit(f"max.f32{_ftz(i)} {mx}, {av}, {cv};")
+    b.emit(f"min{_ftz(i)}.f32 {mn}, {av}, {cv};")
+    b.emit(f"max{_ftz(i)}.f32 {mx}, {av}, {cv};")
     t = b.tmp_f32()
     b.emit(f"selp.f32 {t}, {mn}, {mx}, {b.read_pred(p)};")
     b.write_b32(dst, t)
@@ -825,8 +836,74 @@ def _frnd(b: PtxBuilder, i: Instr) -> None:
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
     t = b.tmp_f32()
-    b.emit(f"cvt.{mode}.f32.f32{_ftz(i)} {t}, {b.read_f32(a)};")
+    b.emit(f"cvt.{mode}{_ftz(i)}.f32.f32 {t}, {b.read_f32(a)};")
     b.write_b32(dst, t)
+
+
+@handler("FCHK", "DCHK")
+def _fchk(b: PtxBuilder, i: Instr) -> None:
+    """Refused: the predicate that selects a division's slow path is not established.
+
+    ptxas expands a correctly-rounded divide, square root or reciprocal into three parts: a fast
+    Newton sequence, an FCHK test, and a conditional call to a slow-path subroutine. Translating
+    it needs two things this environment cannot supply.
+
+    First, FCHK's condition is undocumented. It must cover zero, subnormal, infinite and NaN
+    operands, and also normal operands whose quotient would over- or underflow, since
+    div.rn.f32 is required to be exactly rounded.
+
+    Second, forcing the slow path unconditionally, which would side-step the first problem
+    because that subroutine is a complete correctly-rounded division, does not reproduce here:
+    its results differ from NVIDIA's own by large margins, not by rounding. The subroutine
+    refines from MUFU.RCP and MUFU.RSQ, whose exact bit patterns are a property of the hardware's
+    approximation tables, so the sequence cannot be checked without the GPU.
+
+    What IS established: with the slow path skipped, the fast Newton sequence alone lifts
+    bit-identically to NVIDIA's div.rn.f32 for normal operands. So the gap is specifically the
+    special-case path, and the local-subroutine inlining that reaches it works.
+
+    Refusing is deliberate. Emitting this would mean shipping a translation whose numerics have
+    not been verified, which is worse than declining to translate it.
+    """
+    raise LiftError(
+        f"{i.key}: the correctly-rounded float divide/sqrt/reciprocal expansion needs FCHK's "
+        "undocumented predicate and a bit-exact model of MUFU's approximation, neither of which "
+        "can be established without the GPU. The fast path alone is verified; see the docstring")
+
+
+@handler("FSET", "DSET")
+def _fset(b: PtxBuilder, i: Instr) -> None:
+    """Float comparison producing a value rather than a predicate.
+
+    `.BF` ("boolean float") makes the result 1.0f or 0.0f; without it the result is an integer
+    mask, which PTX spells as a .u32 destination.
+    """
+    cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge",
+            "EQU": "equ", "NEU": "neu", "LTU": "ltu", "LEU": "leu", "GTU": "gtu",
+            "GEU": "geu", "NUM": "num", "NAN": "nan"}
+    combines = {"AND": "and", "OR": "or", "XOR": "xor"}
+    _check_mods(i, set(cmps) | set(combines) | {"BF", "FTZ", "F32", "F64"})
+    if i.op == "DSET" or i.mod("F64"):
+        raise LiftError(f"{i.key}: the double-precision form is not modelled")
+    cmp = next((cmps[m] for m in i.mods if m in cmps), None)
+    comb = next((combines[m] for m in i.mods if m in combines), None)
+    if cmp is None or comb is None:
+        raise LiftError(f"{i.key}: comparison or combine not recognised")
+    ops = list(i.operands)
+    dst, a, c = ops[0], ops[1], ops[2]
+    pc = next((o for o in ops[3:] if isinstance(o, Pred)), None)
+    if pc is None:
+        raise LiftError(f"{i.key} without a combining predicate")
+    q = b.tmp_pred()
+    b.emit(f"setp.{cmp}{_ftz(i)}.f32 {q}, {b.read_f32(a)}, {b.read_f32(c)};")
+    qc = b.tmp_pred()
+    b.emit(f"{comb}.pred {qc}, {q}, {b.read_pred(pc)};")
+    out = b.tmp_b32()
+    if i.mod("BF"):
+        b.emit(f"selp.b32 {out}, 0f3F800000, 0, {qc};")
+    else:
+        b.emit(f"selp.b32 {out}, -1, 0, {qc};")
+    b.write_b32(dst, out)
 
 
 @handler("FSETP")
@@ -847,7 +924,7 @@ def _fsetp(b: PtxBuilder, i: Instr) -> None:
     if not isinstance(pc, Pred):
         raise LiftError("FSETP without a combining predicate")
     base = b.tmp_pred()
-    b.emit(f"setp.{cmp}.f32{_ftz(i)} {base}, {b.read_f32(a)}, {b.read_f32(bb)};")
+    b.emit(f"setp.{cmp}{_ftz(i)}.f32 {base}, {b.read_f32(a)}, {b.read_f32(bb)};")
     pcv = b.read_pred(pc)
     if isinstance(dst, Pred) and dst.num != 7:
         r = b.tmp_pred()
@@ -1072,12 +1149,17 @@ def _ftz(i: Instr) -> str:
     return ".ftz" if i.mod("FTZ") else ""
 
 
-def _fp_round_guard(i: Instr) -> None:
-    for m in ("RP", "RM", "RZ"):
-        if i.mod(m):
-            raise LiftError(f"{i.op}.{m}: non-default rounding mode is not modelled")
-    if i.mod("SAT"):
-        raise LiftError(f"{i.op}.SAT is not modelled")
+def _fp_rounding(i: Instr) -> str:
+    """The PTX rounding suffix for a float instruction. ptxas uses directed rounding inside the
+    correctly-rounded divide and sqrt slow paths."""
+    for sass, ptx in (("RP", "rp"), ("RM", "rm"), ("RZ", "rz")):
+        if i.mod(sass):
+            return ptx
+    return "rn"
+
+
+def _fp_sat(i: Instr) -> str:
+    return ".sat" if i.mod("SAT") else ""
 
 
 # -- double precision -----------------------------------------------------------------------
@@ -1086,9 +1168,7 @@ def _fp_round_guard(i: Instr) -> None:
 def _double_arith(b: PtxBuilder, i: Instr) -> None:
     """Double-precision add, multiply and fused multiply-add on aligned register pairs."""
     _check_mods(i, {"RP", "RM", "RZ"})
-    for m in ("RP", "RM", "RZ"):
-        if i.mod(m):
-            raise LiftError(f"{i.op}.{m}: non-default rounding mode is not modelled")
+    rnd = _fp_rounding(i)
     ops = _drop_trailing_preds(i)
     want = 4 if i.op == "DFMA" else 3
     if len(ops) != want:
@@ -1105,7 +1185,8 @@ def _double_arith(b: PtxBuilder, i: Instr) -> None:
         return
     vals = [b.read_f64(s) for s in srcs]
     out = b.tmp_f64()
-    b.emit(f"{ptx_op}.f64 {out}, {', '.join(vals)};")
+    sfx = f".{rnd}.f64" if rnd != "rn" or i.op == "DFMA" else ".f64"
+    b.emit(f"{ptx_op.replace('.rn', '')}{sfx} {out}, {', '.join(vals)};")
     b.write_f64(dst, out)
 
 
@@ -1191,7 +1272,7 @@ def _f2i(b: PtxBuilder, i: Instr) -> None:
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
     t = b.tmp_b32()
-    b.emit(f"cvt.{mode}.{dst_t}.f32{_ftz(i)} {t}, {b.read_f32(a)};")
+    b.emit(f"cvt.{mode}{_ftz(i)}.{dst_t}.f32 {t}, {b.read_f32(a)};")
     b.write_b32(dst, t)
 
 
@@ -1559,27 +1640,59 @@ def _bra(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, {"U", "DIV", "CONV"})
     if i.mod("DIV", "CONV"):
         raise LiftError(f"{i.key} (divergent/convergent branch form) is not modelled")
-    targets = [o for o in i.operands if hasattr(o, "name") and str(type(o).__name__) == "Label"]
+    targets = [o for o in i.operands if isinstance(o, Label)]
     if len(targets) != 1:
         raise LiftError(f"BRA with {len(targets)} label operands: {i}")
-    if not targets[0].name.startswith("."):
-        raise LiftError(f"BRA to the external symbol {targets[0].name!r}: multi-function "
-                        "cubins are not implemented")
     label = b.label_name(targets[0].name)
+    # A branch can carry its own predicate operand in addition to the instruction predicate,
+    # as in "@!P1 BRA !P2, `(.L_x_5)"; both must hold for the branch to be taken.
+    guards = [b.read_pred(o) for o in i.operands if isinstance(o, Pred) and not o.is_true]
     if i.pred is not None and not i.pred.is_true:
         if i.pred.num == 7 and i.pred.negated:
             return
-        b.emit(f"@{b.read_pred(i.pred)} bra {label};")
-    else:
+        guards.insert(0, b.read_pred(i.pred))
+    if any(isinstance(o, Pred) and o.num == 7 and o.negated for o in i.operands):
+        return  # a !PT operand can never be true
+    if not guards:
         b.emit(f"bra {label};")
+        return
+    combined = guards[0]
+    for extra in guards[1:]:
+        t = b.tmp_pred()
+        b.emit(f"and.pred {t}, {combined}, {extra};")
+        combined = t
+    b.emit(f"@{combined} bra {label};")
 
 
-@handler("CALL", "RET", "JMP", "JMX", "BRX", "RTT")
-def _call(b: PtxBuilder, i: Instr) -> None:
+@handler("P2R", "R2P", "P2UR", "R2UR")
+def _predicate_file_move(b: PtxBuilder, i: Instr) -> None:
     raise LiftError(
-        f"{i.key}: this kernel calls an internal subroutine, which ptxas emits for the "
-        "correctly-rounded float divide, sqrt and reciprocal slow paths. Multi-function cubins "
-        "(call/return, the local stack and the ABI) are not implemented")
+        f"{i.key}: moving the whole predicate register file to or from a general register has "
+        "no PTX equivalent, since PTX predicates are individual virtual registers with no "
+        "defined packed layout")
+
+
+@handler("JMP", "JMX", "BRX", "RTT", "CALL.ABS")
+def _indirect(b: PtxBuilder, i: Instr) -> None:
+    raise LiftError(f"{i.key}: indirect and absolute control transfers are not implemented")
+
+
+@handler("RET")
+def _ret(b: PtxBuilder, i: Instr) -> None:
+    """Return from an inlined subroutine.
+
+    SASS returns with "RET.REL.NODEC Rn `(base)", jumping to base + Rn, where the caller had
+    put the return offset in Rn. Inlining makes that indirection unnecessary: each call site
+    gets its own copy of the body and its own continuation label.
+    """
+    if b.return_label is None:
+        raise LiftError(f"{i.key} outside an inlined subroutine")
+    if i.pred is not None and not i.pred.is_true:
+        if i.pred.num == 7 and i.pred.negated:
+            return
+        b.emit(f"@{b.read_pred(i.pred)} bra {b.return_label};")
+    else:
+        b.emit(f"bra {b.return_label};")
 
 
 @handler("NOP")
