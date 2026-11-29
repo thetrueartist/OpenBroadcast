@@ -5,9 +5,13 @@ samples). This script only writes its config file, launches it, and records
 what happened, so that a reference run on an NVIDIA GPU and an attempted run on
 an AMD GPU (through ZLUDA) are directly comparable.
 
+    # 0. lay out NVIDIA's public runtime (7-Zip extraction of the Download Center installer) the way
+    #    its installer would, without running the installer
+    python compat/afx_harness.py prepare --redist <extracted AFX redistributable> --out afx-runtime
+
     # 1. reference run on an NVIDIA GPU
-    python compat/afx_harness.py run --demo <path>/effects_demo.exe --model <...>/denoiser_48k.trtpkg \
-        --input noisy_48k.wav --tag nvidia-ref
+    python compat/afx_harness.py run --demo <path>/effects_demo.exe --sdk-dir afx-runtime \
+        --model afx-runtime/models/denoiser_48k.trtpkg --input noisy_48k.wav --tag nvidia-ref
 
     # 2. the same run on AMD through ZLUDA (Windows launcher shown; Linux uses LD_LIBRARY_PATH)
     python compat/afx_harness.py run --demo <...> --model <...> --input noisy_48k.wav --tag amd-zluda \
@@ -84,6 +88,50 @@ def gpu_inventory() -> dict:
     return info
 
 
+NTSTATUS = {
+    0xC0000135: "STATUS_DLL_NOT_FOUND (a DLL the program imports is missing)",
+    0xC0000139: "STATUS_ENTRYPOINT_NOT_FOUND (an imported function is missing from a DLL)",
+    0xC000007B: "STATUS_INVALID_IMAGE_FORMAT",
+    0xC0000005: "STATUS_ACCESS_VIOLATION (crash)",
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN / fail-fast (abort)",
+    0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
+    0xC0000142: "STATUS_DLL_INIT_FAILED (a DLL's initialisation failed)",
+    0xE06D7363: "unhandled C++ exception",
+}
+
+
+def describe_exit(rc) -> str:
+    if not isinstance(rc, int):
+        return str(rc)
+    u = rc & 0xFFFFFFFF
+    if u in NTSTATUS:
+        return f"{u:#010x} {NTSTATUS[u]}"
+    return "success" if rc == 0 else f"exit code {rc}"
+
+
+def cmd_prepare(a) -> int:
+    """Flatten an extracted AFX redistributable into one folder (DLLs + models), as its installer does."""
+    import shutil
+    src = Path(a.redist)
+    binroot = next((p for p in [src / "nv" / "bin", src / "bin", src] if (p / "NVAudioEffects.dll").exists()), None)
+    if binroot is None:
+        print(f"NVAudioEffects.dll not found under {src}")
+        return 1
+    out = Path(a.out)
+    (out / "models").mkdir(parents=True, exist_ok=True)
+    copied = []
+    for dll in [binroot / "NVAudioEffects.dll", *binroot.glob("external/**/*.dll")]:
+        shutil.copy2(dll, out / dll.name)
+        copied.append(dll.name)
+    models = sorted((binroot / "models").glob("*.trtpkg"))
+    for m in models:
+        shutil.copy2(m, out / "models" / m.name)
+    print(f"runtime folder: {out.resolve()}")
+    print(f"  {len(copied)} DLLs: {', '.join(copied)}")
+    print(f"  {len(models)} models: {', '.join(m.name for m in models)}")
+    return 0
+
+
 def write_config(path: Path, a) -> None:
     lines = [f"effect {a.effect}", f"input_sample_rate {a.rate}", f"output_sample_rate {a.rate}",
              f"model {Path(a.model).resolve()}", f"input_wav {Path(a.input).resolve()}",
@@ -104,6 +152,10 @@ def cmd_run(a) -> int:
         out_wav.unlink()
     argv = (shlex.split(a.wrap, posix=os.name != "nt") if a.wrap else []) + [a.demo, "-c", str(cfg.resolve())]
     env = dict(os.environ)
+    if a.sdk_dir:
+        sdk = str(Path(a.sdk_dir).resolve())
+        env["NVAFX_SDK_DIR"] = sdk
+        env["PATH"] = sdk + os.pathsep + env.get("PATH", "")
     for kv in a.env:
         k, _, v = kv.partition("=")
         env[k] = v
@@ -121,7 +173,8 @@ def cmd_run(a) -> int:
     dt = time.perf_counter() - t0
     (run / "stdout.txt").write_text(so if isinstance(so, str) else so.decode("utf-8", "replace"), encoding="utf-8")
     (run / "stderr.txt").write_text(se if isinstance(se, str) else se.decode("utf-8", "replace"), encoding="utf-8")
-    rec = {"tag": a.tag, "argv": argv, "env_overrides": a.env, "exit_code": rc, "seconds": round(dt, 3),
+    rec = {"tag": a.tag, "argv": argv, "env_overrides": a.env, "sdk_dir": a.sdk_dir, "exit_code": rc,
+           "exit_meaning": describe_exit(rc), "seconds": round(dt, 3),
            "model": str(a.model), "model_sha256": sha256(Path(a.model)), "input_sha256": sha256(Path(a.input)),
            "output_present": out_wav.exists(), "gpu": gpu_inventory()}
     if out_wav.exists():
@@ -132,7 +185,7 @@ def cmd_run(a) -> int:
     errs = [ln for ln in (so + "\n" + se).splitlines() if re.search(r"(?i)error|fail|status|unsupported|cuda", ln)]
     rec["error_lines"] = errs[-40:]
     (run / "run.json").write_text(json.dumps(rec, indent=1), encoding="utf-8")
-    print(json.dumps({k: rec[k] for k in ("tag", "exit_code", "seconds", "output_present")}, indent=1))
+    print(json.dumps({k: rec[k] for k in ("tag", "exit_code", "exit_meaning", "seconds", "output_present")}, indent=1))
     for ln in rec["error_lines"][-10:]:
         print("  ", ln)
     return 0
@@ -179,9 +232,26 @@ def cmd_trace_summary(a) -> int:
     errors = []
     tail = []
     modules = []
+    kinds = Counter()
     for f in files:
-        if f.suffix.lower() in (".ptx", ".elf", ".cubin", ".bin"):
-            modules.append(f"{f.name} {f.stat().st_size}")
+        try:
+            with open(f, "rb") as fh:
+                head = fh.read(512)
+        except OSError:
+            continue
+        # GPU modules dumped by ZLUDA are classified from their first bytes only and never read further:
+        # they can contain code the program decrypted at run time.
+        if head[:4] == b"\x7fELF" or f.suffix.lower() in (".elf", ".cubin"):
+            kinds["SASS/ELF module"] += 1
+            modules.append(f"{f.name} {f.stat().st_size} ELF")
+            continue
+        if b".version" in head and b".target" in head or f.suffix.lower() == ".ptx":
+            kinds["PTX module"] += 1
+            modules.append(f"{f.name} {f.stat().st_size} PTX")
+            continue
+        if f.suffix.lower() == ".bin" or b"\x00" in head[:64]:
+            kinds["other binary"] += 1
+            modules.append(f"{f.name} {f.stat().st_size} binary")
             continue
         try:
             text = f.read_text(encoding="utf-8", errors="replace")
@@ -194,11 +264,12 @@ def cmd_trace_summary(a) -> int:
             if re.search(r"(?i)\b(error|unimplemented|unsupported|not supported|panic|failed|CUDA_ERROR_\w+)\b", ln):
                 errors.append(f"{f.name}: {ln.strip()[:300]}")
         tail = [f"{f.name}: {x[:300]}" for x in lines[-a.tail:]] if lines else tail
-    rep = {"files": len(files), "gpu_modules_dumped": modules[:200], "distinct_calls": len(calls),
+    rep = {"files": len(files), "gpu_module_kinds": dict(kinds), "gpu_modules_dumped": modules[:200],
+           "distinct_calls": len(calls),
            "top_calls": calls.most_common(60), "error_lines": errors[-80:], "tail": tail}
     out = Path(a.dir) / "trace_summary.json"
     out.write_text(json.dumps(rep, indent=1), encoding="utf-8")
-    print(json.dumps({k: rep[k] for k in ("files", "distinct_calls")}, indent=1))
+    print(json.dumps({k: rep[k] for k in ("files", "gpu_module_kinds", "distinct_calls")}, indent=1))
     for ln in rep["error_lines"][-20:]:
         print("  ", ln)
     print(f"wrote {out}")
@@ -208,9 +279,13 @@ def cmd_trace_summary(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    pr = sub.add_parser("prepare")
+    pr.add_argument("--redist", required=True, help="folder produced by 7-Zip from NVIDIA's AFX installer")
+    pr.add_argument("--out", required=True)
     r = sub.add_parser("run")
     r.add_argument("--demo", required=True, help="path to NVIDIA's effects_demo executable")
-    r.add_argument("--model", required=True, help="a .trtpkg from your own SDK download")
+    r.add_argument("--model", required=True, help="a .trtpkg from your own download")
+    r.add_argument("--sdk-dir", default="", help="runtime folder from 'prepare'; prepended to PATH")
     r.add_argument("--input", required=True, help="mono WAV at --rate (the SDK sample inputs work)")
     r.add_argument("--effect", default="denoiser")
     r.add_argument("--effect-version", default="1", help="Windows only: 1 = BNR 1.0 (denoiser_48k), 2 = BNR 2.0")
@@ -229,7 +304,8 @@ def main() -> int:
     t.add_argument("dir")
     t.add_argument("--tail", type=int, default=60)
     a = ap.parse_args()
-    return {"run": cmd_run, "compare": cmd_compare, "trace-summary": cmd_trace_summary}[a.cmd](a)
+    return {"prepare": cmd_prepare, "run": cmd_run, "compare": cmd_compare,
+            "trace-summary": cmd_trace_summary}[a.cmd](a)
 
 
 if __name__ == "__main__":

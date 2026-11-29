@@ -82,3 +82,25 @@ def test_probe_separates_cipher_like_from_compressed(tmp_path):
     assert any("zlib" in o for o in files["zl.trtpkg"]["observations"])
     assert not any("indistinguishable" in o for o in files["zl.trtpkg"]["observations"])
     assert any("float weights" in o for o in files["raw.trtpkg"]["observations"])
+
+
+def test_prepare_flattens_redistributable(tmp_path):
+    src = tmp_path / "x" / "nv" / "bin"
+    (src / "external" / "cuda" / "bin").mkdir(parents=True)
+    (src / "models").mkdir()
+    (src / "NVAudioEffects.dll").write_bytes(b"MZ")
+    (src / "external" / "cuda" / "bin" / "cublas64_12.dll").write_bytes(b"MZ")
+    (src / "models" / "denoiser_48k.trtpkg").write_bytes(b"NVnn")
+    out = tmp_path / "rt"
+    subprocess.run([sys.executable, str(HARNESS), "prepare", "--redist", str(tmp_path / "x"), "--out", str(out)],
+                   check=True)
+    assert (out / "NVAudioEffects.dll").exists() and (out / "cublas64_12.dll").exists()
+    assert (out / "models" / "denoiser_48k.trtpkg").exists()
+
+
+def test_exit_codes_are_decoded():
+    sys.path.insert(0, str(ROOT / "compat"))
+    from afx_harness import describe_exit
+    assert "DLL_NOT_FOUND" in describe_exit(-1073741515)
+    assert "DLL_NOT_FOUND" in describe_exit(0xC0000135)
+    assert describe_exit(0) == "success"

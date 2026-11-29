@@ -58,6 +58,8 @@ SIGNATURES = {
     "onnx_markers": re.compile(rb"onnx\.|ai\.onnx|ir_version|producer_name"),
 }
 ZLIB_HDR = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
+STRUCTURAL = {"cuda_fatbin", "cuda_elf_cubin", "ptx_text", "zip_local_header", "json_object", "onnx_markers"}
+COMPRESSED = {"zstd_frame", "lz4_frame", "gzip", "xz"}
 # Identifier-like runs only (random bytes produce printable soup, rarely clean identifiers), and keywords
 # long enough not to occur by chance.
 IDENT_RUN = re.compile(rb"[A-Za-z_][A-Za-z0-9_./:-]{7,119}")
@@ -369,7 +371,9 @@ def to_markdown(results: list[dict], cmp: dict, loaders: list[dict]) -> str:
               f"p90 {b.get('chi2_p90')}); random-like blocks {b.get('share_blocks_random_like')}",
               f"- serial correlation {b.get('serial_correlation')}, repeated 16-byte blocks "
               f"{r['repeats'].get('repeated_16B_blocks')}",
-              f"- signatures: {', '.join(r['signatures']) or 'none'}",
+              f"- signatures confirmed: {', '.join(k for k, v in r['signatures'].items() if k in STRUCTURAL or v.get('offsets_that_decompress') or k == 'zlib_stream_inflates') or 'none'}; "
+              f"short-magic hits that did not decompress (expected by chance in random data): "
+              f"{', '.join(k for k, v in r['signatures'].items() if k in COMPRESSED and not v.get('offsets_that_decompress')) or 'none'}",
               f"- fatbin entries: {r['fatbin'] or 'none'}; ELF cubins: {r['elf_cubins'] or 'none'}",
               f"- float-like windows: {r['float']}",
               f"- keyword hits: {r['strings'].get('keyword_hits')}", "", "Observations:", ""]
