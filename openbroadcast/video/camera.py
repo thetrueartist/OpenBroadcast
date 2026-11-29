@@ -129,6 +129,15 @@ def list_cameras(include_virtual: bool = False) -> list[CameraInfo]:
                 cap.release()
     if not include_virtual:
         cams = [c for c in cams if not is_virtual_camera(c.name)]
+    fake = os.environ.get("OPENBROADCAST_FAKE_CAMERA")
+    if fake and os.path.isfile(fake):
+        cap = cv2.VideoCapture(fake)
+        w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        f = round(cap.get(cv2.CAP_PROP_FPS) or 30)
+        cap.release()
+        cams.insert(0, CameraInfo(_stable_id("Test video", fake), f"Test video ({os.path.basename(fake)})", -1,
+                                  cv2.CAP_ANY, fake, [{"width": w, "height": h, "frameRate": f,
+                                                       "label": res_label(w, h)}]))
     for c in cams:
         if not c.resolutions:
             modes = _linux_modes(c.path) if c.path.startswith("/dev/") else []
@@ -155,6 +164,7 @@ class CameraCapture:
         self.fps = 30.0
         self.error = ""
         self.measured_fps = 0.0
+        self._file = False
 
     @property
     def is_open(self) -> bool:
@@ -163,7 +173,8 @@ class CameraCapture:
     def open(self, info: CameraInfo, width: int = 1280, height: int = 720, fps: float = 30.0) -> bool:
         self.close()
         self.error = ""
-        cap = cv2.VideoCapture(info.index, info.backend)
+        self._file = info.index < 0 and bool(info.path)
+        cap = cv2.VideoCapture(info.path) if self._file else cv2.VideoCapture(info.index, info.backend)
         if not cap.isOpened():
             self.error = "Selected camera already in use or unavailable"
             log.warning("Cannot open camera %s", info.name)
@@ -201,6 +212,11 @@ class CameraCapture:
             if cap is None:
                 break
             ok, frame = cap.read()
+            if self._file:
+                if not ok:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                time.sleep(max(0.0, 1.0 / max(self.fps, 1.0) - 0.002))
             if not ok or frame is None:
                 self.error = "Camera stopped delivering frames"
                 time.sleep(0.05)

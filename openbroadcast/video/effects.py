@@ -669,7 +669,7 @@ def contrast_adaptive_sharpen(img: np.ndarray, sharpness: float) -> np.ndarray:
     cross = cv2.filter2D(y, -1, np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], np.float32))
     ys = (y + wgt * cross) / (1 + 4 * wgt)
     ycc[..., 0] = np.clip(ys, 0, 1) * 255
-    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+    return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR), 0, 255)
 
 
 def vsr_output_size(w: int, h: int, out_w: int, out_h: int) -> Optional[tuple[int, int]]:

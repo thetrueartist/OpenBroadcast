@@ -1,0 +1,540 @@
+"""Live page: camera preview + Camera / Microphone / Speakers effect panels."""
+from __future__ import annotations
+
+import os
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
+                               QStackedWidget, QToolButton, QVBoxLayout, QWidget)
+
+from ..branding import APP_NAME
+from ..core import backgrounds, catalog
+from . import icons
+from .widgets import (BackgroundPicker, EffectCard, LevelMeter, PreviewWidget, Segmented, ToggleSwitch, hline,
+                      label)
+
+VB_MODES = [("off", "Off"), ("background_blur", "Blur"), ("background_replace", "Replace"),
+            ("background_remove", "Remove")]
+
+
+class SectionPanel(QWidget):
+    """Scrollable column of a section's controls."""
+
+    def __init__(self):
+        super().__init__()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.body = QWidget()
+        self.lay = QVBoxLayout(self.body)
+        self.lay.setContentsMargins(2, 2, 8, 12)
+        self.lay.setSpacing(10)
+        self.scroll.setWidget(self.body)
+        outer.addWidget(self.scroll)
+
+    def add(self, w):
+        self.lay.addWidget(w)
+        return w
+
+    def finish(self):
+        self.lay.addStretch(1)
+
+
+class LivePage(QWidget):
+    openMicTest = Signal()
+    openSpeakerTest = Signal()
+
+    def __init__(self, engine, bridge, colors: dict):
+        super().__init__()
+        self.setObjectName("Page")
+        self.engine = engine
+        self.bridge = bridge
+        self.c = colors
+        self.cards: dict[str, EffectCard] = {}
+        self._building = False
+        root = QHBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(18)
+
+        # ---------------------------------------------------------- preview
+        left = QVBoxLayout()
+        left.setSpacing(10)
+        top = QHBoxLayout()
+        top.addWidget(label("Live", "H1"))
+        top.addStretch(1)
+        self.status_chip = label("", "Faint")
+        top.addWidget(self.status_chip)
+        left.addLayout(top)
+        self.preview_frame = QFrame()
+        self.preview_frame.setObjectName("PreviewFrame")
+        pf = QVBoxLayout(self.preview_frame)
+        pf.setContentsMargins(0, 0, 0, 0)
+        self.preview = PreviewWidget()
+        self.preview.mirror = bool(engine.state.section(catalog.CAMERA).get("mirror_preview", True))
+        pf.addWidget(self.preview)
+        self.preview_holder = QWidget()
+        ph = QVBoxLayout(self.preview_holder)
+        ph.setContentsMargins(0, 0, 0, 0)
+        ph.addWidget(self.preview_frame)
+        ph.addSpacing(8)
+        self._hint_slot = ph
+        ph.addStretch(1)
+        left.addWidget(self.preview_holder, 1)
+        # overlay toolbar
+        self.overlay = QWidget(self.preview_frame)
+        ol = QHBoxLayout(self.overlay)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.setSpacing(6)
+        self.btn_compare = self._overlay_btn("compare", "Hold to compare with the original camera image")
+        self.btn_compare.pressed.connect(lambda: self._set_compare(True))
+        self.btn_compare.released.connect(lambda: self._set_compare(False))
+        self.btn_mirror = self._overlay_btn("mirror", "Flip preview", checkable=True)
+        self.btn_mirror.setChecked(self.preview.mirror)
+        self.btn_mirror.toggled.connect(self._mirror)
+        self.btn_props = self._overlay_btn("tune", "Camera properties")
+        self.btn_props.clicked.connect(self._camera_props)
+        self.btn_snap = self._overlay_btn("snapshot", "Save snapshot")
+        self.btn_snap.clicked.connect(lambda: self.engine.snapshot())
+        for b in (self.btn_compare, self.btn_mirror, self.btn_props, self.btn_snap):
+            ol.addWidget(b)
+        self.info_chip = QLabel("", self.preview_frame)
+        self.info_chip.setObjectName("Chip")
+        self.compare = False
+        hint = label(f"Select “{self._vcam_hint()}” as the camera and “{self._vmic_hint()}” as the "
+                     "microphone in your video or streaming app.", "Faint", wrap=True)
+        ph.insertWidget(2, hint)
+        root.addLayout(left, 1)
+
+        # ------------------------------------------------------------ panel
+        right = QFrame()
+        right.setObjectName("Panel")
+        right.setFixedWidth(440)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(14, 14, 6, 6)
+        rl.setSpacing(10)
+        tabs = QHBoxLayout()
+        tabs.setSpacing(6)
+        self.tab_buttons = {}
+        self.stack = QStackedWidget()
+        for key, text, ic in ((catalog.CAMERA, "Camera", "camera"), (catalog.MICROPHONE, "Microphone", "mic"),
+                              (catalog.SPEAKER, "Speakers", "speaker")):
+            b = QToolButton()
+            b.setObjectName("NavButton")
+            b.setCheckable(True)
+            b.setText(text)
+            b.setIcon(icons.icon(ic, colors["text2"], 18))
+            b.setIconSize(QSize(18, 18))
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(lambda _=False, k=key: self.show_section(k))
+            tabs.addWidget(b)
+            self.tab_buttons[key] = b
+        rl.addLayout(tabs)
+        rl.addWidget(hline())
+        rl.addWidget(self.stack, 1)
+        root.addWidget(right)
+
+        self.panels = {}
+        self._build_camera()
+        self._build_audio(catalog.MICROPHONE)
+        self._build_audio(catalog.SPEAKER)
+        self.show_section(catalog.CAMERA)
+
+        bridge.frame.connect(self._on_frame)
+        bridge.event.connect(self._on_event)
+        self._meter_timer = QTimer(self)
+        self._meter_timer.timeout.connect(self._tick)
+        self._meter_timer.start(60)
+
+    # ----------------------------------------------------------- helpers
+    def _vcam_hint(self) -> str:
+        v = self.engine.video.vcam.device_name if self.engine.video else ""
+        return v or ("OBS Virtual Camera" if os.name == "nt" else f"Camera ({APP_NAME})")
+
+    def _vmic_hint(self) -> str:
+        return "CABLE Output (VB-Audio Virtual Cable)" if os.name == "nt" else f"Microphone ({APP_NAME})"
+
+    def _overlay_btn(self, ic: str, tip: str, checkable: bool = False) -> QToolButton:
+        b = QToolButton()
+        b.setObjectName("Overlay")
+        b.setIcon(icons.icon(ic, "#ffffff", 18))
+        b.setIconSize(QSize(18, 18))
+        b.setToolTip(tip)
+        b.setCheckable(checkable)
+        b.setCursor(Qt.PointingHandCursor)
+        return b
+
+    def resizeEvent(self, e):  # noqa: N802
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._place_overlay)
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        QTimer.singleShot(0, self._place_overlay)
+
+    def _place_overlay(self):
+        hw, hh = self.preview_holder.width(), self.preview_holder.height()
+        self.preview_frame.setFixedHeight(int(max(180, min(hh, hw * 9 / 16))))
+        f = self.preview_frame
+        self.overlay.adjustSize()
+        self.overlay.move(f.width() - self.overlay.width() - 12, 12)
+        self.info_chip.adjustSize()
+        self.info_chip.move(12, f.height() - self.info_chip.height() - 12)
+        self.bridge.preview_width = max(320, min(1600, int(f.width() * self.devicePixelRatioF())))
+
+    def show_section(self, key: str):
+        for k, b in self.tab_buttons.items():
+            b.setChecked(k == key)
+            b.setIcon(icons.icon({"camera": "camera", "microphone": "mic", "speaker": "speaker"}[k],
+                                 self.c["accent"] if k == key else self.c["text2"], 18))
+        self.stack.setCurrentWidget(self.panels[key])
+
+    def _section_header(self, panel: SectionPanel, section: str, title: str):
+        row = QHBoxLayout()
+        row.addWidget(label(title, "H2"))
+        row.addStretch(1)
+        row.addWidget(label("Effects", "Muted"))
+        sw = ToggleSwitch(accent=self.c["accent"], track=self.c["track"])
+        sw.setChecked(self.engine.state.section(section).get("enabled", True))
+        sw.setToolTip(f"Turn {title.lower()} effects on/off")
+        sw.toggled.connect(lambda on, s=section: self.engine.state.set_section_enabled(s, on))
+        row.addWidget(sw)
+        w = QWidget()
+        w.setLayout(row)
+        panel.add(w)
+        return sw
+
+    # ------------------------------------------------------------ camera
+    def _build_camera(self):
+        panel = SectionPanel()
+        self.panels[catalog.CAMERA] = panel
+        self.cam_master = self._section_header(panel, catalog.CAMERA, "Camera")
+        self.cam_combo = QComboBox()
+        self.cam_combo.currentIndexChanged.connect(self._cam_selected)
+        self.res_combo = QComboBox()
+        self.res_combo.currentIndexChanged.connect(self._res_selected)
+        dev = QWidget()
+        dl = QVBoxLayout(dev)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(label("Source", "Muted"))
+        dl.addWidget(self.cam_combo)
+        dl.addWidget(label("Resolution", "Muted"))
+        dl.addWidget(self.res_combo)
+        panel.add(dev)
+        self.cam_notice = label("", "Faint", wrap=True)
+        self.cam_notice.hide()
+        panel.add(self.cam_notice)
+        sec = self.engine.state.section(catalog.CAMERA)
+
+        # virtual background group
+        vb = QFrame()
+        vb.setObjectName("Card")
+        vl = QVBoxLayout(vb)
+        vl.setContentsMargins(14, 12, 14, 12)
+        vl.setSpacing(8)
+        title, desc = catalog.GROUP_LABELS["virtual_background"]
+        vl.addWidget(label(title, "H3"))
+        vl.addWidget(label(desc, "Muted", wrap=True))
+        cur = next((e for e in ("background_blur", "background_replace", "background_remove")
+                    if sec["effects"][e].get("enabled")), "off")
+        self.vb_seg = Segmented(VB_MODES, cur)
+        self.vb_seg.changed.connect(self._vb_mode)
+        vl.addWidget(self.vb_seg)
+        self.vb_cards = {}
+        for eid in ("background_blur", "background_replace", "background_remove"):
+            builders = {}
+            if eid == "background_replace":
+                builders["imagePath"] = self._bg_picker_builder
+            card = EffectCard(catalog.BY_ID[eid], {**sec["effects"][eid], "enabled": True}, self.c,
+                              show_toggle=False, extra_builders=builders)
+            card.setStyleSheet("QFrame#Card{border:none;background:transparent;padding:0}")
+            card.layout().setContentsMargins(0, 0, 0, 0)
+            card.paramsChanged.connect(self._param_changed)
+            card.setVisible(eid == cur)
+            # descriptions are shown by the segmented control instead
+            vl.addWidget(card)
+            self.vb_cards[eid] = card
+        panel.add(vb)
+
+        order = ["auto_frame", "eye_contact", "virtual_key_light", "vignette", "video_noise_removal",
+                 "video_super_resolution", "video_frame_generation"]
+        for eid in order:
+            builders = {}
+            if eid == "video_super_resolution":
+                builders["outputWidth"] = lambda card, p: None
+                builders["outputHeight"] = self._vsr_builder
+            card = EffectCard(catalog.BY_ID[eid], sec["effects"][eid], self.c, extra_builders=builders)
+            card.toggled.connect(self._toggled)
+            card.paramsChanged.connect(self._param_changed)
+            panel.add(card)
+            self.cards[eid] = card
+        panel.finish()
+        self.stack.addWidget(panel)
+        self._fill_cameras()
+
+    def _bg_picker_builder(self, card, p):
+        paths = backgrounds.builtin_paths() + [x for x in self.engine.state.setting("background_images", [])
+                                                if os.path.isfile(x)]
+        cur = card.values.get("imagePath", "")
+        if cur and cur not in paths and os.path.isfile(cur):
+            paths.append(cur)
+        picker = BackgroundPicker(paths, cur, self.c)
+        picker.picked.connect(lambda path: self._param_changed("background_replace", {"imagePath": path}))
+
+        def added(path):
+            imgs = self.engine.state.setting("background_images", [])
+            if path not in imgs:
+                imgs.append(path)
+                self.engine.state.update_settings(background_images=imgs)
+                picker.set_paths(backgrounds.builtin_paths() + imgs)
+        picker.added.connect(added)
+        self.bg_picker = picker
+        return picker
+
+    def _vsr_builder(self, card, p):
+        w = QWidget()
+        hl = QHBoxLayout(w)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.addWidget(label("Output resolution", "Muted"))
+        self.vsr_combo = QComboBox()
+        for h in (1080, 1440, 2160):
+            self.vsr_combo.addItem({1080: "1080p", 1440: "1440p", 2160: "4K (2160p)"}[h], h)
+        cur = int(card.values.get("outputHeight", 1440) or 1440)
+        self.vsr_combo.setCurrentIndex(max(0, self.vsr_combo.findData(cur)))
+        self.vsr_combo.currentIndexChanged.connect(
+            lambda i: self._param_changed("video_super_resolution", {"outputHeight": self.vsr_combo.itemData(i),
+                                                                     "outputWidth": 0}))
+        hl.addWidget(self.vsr_combo, 1)
+        return w
+
+    def _fill_cameras(self):
+        self._building = True
+        self.cam_combo.clear()
+        cams = self.engine.cameras(refresh=True) if self.engine.video else []
+        sel = self.engine.state.section(catalog.CAMERA)["device"]
+        if not cams:
+            self.cam_combo.addItem("No camera found", None)
+        for c in cams:
+            self.cam_combo.addItem(c.name, c.id)
+        idx = self.cam_combo.findData(sel)
+        self.cam_combo.setCurrentIndex(max(0, idx))
+        self._building = False
+        self._fill_resolutions()
+
+    def _fill_resolutions(self):
+        self._building = True
+        self.res_combo.clear()
+        info = self.engine._camera_info(self.cam_combo.currentData())
+        res = self.engine.state.section(catalog.CAMERA).get("resolution") or {}
+        rows = info.resolutions if info else []
+        for r in rows:
+            self.res_combo.addItem(f"{r['label']}  ·  {r['width']}×{r['height']} @ {r['frameRate']} fps",
+                                   (r["width"], r["height"], r["frameRate"]))
+        for i in range(self.res_combo.count()):
+            w, h, f = self.res_combo.itemData(i)
+            if res and (w, h) == (res.get("width"), res.get("height")) and \
+                    (not res.get("frameRate") or abs(f - float(res["frameRate"])) < 1):
+                self.res_combo.setCurrentIndex(i)
+                break
+        else:
+            for i in range(self.res_combo.count()):
+                if self.res_combo.itemData(i)[:2] == (1280, 720):
+                    self.res_combo.setCurrentIndex(i)
+        self._building = False
+
+    def _cam_selected(self, i):
+        if self._building:
+            return
+        cid = self.cam_combo.itemData(i)
+        if cid:
+            self.engine.set_active_device("camera", cid)
+            self._fill_resolutions()
+
+    def _res_selected(self, i):
+        if self._building or i < 0:
+            return
+        w, h, f = self.res_combo.itemData(i)
+        self.engine.set_camera_resolution(w, h, f)
+
+    def _vb_mode(self, mode: str):
+        for eid, card in self.vb_cards.items():
+            card.setVisible(eid == mode)
+        if mode == "off":
+            for eid in self.vb_cards:
+                if self.engine.state.effect(eid).get("enabled"):
+                    self.engine.set_effect_ui(eid, False)
+        else:
+            if mode == "background_replace" and not self.engine.state.effect(mode).get("imagePath"):
+                paths = backgrounds.builtin_paths()
+                if paths:
+                    self.engine.set_effect_ui(mode, True, {"imagePath": paths[0]})
+                    if hasattr(self, "bg_picker"):
+                        self.bg_picker._pick(paths[0])
+                    return
+            self.engine.set_effect_ui(mode, True)
+
+    def _toggled(self, eid: str, on: bool):
+        self.engine.set_effect_ui(eid, on)
+
+    def _param_changed(self, eid: str, params: dict):
+        # params are remembered even while the effect is off
+        self.engine.state.set_effect(eid, None, params)
+
+    def _mirror(self, on: bool):
+        self.preview.mirror = on
+        self.engine.state.set_camera_option("mirror_preview", on)
+        self.preview.update()
+
+    def _camera_props(self):
+        if self.engine.video and not self.engine.video.capture.show_settings():
+            self.engine.notify("Camera properties are only available for DirectShow cameras on Windows.", "info")
+
+    def _set_compare(self, on: bool):
+        self.compare = on
+        self.bridge.want_raw = on
+
+    # ------------------------------------------------------------- audio
+    def _build_audio(self, section: str):
+        panel = SectionPanel()
+        self.panels[section] = panel
+        is_mic = section == catalog.MICROPHONE
+        sw = self._section_header(panel, section, "Microphone" if is_mic else "Speakers")
+        if is_mic:
+            self.mic_master = sw
+        else:
+            self.spk_master = sw
+        combo = QComboBox()
+        combo.currentIndexChanged.connect(lambda i, s=section, c=combo: self._audio_selected(s, c))
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(label("Source" if is_mic else "Output", "Muted"))
+        bl.addWidget(combo)
+        if is_mic:
+            self.mic_combo = combo
+            self.meter_in = LevelMeter(accent=self.c["ok"], track=self.c["track"])
+            self.meter_out = LevelMeter(accent=self.c["accent"], track=self.c["track"])
+            bl.addWidget(label("Input level", "Faint"))
+            bl.addWidget(self.meter_in)
+            bl.addWidget(label("Output level (with effects)", "Faint"))
+            bl.addWidget(self.meter_out)
+            test = QPushButton("  Test your microphone")
+            test.setIcon(icons.icon("record", self.c["accent"], 14))
+            test.clicked.connect(self.openMicTest.emit)
+        else:
+            self.spk_combo = combo
+            test = QPushButton("  Test your speakers")
+            test.setIcon(icons.icon("play", self.c["text"], 14))
+            test.clicked.connect(self.openSpeakerTest.emit)
+        bl.addWidget(test)
+        self.__dict__[f"{section}_route_label"] = label("", "Faint", wrap=True)
+        bl.addWidget(self.__dict__[f"{section}_route_label"])
+        panel.add(box)
+        sec = self.engine.state.section(section)
+        for spec in catalog.effects_for(section):
+            card = EffectCard(spec, sec["effects"][spec.id], self.c)
+            card.toggled.connect(self._toggled)
+            card.paramsChanged.connect(self._param_changed)
+            panel.add(card)
+            self.cards[spec.id] = card
+        panel.finish()
+        self.stack.addWidget(panel)
+        self._fill_audio(section)
+
+    def _fill_audio(self, section: str):
+        from ..audio import devices as ad
+        combo = self.mic_combo if section == catalog.MICROPHONE else self.spk_combo
+        self._building = True
+        combo.clear()
+        kind = "input" if section == catalog.MICROPHONE else "output"
+        try:
+            devs = [d for d in ad.list_devices(kind) if not d.is_virtual]
+        except Exception:  # noqa: BLE001
+            devs = []
+        if not devs:
+            combo.addItem("No device found", None)
+        for d in devs:
+            combo.addItem(d.name + ("  (default)" if d.is_default else ""), d.id)
+        sel = self.engine.state.section(section)["device"]
+        combo.setCurrentIndex(max(0, combo.findData(sel)))
+        self._building = False
+
+    def _audio_selected(self, section: str, combo: QComboBox):
+        if self._building:
+            return
+        did = combo.currentData()
+        if did:
+            self.engine.set_active_device("microphone" if section == catalog.MICROPHONE else "speaker", did)
+
+    # ------------------------------------------------------------ events
+    def _on_frame(self, img: QImage, raw: QImage):
+        if self.compare and not raw.isNull():
+            self.preview.set_image(raw)
+        else:
+            self.preview.set_image(img)
+
+    def _on_event(self, topic: str, payload):
+        if topic.startswith("effects:"):
+            section = topic.split(":", 1)[1]
+            effs = payload or {}
+            for eid, vals in effs.items():
+                if eid in self.cards:
+                    self.cards[eid].set_values(vals)
+            if section == catalog.CAMERA:
+                cur = next((e for e in ("background_blur", "background_replace", "background_remove")
+                            if effs.get(e, {}).get("enabled")), "off")
+                self.vb_seg.set_current(cur)
+                for eid, card in self.vb_cards.items():
+                    card.setVisible(eid == cur)
+                    if eid in effs:
+                        vals = dict(effs[eid])
+                        vals["enabled"] = True
+                        card.set_values(vals)
+        elif topic.startswith("section:"):
+            s = topic.split(":", 1)[1]
+            sw = {catalog.CAMERA: self.cam_master, catalog.MICROPHONE: self.mic_master,
+                  catalog.SPEAKER: self.spk_master}[s]
+            sw.blockSignals(True)
+            sw.setChecked(bool(payload))
+            sw.blockSignals(False)
+        elif topic == "device:microphone":
+            self._fill_audio(catalog.MICROPHONE)
+        elif topic == "device:speaker":
+            self._fill_audio(catalog.SPEAKER)
+        elif topic == "camera:opened":
+            self._fill_resolutions()
+
+    def refresh_devices(self):
+        self._fill_cameras()
+        self._fill_audio(catalog.MICROPHONE)
+        self._fill_audio(catalog.SPEAKER)
+
+    def _tick(self):
+        e = self.engine
+        if e.mic_route is not None:
+            self.meter_in.set_level(e.mic_route.in_level, e.mic_route.in_peak)
+            self.meter_out.set_level(e.mic_route.out_level)
+            out = e.mic_route.output_device
+            self.microphone_route_label.setText(
+                f"Processed audio → {out.name}" if out else "Virtual microphone not found — see Settings › Devices")
+        if e.speaker_route is not None:
+            inp = e.speaker_route.input_device
+            self.speaker_route_label.setText(
+                f"Listening on {inp.name}" if inp else "No virtual speaker device — see Settings › Devices")
+        if e.video is not None:
+            st = e.video.stats
+            cap = e.video.capture
+            parts = []
+            if cap.is_open:
+                parts.append(f"{cap.width}×{cap.height}")
+            parts.append(f"{st['outFps']:.0f} fps")
+            parts.append(f"{st['procMs']:.0f} ms")
+            self.info_chip.setText("  ·  ".join(parts))
+            self.info_chip.adjustSize()
+            if cap.error and not cap.is_open:
+                self.preview.clear(cap.error)
+        from ..core import inference
+        self.status_chip.setText(f"AI backend: {inference.describe_backend()}")

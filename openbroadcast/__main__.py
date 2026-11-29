@@ -1,0 +1,144 @@
+"""Entry point.
+
+  openbroadcast                 start the app
+  openbroadcast --minimized     start in the tray
+  openbroadcast --headless      run effects + agent gateway without a window
+  openbroadcast --mcp-stdio     stdio <-> HTTP bridge for MCP clients
+  openbroadcast --download-models
+  openbroadcast --process FILE --effects noise_removal,background_blur [--out DIR]
+  openbroadcast --selftest      quick environment report
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+
+
+def _selftest() -> int:
+    from .core import inference, models
+    from .core.log import setup_logging
+    setup_logging()
+    rep = {"python": sys.version.split()[0], "platform": sys.platform,
+           "providers": inference.available_providers(), "backend": inference.describe_backend(),
+           "adapters": inference.list_dml_adapters(), "models": {m.key: m.available for m in models.status()}}
+    try:
+        from .audio import devices as ad
+        rep["audio_inputs"] = [d.name for d in ad.list_devices("input")]
+        rep["audio_outputs"] = [d.name for d in ad.list_devices("output")]
+        rep["virtual_mic"] = getattr(ad.virtual_mic_output(), "name", None)
+    except Exception as e:  # noqa: BLE001
+        rep["audio_error"] = str(e)
+    try:
+        from .video.camera import list_cameras
+        rep["cameras"] = [c.name for c in list_cameras()]
+    except Exception as e:  # noqa: BLE001
+        rep["camera_error"] = str(e)
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+def _process_cli(args) -> int:
+    from .core.log import setup_logging
+    from .files.processor import FileProcessor
+    setup_logging()
+    fp = FileProcessor()
+    effects = [{"effectId": e.strip()} for e in args.effects.split(",") if e.strip()]
+    jobs = [fp.submit(os.path.abspath(p), effects, None, args.out) for p in args.process]
+    while any(j.status in ("queued", "in_progress") for j in jobs):
+        time.sleep(0.5)
+        print("\r" + "  ".join(f"{os.path.basename(j.sourcePath)}: {j.status} {j.progress * 100:.0f}%" for j in jobs),
+              end="", flush=True)
+    print()
+    for j in jobs:
+        print(json.dumps(j.public()))
+    return 0 if all(j.status == "completed" for j in jobs) else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="openbroadcast")
+    ap.add_argument("--minimized", action="store_true")
+    ap.add_argument("--launch-hidden", action="store_true", help="alias of --minimized")
+    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--mcp-stdio", action="store_true")
+    ap.add_argument("--download-models", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--process", nargs="+")
+    ap.add_argument("--effects", default="noise_removal")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--debug", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.mcp_stdio:
+        from .gateway.server import run_stdio_bridge
+        return run_stdio_bridge()
+    if args.selftest:
+        return _selftest()
+    if args.download_models:
+        from .core import models
+        from .core.log import setup_logging
+        setup_logging()
+
+        def prog(k, d, t):
+            print(f"\r{k}: {d / 1e6:.1f}/{t / 1e6:.1f} MB", end="", flush=True)
+        res = models.ensure_all(progress=prog)
+        print()
+        for k, p in res.items():
+            print(f"{k}: {'ok ' + str(p) if p else 'FAILED'}")
+        return 0 if all(res.values()) else 1
+    if args.process:
+        return _process_cli(args)
+
+    import logging
+    from .core.log import setup_logging
+    setup_logging(logging.DEBUG if args.debug else logging.INFO)
+    from .core import backgrounds
+    from .core.engine import Engine
+    try:
+        backgrounds.generate()
+    except Exception:  # noqa: BLE001
+        pass
+    engine = Engine()
+
+    if args.headless:
+        engine.start()
+        print(f"Running headless. Agent gateway: {engine.gateway.url if engine.gateway else 'disabled'}")
+        stop = {"v": False}
+        signal.signal(signal.SIGINT, lambda *a: stop.update(v=True))
+        try:
+            while not stop["v"]:
+                time.sleep(0.5)
+        finally:
+            engine.stop()
+        return 0
+
+    os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+    from PySide6.QtWidgets import QApplication
+    from .branding import APP_NAME, ORG_NAME
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName(ORG_NAME)
+    app.setQuitOnLastWindowClosed(False)
+    from .ui import icons
+    app.setWindowIcon(icons.app_icon())
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"{ORG_NAME}.{APP_NAME}")
+        except Exception:  # noqa: BLE001
+            pass
+    engine.start()
+    from .ui.main_window import MainWindow
+    win = MainWindow(engine, start_minimized=args.minimized or args.launch_hidden
+                     or engine.state.setting("start_minimized", False))
+    signal.signal(signal.SIGINT, lambda *a: win.quit())
+    code = app.exec()
+    engine.stop()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

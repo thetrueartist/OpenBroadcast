@@ -1,0 +1,51 @@
+name: Build Windows
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Fetch AI models (bundled for offline use)
+        run: python scripts/fetch_models.py
+      - name: Icon
+        run: python scripts/make_icon.py
+      - name: DirectML check
+        run: python -c "import onnxruntime as o; print(o.__version__, o.get_available_providers())"
+      - name: PyInstaller
+        run: pyinstaller --noconfirm openbroadcast.spec
+      - name: Smoke test packaged app
+        run: dist\OpenBroadcast\OpenBroadcastCLI.exe --selftest
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $ver = "1.0.0"
+          if ("${{ github.ref_type }}" -eq "tag") { $ver = "${{ github.ref_name }}".TrimStart("v") }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer\openbroadcast.iss
+      - name: Zip portable build
+        shell: pwsh
+        run: Compress-Archive -Path dist\OpenBroadcast\* -DestinationPath dist\OpenBroadcast-portable-win64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenBroadcast-windows
+          path: |
+            dist/OpenBroadcast-Setup-*.exe
+            dist/OpenBroadcast-portable-win64.zip
+      - name: Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/OpenBroadcast-Setup-*.exe
+            dist/OpenBroadcast-portable-win64.zip
