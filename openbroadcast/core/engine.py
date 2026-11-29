@@ -14,6 +14,7 @@ from . import catalog, inference, models
 from .log import get_logger
 from .paths import pictures_dir, recordings_dir
 from .state import StateStore
+from ..i18n import N_, tr
 
 log = get_logger("engine")
 
@@ -84,7 +85,7 @@ class Engine:
         missing = [k for k in models.DEFAULT_SET if not models.is_available(k)]
         if not missing:
             return
-        self.notify("Downloading AI models in the background…", "info", "MODELS_DOWNLOADING")
+        self.notify(tr("Downloading AI models in the background…"), "info", "MODELS_DOWNLOADING")
         last = {"t": 0.0}
 
         def prog(key, done, total):
@@ -103,8 +104,9 @@ class Engine:
         if self.video is not None:
             self.video.runner.hub.reload()
         self.emit("models:ready", ok)
-        self.notify("AI models ready." if ok else "Some AI models could not be downloaded. Check your connection "
-                    "and open Settings › AI processing › Manage models.", "info" if ok else "warning", "MODELS_READY")
+        self.notify(tr("AI models ready.") if ok else tr("Some AI models could not be downloaded. Check your "
+                                                         "connection and open Settings › AI processing › Manage "
+                                                         "models."), "info" if ok else "warning", "MODELS_READY")
 
     def stop(self) -> None:
         for r in (self.mic_route, self.speaker_route):
@@ -144,7 +146,7 @@ class Engine:
             route.chain.update(self.state.enabled_effects(section))
         except Exception as e:  # noqa: BLE001
             log.exception("audio effect update failed")
-            self.notify(f"Failed to update effect: {e}", "warning", "EFFECT_UPDATE_FAILED")
+            self.notify(tr("Failed to update effect: {error}", error=e), "warning", "EFFECT_UPDATE_FAILED")
 
     def _restart_mic(self) -> None:
         with self._mic_lock:
@@ -164,8 +166,8 @@ class Engine:
         if ad.would_self_loop(sel, vout) or (sel is not None and sel.is_virtual):
             alt = ad.default_device("input", physical=True)
             if alt is not None and alt.id != (sel and sel.id):
-                self.notify(f"To avoid a device self-loop, the microphone has been changed to {alt.name}",
-                            "warning", "input-device-mic-endpoint-loop-msg")
+                self.notify(tr("To avoid a device self-loop, the microphone has been changed to {device}",
+                               device=alt.name), "warning", "input-device-mic-endpoint-loop-msg")
                 sel = alt
                 self.state.set_device(catalog.MICROPHONE, alt.id)
         r = self.mic_route
@@ -174,7 +176,7 @@ class Engine:
             return
         if vout is None and not getattr(self, "_vmic_warned", False):
             self._vmic_warned = True
-            self.notify("Virtual microphone not found. " + ad.setup_instructions(), "warning",
+            self.notify(tr("Virtual microphone not found.") + " " + ad.setup_instructions(), "warning",
                         "VIRTUAL_MICROPHONE_MISSING")
         self.mic_route.start(sel, vout)
         self.emit("audio:mic", self.mic_route.status())
@@ -196,8 +198,8 @@ class Engine:
         if sel is not None and sel.is_virtual:
             alt = ad.default_device("output", physical=True)
             if alt is not None:
-                self.notify(f"To avoid a device self-loop, the speaker has been changed to {alt.name}", "warning",
-                            "speaker-endpoint-loop-msg")
+                self.notify(tr("To avoid a device self-loop, the speaker has been changed to {device}",
+                               device=alt.name), "warning", "speaker-endpoint-loop-msg")
                 sel = alt
                 self.state.set_device(catalog.SPEAKER, alt.id)
         vin = ad.virtual_speaker_input(s.get("virtual_speaker_device", ""), ad.virtual_mic_output(
@@ -266,7 +268,7 @@ class Engine:
         if not ok:
             self._cam_config = None
         if info is not None and not ok:
-            self.notify(self.video.capture.error or "Camera unavailable", "warning", "CAMERA_UNAVAILABLE")
+            self.notify(tr(self.video.capture.error or N_("Camera unavailable")), "warning", "CAMERA_UNAVAILABLE")
         self.emit("camera:opened", self.video.status())
 
     def _apply_video_effects(self) -> None:
@@ -278,7 +280,7 @@ class Engine:
             self.video.set_effects(enabled, sec.get("enabled", True))
         except Exception as e:  # noqa: BLE001
             log.exception("video effect update failed")
-            self.notify(f"Failed to update effect: {e}", "warning", "EFFECT_UPDATE_FAILED")
+            self.notify(tr("Failed to update effect: {error}", error=e), "warning", "EFFECT_UPDATE_FAILED")
 
     # ---------------------------------------------------------------- files
     def _start_files(self) -> None:
@@ -326,7 +328,7 @@ class Engine:
             if "gpu_provider" in p or "gpu_device_id" in p:
                 s = self.state.settings()
                 inference.configure(preferred=s.get("gpu_provider") or "", device_id=int(s.get("gpu_device_id", 0)))
-                self.notify("GPU settings change applies after restarting the app.", "info", "RESTART_REQUIRED")
+                self.notify(tr("GPU settings change applies after restarting the app."), "info", "RESTART_REQUIRED")
             if ("virtual_mic_device" in p or "virtual_speaker_device" in p) and self.started:
                 threading.Thread(target=self._restart_mic, daemon=True).start()
                 threading.Thread(target=self._restart_speaker, daemon=True).start()
@@ -401,7 +403,7 @@ class Engine:
         if enabled and effect_id == "background_replace":
             p = (params or {}).get("imagePath") or self.state.effect(effect_id).get("imagePath")
             if p and not os.path.isfile(p):
-                self.notify("Selected image is not available on disk", "warning", "BACKGROUND_MISSING")
+                self.notify(tr("Selected image is not available on disk"), "warning", "BACKGROUND_MISSING")
         return self.state.set_effect(effect_id, enabled, params, exclusive=True)
 
     def available_effects(self) -> set[str]:
@@ -422,10 +424,10 @@ class Engine:
             return None
         path = pictures_dir() / f"snapshot_{datetime.now():%Y-%m-%d_%H_%M_%S}.png"
         if self.video.snapshot(str(path)):
-            self.notify(f"Saved snapshot at {path}", "info", "SNAPSHOT_SAVED")
+            self.notify(tr("Saved snapshot at {path}", path=path), "info", "SNAPSHOT_SAVED")
             return str(path)
-        self.notify("Unable to save snapshot. Check permissions of the 'Pictures' user folder and that the disk "
-                    "is not full.", "warning", "SNAPSHOT_FAILED")
+        self.notify(tr("Unable to save snapshot. Check permissions of the 'Pictures' user folder and that the "
+                       "disk is not full."), "warning", "SNAPSHOT_FAILED")
         return None
 
     def toggle_section(self, section: str) -> bool:

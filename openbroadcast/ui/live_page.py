@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButt
 
 from ..branding import APP_NAME
 from ..core import backgrounds, catalog
+from ..i18n import tr
 from . import icons
 from .widgets import (BackgroundPicker, EffectCard, LevelMeter, PreviewWidget, Segmented, ToggleSwitch, hline,
                       label)
@@ -103,8 +104,8 @@ class LivePage(QWidget):
         self.info_chip = QLabel("", self.preview_frame)
         self.info_chip.setObjectName("Chip")
         self.compare = False
-        hint = label(f"Select “{self._vcam_hint()}” as the camera and “{self._vmic_hint()}” as the "
-                     "microphone in your video or streaming app.", "Faint", wrap=True)
+        hint = label(tr("Select “{camera}” as the camera and “{mic}” as the microphone in your video or "
+                        "streaming app.", camera=self._vcam_hint(), mic=self._vmic_hint()), "Faint", wrap=True)
         ph.insertWidget(2, hint)
         root.addLayout(left, 1)
 
@@ -124,7 +125,7 @@ class LivePage(QWidget):
             b = QToolButton()
             b.setObjectName("NavButton")
             b.setCheckable(True)
-            b.setText(text)
+            b.setText(tr(text))
             b.setIcon(icons.icon(ic, colors["text2"], 18))
             b.setIconSize(QSize(18, 18))
             b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -199,7 +200,8 @@ class LivePage(QWidget):
         row.addWidget(label("Effects", "Muted"))
         sw = ToggleSwitch(accent=self.c["accent"], track=self.c["track"])
         sw.setChecked(self.engine.state.section(section).get("enabled", True))
-        sw.setToolTip(f"Turn {title.lower()} effects on/off")
+        sw.setToolTip(tr({"Camera": "Turn camera effects on/off", "Microphone": "Turn microphone effects on/off",
+                          "Speakers": "Turn speaker effects on/off"}.get(title, title)))
         sw.toggled.connect(lambda on, s=section: self.engine.state.set_section_enabled(s, on))
         row.addWidget(sw)
         w = QWidget()
@@ -224,7 +226,7 @@ class LivePage(QWidget):
         cam_row.addWidget(self.cam_combo, 1)
         refresh = QToolButton()
         refresh.setIcon(icons.icon("retry", self.c["text2"], 16))
-        refresh.setToolTip("Refresh cameras / retry")
+        refresh.setToolTip(tr("Refresh cameras / retry"))
         refresh.setAutoRaise(True)
         refresh.clicked.connect(self._retry_camera)
         cam_row.addWidget(refresh)
@@ -324,7 +326,7 @@ class LivePage(QWidget):
         cams = self.engine.cameras(refresh=True) if self.engine.video else []
         sel = self.engine.state.section(catalog.CAMERA)["device"]
         if not cams:
-            self.cam_combo.addItem("No camera found", None)
+            self.cam_combo.addItem(tr("No camera found"), None)
         for c in cams:
             self.cam_combo.addItem(c.name, c.id)
         idx = self.cam_combo.findData(sel)
@@ -403,7 +405,7 @@ class LivePage(QWidget):
 
     def _camera_props(self):
         if self.engine.video and not self.engine.video.capture.show_settings():
-            self.engine.notify("Camera properties are only available for DirectShow cameras on Windows.", "info")
+            self.engine.notify(tr("Camera properties are only available for DirectShow cameras on Windows."), "info")
 
     def _set_compare(self, on: bool):
         self.compare = on
@@ -434,12 +436,12 @@ class LivePage(QWidget):
             bl.addWidget(self.meter_in)
             bl.addWidget(label("Output level (with effects)", "Faint"))
             bl.addWidget(self.meter_out)
-            test = QPushButton("  Test your microphone")
+            test = QPushButton("  " + tr("Test your microphone"))
             test.setIcon(icons.icon("record", self.c["accent"], 14))
             test.clicked.connect(self.openMicTest.emit)
         else:
             self.spk_combo = combo
-            test = QPushButton("  Test your speakers")
+            test = QPushButton("  " + tr("Test your speakers"))
             test.setIcon(icons.icon("play", self.c["text"], 14))
             test.clicked.connect(self.openSpeakerTest.emit)
         bl.addWidget(test)
@@ -468,9 +470,9 @@ class LivePage(QWidget):
         except Exception:  # noqa: BLE001
             devs = []
         if not devs:
-            combo.addItem("No device found", None)
+            combo.addItem(tr("No device found"), None)
         for d in devs:
-            combo.addItem(d.name + ("  (default)" if d.is_default else ""), d.id)
+            combo.addItem(d.name + (f"  ({tr('default')})" if d.is_default else ""), d.id)
         sel = self.engine.state.section(section)["device"]
         combo.setCurrentIndex(max(0, combo.findData(sel)))
         self._building = False
@@ -532,11 +534,13 @@ class LivePage(QWidget):
             self.meter_out.set_level(e.mic_route.out_level)
             out = e.mic_route.output_device
             self.microphone_route_label.setText(
-                f"Processed audio → {out.name}" if out else "Virtual microphone not found — see Settings › Devices")
+                tr("Processed audio → {device}", device=out.name) if out
+                else tr("Virtual microphone not found — see Settings › Devices"))
         if e.speaker_route is not None:
             inp = e.speaker_route.input_device
             self.speaker_route_label.setText(
-                f"Listening on {inp.name}" if inp else "No virtual speaker device — see Settings › Devices")
+                tr("Listening on {device}", device=inp.name) if inp
+                else tr("No virtual speaker device — see Settings › Devices"))
         if e.video is not None:
             st = e.video.stats
             cap = e.video.capture
@@ -545,10 +549,10 @@ class LivePage(QWidget):
                 parts.append(f"{cap.width}×{cap.height}")
             parts.append(f"{st['outFps']:.0f} fps")
             parts.append(f"{st['procMs']:.0f} ms")
-            self.info_chip.setText("  ·  ".join(parts))
+            self.info_chip.setText("  " + tr("·  ").join(parts))
             self.info_chip.adjustSize()
             if cap.error and not cap.is_open:
-                self.preview.clear(cap.error)
+                self.preview.clear(tr(cap.error))
             # sustained frame drops -> suggest lighter settings (like the original's GPU load warning)
             import time as _t
             target = (cap.fps or 30) * (int(e.video.framegen.get("multiplier", 2)) if e.video.framegen else 1)
@@ -558,14 +562,15 @@ class LivePage(QWidget):
                 self._last_perf_warn = _t.time()
                 self._slow_ticks = 0
                 worst = max(e.video.runner.timings.items(), key=lambda kv: kv[1], default=(None, 0))[0]
-                hint = f" The heaviest effect right now is {catalog.BY_ID[worst].label}." if worst in catalog.BY_ID else ""
-                e.notify("Possible quality loss: effects can't keep up with the camera. Consider disabling some "
-                         "effects, using Performance mode or a lower resolution." + hint, "warning", "PERF_WARNING")
+                hint = (" " + tr("The heaviest effect right now is {effect}.", effect=tr(catalog.BY_ID[worst].label))
+                        if worst in catalog.BY_ID else "")
+                e.notify(tr("Possible quality loss: effects can't keep up with the camera. Consider disabling some "
+                            "effects, using Performance mode or a lower resolution.") + hint, "warning", "PERF_WARNING")
             sr = e.video.runner._effects.get("video_super_resolution")
             if sr is not None and "video_super_resolution" in e.video.runner.enabled_ids and \
                     getattr(sr, "passthrough", False) and not getattr(self, "_vsr_warned", False):
                 self._vsr_warned = True
-                e.notify("No higher resolution available: the camera already matches or exceeds the selected Video "
-                         "super resolution output.", "info", "VSR_PASSTHROUGH")
+                e.notify(tr("No higher resolution available: the camera already matches or exceeds the selected "
+                            "Video super resolution output."), "info", "VSR_PASSTHROUGH")
         from ..core import inference
-        self.status_chip.setText(f"AI backend: {inference.describe_backend()}")
+        self.status_chip.setText(tr("AI backend: {backend}", backend=inference.describe_backend()))

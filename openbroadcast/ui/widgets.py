@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QCheckBox, QComboB
                                QVBoxLayout, QWidget)
 
 from ..core import catalog
+from ..i18n import N_, tr
 from . import icons
 
 
@@ -82,7 +83,7 @@ def hline() -> QFrame:
 
 
 def label(text: str, obj: str = "", wrap: bool = False) -> QLabel:
-    lb = QLabel(text)
+    lb = QLabel(tr(text))
     if obj:
         lb.setObjectName(obj)
     lb.setWordWrap(wrap)
@@ -142,7 +143,7 @@ class Segmented(QWidget):
         self.group.setExclusive(True)
         self.buttons = {}
         for i, (key, text) in enumerate(options):
-            b = QPushButton(text)
+            b = QPushButton(tr(text))
             b.setObjectName("Seg")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
@@ -211,7 +212,7 @@ class Notice(QFrame):
         t = label(text, wrap=True)
         lay.addWidget(t, 1)
         if action:
-            b = QPushButton(action[0])
+            b = QPushButton(tr(action[0]))
             b.clicked.connect(action[1])
             lay.addWidget(b)
         x = QToolButton()
@@ -249,7 +250,7 @@ class EffectCard(QFrame):
         title = label(spec.label, "H3")
         head.addWidget(title)
         for b in spec.badges:
-            head.addWidget(label(b.upper() if len(b) < 6 else b, "Badge"))
+            head.addWidget(label(tr(b).upper() if len(b) < 6 else tr(b), "Badge"))
         head.addStretch(1)
         self.switch = ToggleSwitch(accent=colors["accent"], track=colors["track"])
         self.switch.setChecked(bool(values.get("enabled")))
@@ -320,9 +321,9 @@ class EffectCard(QFrame):
                 cb = QComboBox()
                 labels = catalog.STUDIO_VOICE_PROFILE_LABELS if p.name == "micProfile" else {}
                 for e in p.enum:
-                    cb.addItem(labels.get(e, (str(e).capitalize(),))[0], e)
+                    cb.addItem(tr(labels.get(e, (str(e).capitalize(),))[0]), e)
                     if e in labels:
-                        cb.setItemData(cb.count() - 1, labels[e][1], Qt.ToolTipRole)
+                        cb.setItemData(cb.count() - 1, tr(labels[e][1]), Qt.ToolTipRole)
                 cb.setCurrentIndex(max(0, list(p.enum).index(v) if v in p.enum else 0))
                 cb.currentIndexChanged.connect(lambda i, n=p.name, c=cb: self.emit_param(n, c.itemData(i)))
                 self.editors[p.name] = lambda val, c=cb: c.setCurrentIndex(max(0, c.findData(val)))
@@ -333,7 +334,7 @@ class EffectCard(QFrame):
             hl = QHBoxLayout(row)
             hl.setContentsMargins(0, 0, 0, 0)
             t = label(p.label or p.name, "Muted")
-            t.setToolTip(p.description)
+            t.setToolTip(tr(p.description))
             hl.addWidget(t)
             hl.addStretch(1)
             sw = ToggleSwitch(accent=self.c["accent"], track=self.c["track"])
@@ -343,7 +344,7 @@ class EffectCard(QFrame):
             hl.addWidget(sw)
             return row
         if p.type == "string" and p.name in ("environmentPath",):
-            return FilePickRow(p.label or p.name, str(v or ""), "HDRI / image (*.hdr *.exr *.png *.jpg *.jpeg)",
+            return FilePickRow(tr(p.label or p.name), str(v or ""), tr("HDRI / image") + " (*.hdr *.exr *.png *.jpg *.jpeg)",
                                lambda path, n=p.name: self.emit_param(n, path), optional=True)
         return None
 
@@ -369,12 +370,12 @@ class FilePickRow(QWidget):
         self.filt = filt
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.chk = QCheckBox(title if optional else "")
+        self.chk = QCheckBox(tr(title) if optional else "")
         self.chk.setChecked(bool(path))
         self.chk.setVisible(optional)
-        self.name = label(os.path.basename(path) if path else "None", "Faint")
+        self.name = label(os.path.basename(path) if path else tr("None"), "Faint")
         self.name.setMinimumWidth(60)
-        b = QPushButton("Browse…")
+        b = QPushButton(tr("Browse…"))
         b.clicked.connect(self._browse)
         if not optional:
             lay.addWidget(label(title, "Muted"))
@@ -386,7 +387,7 @@ class FilePickRow(QWidget):
 
     def _toggled(self, on: bool):
         if not on:
-            self.name.setText("None")
+            self.name.setText(tr("None"))
             self.on_pick("")
         elif not self._path:
             self._browse()
@@ -394,7 +395,7 @@ class FilePickRow(QWidget):
             self.on_pick(self._path)
 
     def _browse(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Select file", "", self.filt)
+        p, _ = QFileDialog.getOpenFileName(self, tr("Select file"), "", self.filt)
         if p:
             self._path = p
             self.name.setText(os.path.basename(p))
@@ -445,7 +446,7 @@ class BackgroundPicker(QWidget):
         add = QToolButton()
         add.setFixedSize(78, 46)
         add.setIcon(icons.icon("plus", self.c["text2"], 18))
-        add.setToolTip("Add image or video")
+        add.setToolTip(tr("Add image or video"))
         add.setStyleSheet(f"QToolButton{{border:1px dashed {self.c['text3']};border-radius:6px;background:transparent}}")
         add.clicked.connect(self._add)
         n = len(items)
@@ -458,8 +459,8 @@ class BackgroundPicker(QWidget):
         self.picked.emit(path)
 
     def _add(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Add background", "",
-                                           "Images and videos (*.png *.jpg *.jpeg *.bmp *.webp *.mp4 *.mov *.mkv)")
+        p, _ = QFileDialog.getOpenFileName(self, tr("Add background"), "",
+                                           tr("Images and videos") + " (*.png *.jpg *.jpeg *.bmp *.webp *.mp4 *.mov *.mkv)")
         if p:
             self.added.emit(p)
             self._pick(p)
@@ -506,7 +507,7 @@ class PreviewWidget(QWidget):
         self.setMinimumSize(320, 180)
         self._img: Optional[QImage] = None
         self.mirror = True
-        self.placeholder = "Starting camera…"
+        self.placeholder = N_("Starting camera…")
         self._checker = None
 
     def set_image(self, img: QImage):
@@ -537,7 +538,7 @@ class PreviewWidget(QWidget):
         p.fillRect(self.rect(), QColor("#000000"))
         if self._img is None:
             p.setPen(QColor("#8a8f9c"))
-            p.drawText(self.rect(), Qt.AlignCenter, self.placeholder)
+            p.drawText(self.rect(), Qt.AlignCenter, tr(self.placeholder))
             return
         r = self.target_rect()
         if self._img.hasAlphaChannel():

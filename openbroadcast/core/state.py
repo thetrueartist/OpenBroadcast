@@ -17,7 +17,7 @@ log = get_logger("state")
 
 DEFAULT_SETTINGS = {
     "theme": "dark",  # dark | light | system
-    "language": "en",
+    "language": "system",
     "launch_on_startup": False,
     "close_to_tray": True,
     "start_minimized": False,

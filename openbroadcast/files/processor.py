@@ -21,6 +21,7 @@ import numpy as np
 from ..core import catalog
 from ..core.log import get_logger
 from ..core.paths import default_output_dir
+from ..i18n import tr
 
 log = get_logger("files")
 
@@ -398,13 +399,13 @@ class FileProcessor:
             st.suspend_live()
             for s in catalog.SECTIONS:
                 st.set_section_enabled(s, False)
-            self.engine.notify("File processing started. Audio/video effects paused.", "info",
+            self.engine.notify(tr("File processing started. Audio/video effects paused."), "info",
                                "filePage.processing.startedWithLiveEffectsStopped")
 
     def _restore_live(self) -> None:
         if self.engine is not None and self.engine.state.has_live_snapshot():
             self.engine.state.restore_live()
-            self.engine.notify("File processing completed. Audio/video effects resumed.", "info", "LIVE_RESUMED")
+            self.engine.notify(tr("File processing completed. Audio/video effects resumed."), "info", "LIVE_RESUMED")
 
     def _run(self) -> None:
         while not self._shutdown:

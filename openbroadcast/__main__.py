@@ -102,6 +102,8 @@ def main(argv=None) -> int:
     except Exception:  # noqa: BLE001
         pass
     engine = Engine()
+    from . import i18n
+    i18n.load(engine.state.setting("language", "system"))
 
     if args.headless:
         engine.start()

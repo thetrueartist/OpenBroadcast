@@ -282,12 +282,13 @@ def would_self_loop(mic_in: Optional[AudioDevice], virtual_out: Optional[AudioDe
 
 
 def setup_instructions() -> str:
+    from ..i18n import tr
     if sys.platform == "win32":
-        return ("Install VB-Audio Virtual Cable (free) for the virtual microphone. For speaker effects "
-                "install a second cable (VB-Audio Cable A+B, Hi-Fi Cable or VoiceMeeter). In your chat/"
-                f"stream app select 'CABLE Output' as the microphone. {APP_NAME} writes the processed "
-                "microphone into 'CABLE Input'.")
+        return tr("Install VB-Audio Virtual Cable (free) for the virtual microphone. For speaker effects install "
+                  "a second cable (VB-Audio Cable A+B, Hi-Fi Cable or VoiceMeeter). In your chat/stream app select "
+                  "'CABLE Output' as the microphone. {app} writes the processed microphone into 'CABLE Input'.",
+                  app=APP_NAME)
     if sys.platform.startswith("linux"):
-        return (f"{APP_NAME} creates 'Microphone ({APP_NAME})' and 'Speakers ({APP_NAME})' through "
-                "PipeWire/PulseAudio automatically (pactl).")
-    return "Install BlackHole (2ch) to get a virtual microphone."
+        return tr("{app} creates 'Microphone ({app})' and 'Speakers ({app})' through PipeWire/PulseAudio "
+                  "automatically (pactl).", app=APP_NAME)
+    return tr("Install BlackHole (2ch) to get a virtual microphone.")

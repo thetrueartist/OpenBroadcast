@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QListWi
 
 from ..core import backgrounds, catalog
 from ..files.processor import SUPPORTED_EXT, FileError, FileProcessor
+from ..i18n import tr
 from . import icons
 from .widgets import BackgroundPicker, EffectCard, hline, label
 
@@ -48,10 +49,10 @@ class JobRow(QFrame):
         col.setSpacing(4)
         self.name = label(os.path.basename(job["sourcePath"]), "H3")
         col.addWidget(self.name)
-        fx = ", ".join(catalog.BY_ID[e].label for e in job["effects"])
+        fx = ", ".join(tr(catalog.BY_ID[e].label) for e in job["effects"])
         skipped = job.get("skippedEffects") or []
         if skipped:
-            fx += "   (skipped: " + ", ".join(catalog.BY_ID[e].label for e in skipped) + ")"
+            fx += "   (" + tr("skipped") + ": " + ", ".join(tr(catalog.BY_ID[e].label) for e in skipped) + ")"
         self.fx = label(fx, "Faint", wrap=True)
         col.addWidget(self.fx)
         self.bar = QProgressBar()
@@ -74,7 +75,7 @@ class JobRow(QFrame):
         b = QToolButton()
         b.setIcon(icons.icon(ic, self.c["text2"], 16))
         b.setIconSize(QSize(16, 16))
-        b.setToolTip(tip)
+        b.setToolTip(tr(tip))
         b.setAutoRaise(True)
         b.clicked.connect(fn)
         self.btns.addWidget(b)
@@ -83,7 +84,7 @@ class JobRow(QFrame):
     def update_job(self, job: dict):
         st = job["status"]
         self.bar.setValue(int(job.get("progress", 0) * 1000))
-        txt = STATUS_TEXT.get(st, st)
+        txt = tr(STATUS_TEXT.get(st, st))
         if st == "in_progress":
             txt += f" · {job.get('progress', 0) * 100:.0f}%"
         if st == "completed":
@@ -127,8 +128,8 @@ class FilesPage(QWidget):
         left = QVBoxLayout()
         left.setSpacing(10)
         left.addWidget(label("Files", "H1"))
-        left.addWidget(label("Apply effects to recordings. Supported: " + ", ".join(sorted(SUPPORTED_EXT)), "Muted",
-                             wrap=True))
+        left.addWidget(label(tr("Apply effects to recordings. Supported: {formats}",
+                                formats=", ".join(sorted(SUPPORTED_EXT))), "Muted", wrap=True))
         drop = QFrame()
         drop.setObjectName("Card")
         drop.setMinimumHeight(120)
@@ -141,9 +142,9 @@ class FilesPage(QWidget):
         dl.addWidget(label("Drop media to import", "H3"), 0, Qt.AlignCenter)
         br = QHBoxLayout()
         br.setAlignment(Qt.AlignCenter)
-        b1 = QPushButton("Add files")
+        b1 = QPushButton(tr("Add files"))
         b1.clicked.connect(self._add_files)
-        b2 = QPushButton("Add folder")
+        b2 = QPushButton(tr("Add folder"))
         b2.clicked.connect(self._add_folder)
         br.addWidget(b1)
         br.addWidget(b2)
@@ -152,7 +153,7 @@ class FilesPage(QWidget):
         self.input_list = QListWidget()
         self.input_list.setMaximumHeight(110)
         left.addWidget(self.input_list)
-        self.clear_in = QPushButton("Clear input files")
+        self.clear_in = QPushButton(tr("Clear input files"))
         self.clear_in.setObjectName("Ghost")
         self.clear_in.clicked.connect(self._clear_inputs)
         left.addWidget(self.clear_in, 0, Qt.AlignLeft)
@@ -191,11 +192,11 @@ class FilesPage(QWidget):
         self.out_label = label("", "Faint")
         self._set_out_label(str(FileProcessor.output_folder(engine)))
         out_row.addWidget(self.out_label, 1)
-        ch = QPushButton("Choose…")
+        ch = QPushButton(tr("Choose…"))
         ch.clicked.connect(self._choose_out)
         out_row.addWidget(ch)
         left.addLayout(out_row)
-        self.process_btn = QPushButton("Process")
+        self.process_btn = QPushButton(tr("Process"))
         self.process_btn.setObjectName("Primary")
         self.process_btn.clicked.connect(self._process)
         left.addWidget(self.process_btn)
@@ -213,10 +214,10 @@ class FilesPage(QWidget):
         head = QHBoxLayout()
         head.addWidget(label("Output files", "H2"))
         head.addStretch(1)
-        self.pause_btn = QPushButton("Pause queue")
+        self.pause_btn = QPushButton(tr("Pause queue"))
         self.pause_btn.clicked.connect(self._pause_toggle)
         head.addWidget(self.pause_btn)
-        clr = QPushButton("Clear finished")
+        clr = QPushButton(tr("Clear finished"))
         clr.clicked.connect(self._clear_finished)
         head.addWidget(clr)
         rl.addLayout(head)
@@ -258,10 +259,10 @@ class FilesPage(QWidget):
                     self._add_path(str(f))
             return
         if p.suffix.lower() not in SUPPORTED_EXT:
-            self.msg.setText(f"Unsupported file extension {p.suffix}")
+            self.msg.setText(tr("Unsupported file extension {ext}", ext=p.suffix))
             return
         if str(p) in self.inputs:
-            self.msg.setText("The file has already been added.")
+            self.msg.setText(tr("The file has already been added."))
             return
         self.inputs.append(str(p))
         self.input_list.addItem(p.name)
@@ -269,12 +270,12 @@ class FilesPage(QWidget):
 
     def _add_files(self):
         exts = " ".join(f"*{e}" for e in sorted(SUPPORTED_EXT))
-        files, _ = QFileDialog.getOpenFileNames(self, "Select media files", "", f"Media ({exts})")
+        files, _ = QFileDialog.getOpenFileNames(self, tr("Select media files"), "", tr("Media") + f" ({exts})")
         for f in files:
             self._add_path(f)
 
     def _add_folder(self):
-        d = QFileDialog.getExistingDirectory(self, "Select a folder")
+        d = QFileDialog.getExistingDirectory(self, tr("Select a folder"))
         if d:
             self._add_path(d)
 
@@ -295,7 +296,7 @@ class FilesPage(QWidget):
         self.out_label.setText(fm.elidedText(path, Qt.ElideMiddle, 230))
 
     def _choose_out(self):
-        d = QFileDialog.getExistingDirectory(self, "Select output folder", self.out_label.toolTip())
+        d = QFileDialog.getExistingDirectory(self, tr("Select output folder"), self.out_label.toolTip())
         if d:
             self.engine.state.update_settings(output_folder=d)
             self._set_out_label(d)
@@ -321,10 +322,10 @@ class FilesPage(QWidget):
         effects = [{"effectId": e, "params": {k: v for k, v in s.items() if k != "enabled"}}
                    for e, s in self.fx_state.items() if s.get("enabled")]
         if not self.inputs:
-            self.msg.setText("Add one or more files first.")
+            self.msg.setText(tr("Add one or more files first."))
             return
         if not effects:
-            self.msg.setText("Select audio and video effects for these files.")
+            self.msg.setText(tr("Select audio and video effects for these files."))
             return
         batch = None
         errors = []
@@ -339,7 +340,7 @@ class FilesPage(QWidget):
         for p in self.inputs:
             self.input_list.addItem(os.path.basename(p))
         self._inputs_visible()
-        self.msg.setText("\n".join(errors) if errors else "Added to the processing queue.")
+        self.msg.setText("\n".join(errors) if errors else tr("Added to the processing queue."))
         self._refresh()
 
     # --------------------------------------------------------------- jobs
@@ -375,7 +376,7 @@ class FilesPage(QWidget):
                 self.jobs_list.setItemWidget(item, row)
                 self.rows[j.id] = (item, row)
         self.empty.setVisible(not self.rows)
-        self.pause_btn.setText("Resume queue" if self.fp.paused else "Pause queue")
+        self.pause_btn.setText(tr("Resume queue") if self.fp.paused else tr("Pause queue"))
 
     def _on_event(self, topic, payload):
         if topic.startswith("files:"):

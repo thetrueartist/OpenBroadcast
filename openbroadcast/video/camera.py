@@ -18,6 +18,7 @@ import numpy as np
 
 from ..branding import APP_NAME
 from ..core.log import get_logger
+from ..i18n import N_
 
 log = get_logger("video.camera")
 
@@ -177,7 +178,7 @@ class CameraCapture:
         self._file = info.index < 0 and bool(info.path)
         cap = cv2.VideoCapture(info.path) if self._file else cv2.VideoCapture(info.index, info.backend)
         if not cap.isOpened():
-            self.error = "Selected camera already in use or unavailable"
+            self.error = N_("Selected camera already in use or unavailable")
             log.warning("Cannot open camera %s", info.name)
             return False
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -191,8 +192,8 @@ class CameraCapture:
         ok, frame = cap.read()
         if not ok or frame is None:
             cap.release()
-            self.error = ("Another application is currently using this camera. To use it here, first stop "
-                          "using it in the other application, and then click \"Retry\".")
+            self.error = N_("Another application is currently using this camera. To use it here, first stop "
+                            "using it in the other application, and then click \"Retry\".")
             return False
         self.width = frame.shape[1]
         self.height = frame.shape[0]
@@ -220,7 +221,7 @@ class CameraCapture:
                     continue
                 time.sleep(max(0.0, 1.0 / max(self.fps, 1.0) - 0.002))
             if not ok or frame is None:
-                self.error = "Camera stopped delivering frames"
+                self.error = N_("Camera stopped delivering frames")
                 time.sleep(0.05)
                 continue
             if stop.is_set():
@@ -308,7 +309,7 @@ class FileSource:
                           cv2.CAP_ANY, self.path, [])
 
 
-def placeholder_frame(w: int, h: int, text: str = "Camera output unavailable") -> np.ndarray:
+def placeholder_frame(w: int, h: int, text: str = N_("Camera output unavailable")) -> np.ndarray:
     img = np.zeros((h, w, 3), np.uint8)
     img[:] = (38, 32, 30)
     scale = max(0.6, w / 1280)

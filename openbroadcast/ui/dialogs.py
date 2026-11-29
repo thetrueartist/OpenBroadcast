@@ -11,8 +11,9 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from ..branding import APP_NAME
+from ..branding import APP_NAME, VIRTUAL_CAMERA_NAME
 from ..core import catalog, models
+from ..i18n import tr
 from . import icons
 from .widgets import ToggleSwitch, hline, label
 
@@ -73,24 +74,24 @@ class MicTestDialog(QDialog):
         super().__init__(parent)
         self.engine = engine
         self.c = colors
-        self.setWindowTitle("Test your microphone")
+        self.setWindowTitle(tr("Test your microphone"))
         self.setMinimumWidth(460)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 20)
         lay.setSpacing(12)
         lay.addWidget(label("Test your microphone", "H2"))
-        lay.addWidget(label(f"Record a sample to test how {APP_NAME} improves recorded audio. Speak normally, "
-                            "then play it back with and without effects.", "Muted", wrap=True))
+        lay.addWidget(label(tr("Record a sample to test how {app} improves recorded audio. Speak normally, "
+                               "then play it back with and without effects.", app=APP_NAME), "Muted", wrap=True))
         self.time = label("00:00 / 00:30", "Faint")
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
         row = QHBoxLayout()
-        self.rec = QPushButton("  Record")
+        self.rec = QPushButton("  " + tr("Record"))
         self.rec.setObjectName("Primary")
         self.rec.setIcon(icons.icon("record", "#ffffff", 14))
         self.rec.clicked.connect(self._toggle_record)
-        self.play = QPushButton("  Play")
+        self.play = QPushButton("  " + tr("Play"))
         self.play.setIcon(icons.icon("play", colors["text"], 14))
         self.play.setEnabled(False)
         self.play.clicked.connect(self._toggle_play)
@@ -109,12 +110,12 @@ class MicTestDialog(QDialog):
         lay.addWidget(self.active_fx)
         lay.addWidget(hline())
         bottom = QHBoxLayout()
-        self.save = QPushButton("Save recorded audio samples")
+        self.save = QPushButton(tr("Save recorded audio samples"))
         self.save.setEnabled(False)
         self.save.clicked.connect(self._save)
         bottom.addWidget(self.save)
         bottom.addStretch(1)
-        close = QPushButton("Close")
+        close = QPushButton(tr("Close"))
         close.clicked.connect(self.close)
         bottom.addWidget(close)
         lay.addLayout(bottom)
@@ -128,12 +129,13 @@ class MicTestDialog(QDialog):
         route = engine.mic_route
         if route is None or not route.running:
             self.rec.setEnabled(False)
-            self.active_fx.setText("Unable to load microphone for testing audio.")
+            self.active_fx.setText(tr("Unable to load microphone for testing audio."))
         else:
             route.taps.append(self.recorder.tap)
             ids = route.chain.active_ids
-            self.active_fx.setText("Active effects: " + (", ".join(catalog.BY_ID[i].label for i in ids)
-                                                         if ids else "none — turn on a microphone effect"))
+            self.active_fx.setText(tr("Active effects: {effects}", effects=(
+                ", ".join(tr(catalog.BY_ID[i].label) for i in ids) if ids
+                else tr("none — turn on a microphone effect"))))
 
     def _toggle_record(self):
         if self.recorder.active:
@@ -142,13 +144,13 @@ class MicTestDialog(QDialog):
             if self.ab:
                 self.ab.stop()
             self.recorder.start()
-            self.rec.setText("  Stop recording")
+            self.rec.setText("  " + tr("Stop recording"))
             self.rec.setIcon(icons.icon("stop", "#ffffff", 14))
             self.play.setEnabled(False)
 
     def _stop_record(self):
         self.raw, self.proc = self.recorder.stop()
-        self.rec.setText("  Record again")
+        self.rec.setText("  " + tr("Record again"))
         self.rec.setIcon(icons.icon("record", "#ffffff", 14))
         lat = self.engine.mic_route.chain.latency if self.engine.mic_route else 0
         proc = np.concatenate([self.proc[lat:], np.zeros(lat, np.float32)]) if lat < len(self.proc) else self.proc
@@ -168,7 +170,7 @@ class MicTestDialog(QDialog):
             try:
                 self.ab.play(0)
             except Exception as e:  # noqa: BLE001
-                self.active_fx.setText(f"Playback failed: {e}")
+                self.active_fx.setText(tr("Playback failed: {error}", error=e))
 
     def _tick(self):
         if self.recorder.active:
@@ -183,19 +185,19 @@ class MicTestDialog(QDialog):
             self.bar.setValue(int(1000 * p / self.ab.length))
             self.time.setText(f"00:{int(p / 48000):02d} / 00:{int(self.ab.length / 48000):02d}")
             playing = self.ab.player.playing
-            self.play.setText("  Stop" if playing else "  Play")
+            self.play.setText("  " + (tr("Stop") if playing else tr("Play")))
             self.play.setIcon(icons.icon("stop" if playing else "play", self.c["text"], 14))
 
     def _save(self):
         import soundfile as sf
-        folder = QFileDialog.getExistingDirectory(self, "Save recorded audio samples",
+        folder = QFileDialog.getExistingDirectory(self, tr("Save recorded audio samples"),
                                                   str(self.engine.recordings_path()))
         if not folder:
             return
         stamp = time.strftime("%Y-%m-%d_%H_%M_%S")
         sf.write(os.path.join(folder, f"mic_test_{stamp}_original.wav"), self.raw, 48000)
         sf.write(os.path.join(folder, f"mic_test_{stamp}_processed.wav"), self.proc, 48000)
-        self.engine.notify(f"Saved audio samples to {folder}", "info")
+        self.engine.notify(tr("Saved audio samples to {folder}", folder=folder), "info")
 
     def closeEvent(self, e):  # noqa: N802
         if self.engine.mic_route and self.recorder.tap in self.engine.mic_route.taps:
@@ -213,20 +215,21 @@ class SpeakerTestDialog(QDialog):
         from ..audio.samples import SCENES
         self.engine = engine
         self.c = colors
-        self.setWindowTitle("Test your speakers")
+        self.setWindowTitle(tr("Test your speakers"))
         self.setMinimumWidth(460)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 20)
         lay.setSpacing(12)
         lay.addWidget(label("Test your speakers", "H2"))
-        lay.addWidget(label(f"Play samples to hear how {APP_NAME} improves audio quality of what you hear.",
-                            "Muted", wrap=True))
+        lay.addWidget(label(tr("Play samples to hear how {app} improves audio quality of what you hear.",
+                               app=APP_NAME), "Muted", wrap=True))
         row = QHBoxLayout()
         self.scene = QComboBox()
-        self.scene.addItems(SCENES)
+        self.scenes = list(SCENES)
+        self.scene.addItems([tr(x) for x in SCENES])
         self.scene.currentIndexChanged.connect(self._prepare)
         row.addWidget(self.scene, 1)
-        self.play = QPushButton("  Play")
+        self.play = QPushButton("  " + tr("Play"))
         self.play.setObjectName("Primary")
         self.play.setIcon(icons.icon("play", "#ffffff", 14))
         self.play.clicked.connect(self._toggle)
@@ -246,7 +249,7 @@ class SpeakerTestDialog(QDialog):
         lay.addWidget(self.bar)
         self.info = label("", "Faint", wrap=True)
         lay.addWidget(self.info)
-        close = QPushButton("Close")
+        close = QPushButton(tr("Close"))
         close.clicked.connect(self.close)
         lay.addWidget(close, 0, Qt.AlignRight)
         self.ab = _ABPlayer(_speaker_device(engine))
@@ -261,14 +264,14 @@ class SpeakerTestDialog(QDialog):
         from ..audio.samples import make_scene
         self.ab.stop()
         self.play.setEnabled(False)
-        name = self.scene.currentText()
+        name = self.scenes[max(0, self.scene.currentIndex())]
         enabled = self.engine.state.enabled_effects(catalog.SPEAKER)
         if not enabled:
             enabled = {"speaker_noise_removal": {"strength": 1.0}, "speaker_echo_removal": {"strength": 0.8}}
-            note = "No speaker effect is on, previewing with Noise removal + Room echo removal."
+            note = tr("No speaker effect is on, previewing with Noise removal + Room echo removal.")
         else:
-            note = "Previewing with: " + ", ".join(catalog.BY_ID[e].label for e in enabled)
-        self.info.setText("Preparing sample…")
+            note = tr("Previewing with: {effects}", effects=", ".join(tr(catalog.BY_ID[e].label) for e in enabled))
+        self.info.setText(tr("Preparing sample…"))
 
         def work():
             raw = make_scene(name)
@@ -290,13 +293,13 @@ class SpeakerTestDialog(QDialog):
             try:
                 self.ab.play(0)
             except Exception as e:  # noqa: BLE001
-                self.info.setText(f"Playback failed: {e}")
+                self.info.setText(tr("Playback failed: {error}", error=e))
 
     def _tick(self):
         if self.ab.length:
             self.bar.setValue(int(1000 * self.ab.pos / self.ab.length))
         playing = self.ab.player.playing
-        self.play.setText("  Stop" if playing else "  Play")
+        self.play.setText("  " + (tr("Stop") if playing else tr("Play")))
         self.play.setIcon(icons.icon("stop" if playing else "play", "#ffffff", 14))
 
     def closeEvent(self, e):  # noqa: N802
@@ -308,31 +311,31 @@ class WalkthroughDialog(QDialog):
     def __init__(self, engine, colors, parent=None):
         super().__init__(parent)
         self.engine = engine
-        self.setWindowTitle(f"Welcome to {APP_NAME}")
+        self.setWindowTitle(tr("Welcome to {app}", app=APP_NAME))
         self.setMinimumSize(560, 380)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(26, 24, 26, 20)
         self.stack = QStackedWidget()
         win = sys.platform == "win32"
         pages = [
-            ("Welcome", f"{APP_NAME} upgrades your camera, microphone and speakers with AI effects — noise "
-                        "removal, room echo removal, studio voice, virtual backgrounds, eye contact, auto frame, "
-                        "virtual key light and more. Effects run on your AMD Radeon GPU through DirectML "
-                        "(Windows) or ROCm (Linux), and fall back to the CPU anywhere else."),
+            ("Welcome", tr("{app} upgrades your camera, microphone and speakers with AI effects — noise "
+                           "removal, room echo removal, studio voice, virtual backgrounds, eye contact, auto frame, "
+                           "virtual key light and more. Effects run on your AMD Radeon GPU through DirectML "
+                           "(Windows) or ROCm (Linux), and fall back to the CPU anywhere else.", app=APP_NAME)),
             ("1. Pick your devices", "Open the Camera, Microphone and Speakers tabs on the Live page and choose "
                                      "your real devices. Turn on the effects you like and adjust their strength."),
             ("2. Use it in your apps",
-             ("In Discord, Zoom, Teams, OBS or your browser, select:\n\n"
-              "  • Camera: OBS Virtual Camera (or your Unity Capture device)\n"
-              "  • Microphone: CABLE Output (VB-Audio Virtual Cable)\n"
-              "  • Speakers: CABLE-B Input / Voicemeeter Input (for speaker effects)\n\n"
-              "Virtual camera: install OBS Studio once (its virtual camera driver is used).\n"
-              "Virtual microphone: install VB-Audio Virtual Cable (free).")
+             tr("In Discord, Zoom, Teams, OBS or your browser, select:\n\n"
+                "  • Camera: {camera} (or OBS Virtual Camera)\n"
+                "  • Microphone: CABLE Output (VB-Audio Virtual Cable)\n"
+                "  • Speakers: CABLE-B Input / Voicemeeter Input (for speaker effects)\n\n"
+                "Virtual camera: installed with the app, or install OBS Studio once.\n"
+                "Virtual microphone: install VB-Audio Virtual Cable (free).", camera=VIRTUAL_CAMERA_NAME)
              if win else
-             (f"In your apps select:\n\n  • Camera: Camera ({APP_NAME}) — load v4l2loopback once:\n"
-              f"      sudo modprobe v4l2loopback devices=1 card_label=\"Camera ({APP_NAME})\" exclusive_caps=1\n"
-              f"  • Microphone: Microphone-({APP_NAME})\n  • Speakers: Speakers-({APP_NAME})\n\n"
-              "The audio devices are created automatically through PipeWire/PulseAudio.")),
+             tr("In your apps select:\n\n  • Camera: Camera ({app}) — load v4l2loopback once:\n"
+                "      sudo modprobe v4l2loopback devices=1 card_label=\"Camera ({app})\" exclusive_caps=1\n"
+                "  • Microphone: Microphone-({app})\n  • Speakers: Speakers-({app})\n\n"
+                "The audio devices are created automatically through PipeWire/PulseAudio.", app=APP_NAME)),
             ("3. AI agents & files", "Process recordings on the Files page. AI agents (Claude, Copilot, …) can "
                                      "control effects through the built-in MCP server — see Settings › AI Agent "
                                      "resources."),
@@ -355,9 +358,9 @@ class WalkthroughDialog(QDialog):
         self.dots = label("", "Faint")
         row.addWidget(self.dots)
         row.addStretch(1)
-        self.back = QPushButton("Back")
+        self.back = QPushButton(tr("Back"))
         self.back.clicked.connect(lambda: self._go(-1))
-        self.next = QPushButton("Next")
+        self.next = QPushButton(tr("Next"))
         self.next.setObjectName("Primary")
         self.next.clicked.connect(lambda: self._go(1))
         row.addWidget(self.back)
@@ -374,7 +377,7 @@ class WalkthroughDialog(QDialog):
         i = max(0, i)
         self.stack.setCurrentIndex(i)
         self.back.setEnabled(i > 0)
-        self.next.setText("Get started" if i == self.stack.count() - 1 else "Next")
+        self.next.setText(tr("Get started") if i == self.stack.count() - 1 else tr("Next"))
         self.dots.setText("  ".join("●" if k == i else "○" for k in range(self.stack.count())))
 
 
@@ -384,7 +387,7 @@ class ModelsDialog(QDialog):
 
     def __init__(self, colors, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("AI models")
+        self.setWindowTitle(tr("AI models"))
         self.setMinimumWidth(620)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 20)
@@ -397,14 +400,15 @@ class ModelsDialog(QDialog):
             spec = models.MODELS[st.key]
             row = QHBoxLayout()
             col = QVBoxLayout()
-            col.addWidget(label(f"{spec.purpose}", "H3"))
+            col.addWidget(label(spec.purpose, "H3"))
             col.addWidget(label(f"{spec.filename} · {spec.size / 1e6:.1f} MB · {spec.license}", "Faint", wrap=True))
             row.addLayout(col, 1)
             bar = QProgressBar()
             bar.setFixedWidth(120)
             bar.setRange(0, 100)
             bar.setValue(100 if st.available else 0)
-            stat = label("Ready" if st.available else ("Optional" if spec.optional else "Not downloaded"), "Faint")
+            stat = label(tr("Ready") if st.available else (tr("Optional") if spec.optional else tr("Not downloaded")),
+                         "Faint")
             stat.setFixedWidth(100)
             row.addWidget(bar)
             row.addWidget(stat)
@@ -412,10 +416,10 @@ class ModelsDialog(QDialog):
             self.rows[st.key] = (bar, stat)
         btns = QHBoxLayout()
         btns.addStretch(1)
-        self.dl = QPushButton("Download all")
+        self.dl = QPushButton(tr("Download all"))
         self.dl.setObjectName("Primary")
         self.dl.clicked.connect(self._download)
-        close = QPushButton("Close")
+        close = QPushButton(tr("Close"))
         close.clicked.connect(self.close)
         btns.addWidget(self.dl)
         btns.addWidget(close)
@@ -435,11 +439,11 @@ class ModelsDialog(QDialog):
     def _on_progress(self, key, done, total):
         bar, stat = self.rows[key]
         bar.setValue(int(100 * done / max(total, 1)))
-        stat.setText("Downloading…")
+        stat.setText(tr("Downloading…"))
 
     def _on_done(self, key, ok):
         bar, stat = self.rows[key]
         bar.setValue(100 if ok else 0)
-        stat.setText("Ready" if ok else "Failed")
-        if all(s.text() in ("Ready", "Failed") for _, s in self.rows.values()):
+        stat.setText(tr("Ready") if ok else tr("Failed"))
+        if all(s.text() in (tr("Ready"), tr("Failed")) for _, s in self.rows.values()):
             self.dl.setEnabled(True)

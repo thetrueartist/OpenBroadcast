@@ -7,6 +7,7 @@ import threading
 from typing import Callable, Optional
 
 from ..core.log import get_logger
+from ..i18n import N_
 
 log = get_logger("hotkeys")
 
@@ -32,13 +33,13 @@ def validate(seq: str) -> Optional[str]:
     parts = s.split("+")
     keys = [p for p in parts if p not in MODS]
     if not any(p in MODS for p in parts):
-        return "Shortcut must include at least one modifier key (CTRL, ALT, SHIFT, or WIN)."
+        return N_("Shortcut must include at least one modifier key (CTRL, ALT, SHIFT, or WIN).")
     if not keys:
-        return "A shortcut must include a non-modifier key. Add a letter, digit, symbol or function key."
+        return N_("A shortcut must include a non-modifier key. Add a letter, digit, symbol or function key.")
     if len(keys) > 1:
-        return "Multiple alphanumeric keys cannot be used for a shortcut."
+        return N_("Multiple alphanumeric keys cannot be used for a shortcut.")
     if s in COMMON_RESERVED:
-        return "Avoid common shortcuts (like Ctrl + C) as they will override system actions."
+        return N_("Avoid common shortcuts (like Ctrl + C) as they will override system actions.")
     if _vk(keys[0]) is None:
         return f"Unsupported key '{keys[0]}'."
     return None

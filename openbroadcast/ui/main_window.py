@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainW
 from ..branding import APP_NAME
 from ..core import catalog
 from ..platform.hotkeys import GlobalHotkeys
+from ..i18n import tr
 from . import icons, theme
 from .bridge import EngineBridge
 from .dialogs import MicTestDialog, ModelsDialog, SpeakerTestDialog, WalkthroughDialog
@@ -53,7 +54,7 @@ class MainWindow(QMainWindow):
         hl.setSpacing(0)
         nav = QFrame()
         nav.setObjectName("NavRail")
-        nav.setFixedWidth(84)
+        nav.setFixedWidth(100)
         nl = QVBoxLayout(nav)
         nl.setContentsMargins(10, 16, 10, 16)
         nl.setSpacing(6)
@@ -72,12 +73,12 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
             b = QToolButton()
             b.setObjectName("NavButton")
-            b.setText(text)
+            b.setText(tr(text))
             b.setCheckable(True)
             b.setIcon(icons.icon(ic, self.c["text2"], 22))
             b.setIconSize(QSize(22, 22))
             b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            b.setFixedSize(64, 58)
+            b.setFixedSize(84, 58)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, k=i: self.go(k))
             nl.addWidget(b, 0, Qt.AlignHCenter)
@@ -144,21 +145,21 @@ class MainWindow(QMainWindow):
         self.tray = QSystemTrayIcon(icons.app_icon(), self)
         self.tray.setToolTip(APP_NAME)
         menu = QMenu()
-        menu.addAction(f"Open {APP_NAME}", self.show_normal)
+        menu.addAction(tr("Open {app}", app=APP_NAME), self.show_normal)
         menu.addSeparator()
         self.tray_actions = {}
         for section, text in ((catalog.CAMERA, "Camera effects"), (catalog.MICROPHONE, "Microphone effects"),
                               (catalog.SPEAKER, "Speaker effects")):
-            a = QAction(text, menu)
+            a = QAction(tr(text), menu)
             a.setCheckable(True)
             a.setChecked(self.engine.state.section(section).get("enabled", True))
             a.toggled.connect(lambda on, s=section: self.engine.state.set_section_enabled(s, on))
             menu.addAction(a)
             self.tray_actions[section] = a
         menu.addSeparator()
-        menu.addAction("Save snapshot", self.engine.snapshot)
+        menu.addAction(tr("Save snapshot"), self.engine.snapshot)
         menu.addSeparator()
-        menu.addAction("Quit", self.quit)
+        menu.addAction(tr("Quit"), self.quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda r: self.show_normal() if r in (QSystemTrayIcon.Trigger,
                                                                           QSystemTrayIcon.DoubleClick) else None)
@@ -176,8 +177,8 @@ class MainWindow(QMainWindow):
             self.hide()
             if not getattr(self, "_tray_hint", False):
                 self._tray_hint = True
-                self.tray.showMessage(APP_NAME, "Effects keep running in the background. Right-click the tray "
-                                                "icon to quit.", QSystemTrayIcon.Information, 3000)
+                self.tray.showMessage(APP_NAME, tr("Effects keep running in the background. Right-click the tray "
+                                                "icon to quit."), QSystemTrayIcon.Information, 3000)
             return
         self.quit()
 
@@ -230,7 +231,8 @@ class MainWindow(QMainWindow):
                 a.setChecked(bool(payload))
                 a.blockSignals(False)
             if self.isHidden() and self.tray:
-                self.tray.showMessage(APP_NAME, f"{s.capitalize()} effects {'on' if payload else 'off'}",
+                names = {"camera": "Camera effects", "microphone": "Microphone effects", "speaker": "Speaker effects"}
+                self.tray.showMessage(APP_NAME, f"{tr(names.get(s, s))}: {tr('On') if payload else tr('Off')}",
                                       QSystemTrayIcon.Information, 1500)
 
     def _show_notice(self, n: dict):
