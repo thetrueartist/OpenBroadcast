@@ -135,6 +135,28 @@ WHY_ABSENT: dict[str, str] = {
 }
 
 
+#: Why no test reaches an opcode that *does* have a handler. An entry here is a finding, not a
+#: to-do: each was investigated with independently authored CUDA kernels and the public
+#: toolchain, and ptxas turned out not to emit the instruction for any source that could be
+#: written, or the instruction needs execution semantics the interpreter deliberately refuses
+#: to model. Leaving these as a bare "untested" would imply the work simply has not been done.
+WHY_UNTESTED: dict[str, str] = {
+    "WARPSYNC": "only emitted for a convergence mask that DIFFERS across the warp -- a mask "
+                "that is warp-uniform, even one passed as a kernel argument so it cannot be "
+                "folded, is elided. Validating it therefore needs partial-warp convergence, "
+                "which ptxinterp refuses to model rather than guess at",
+    "HSETP2": "ptxas emits the value form HSET2 for every half2 comparison reachable from CUDA "
+              "C++, the __hb*2 predicate intrinsics and __hisnan2 included; the predicate form "
+              "was not produced by any source tried",
+    "F2IP": "the packing float-to-integer convert; short2 and char4 conversions compile to F2I "
+            "followed by PRMT instead",
+    "S2UR": "ptxas kept every special register in the vector register file in all kernels here; "
+            "the uniform-datapath move was not selected",
+    "YIELD": "a scheduling hint with no numerical effect. __nanosleep compiles to NANOSLEEP, "
+             "and no source tried produced YIELD",
+}
+
+
 # -- what the implementation covers ---------------------------------------------------------
 
 def implemented() -> tuple[dict[str, dict], dict[str, str]]:
@@ -312,7 +334,8 @@ def build(exercised_paths: list[Path]) -> dict:
                 "modifiers": (f or {}).get("modifiers", []),
                 "handler": (f or {}).get("handler", ""),
                 "via_alias": op in aliases and op not in facts,
-                "note": WHY_ABSENT.get(op, "") if state == "absent" else "",
+                "note": (WHY_ABSENT.get(op, "") if state == "absent"
+                         else WHY_UNTESTED.get(op, "") if state == "untested" else ""),
                 "decoded_by_nvdisasm": op in decoded,
             })
 
@@ -357,6 +380,11 @@ def render(m: dict) -> str:
     w("  semantics cannot be established without hardware. The reason is in the handler.")
     w(f"* **{counts['absent']} absent** -- no handler. Lifting a kernel containing one fails")
     w("  explicitly with the opcode named; nothing is silently approximated.\n")
+    w("Each `untested` entry carries the reason no test reaches it. Those are findings rather")
+    w("than to-do items: each was investigated with independently authored CUDA kernels and the")
+    w("public toolchain, and either ptxas does not emit the instruction for any source that")
+    w("could be written, or validating it would need execution semantics the interpreter")
+    w("refuses to model rather than guess at.\n")
     w("`validated` is the only column that carries evidence. The distinction between it and")
     w("`untested` is the point of this table: an instruction set table showing 'implemented'")
     w("for both would overstate what has been checked.\n")

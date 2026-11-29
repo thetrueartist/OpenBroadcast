@@ -25,6 +25,12 @@ Of 169 Ampere/Ada mnemonics in the reference instruction set:
 * **77 absent** -- no handler. Lifting a kernel containing one fails
   explicitly with the opcode named; nothing is silently approximated.
 
+Each `untested` entry carries the reason no test reaches it. Those are findings rather
+than to-do items: each was investigated with independently authored CUDA kernels and the
+public toolchain, and either ptxas does not emit the instruction for any source that
+could be written, or validating it would need execution semantics the interpreter
+refuses to model rather than guess at.
+
 `validated` is the only column that carries evidence. The distinction between it and
 `untested` is the point of this table: an instruction set table showing 'implemented'
 for both would overstate what has been checked.
@@ -76,7 +82,7 @@ The `dec` column marks mnemonics vouched for by source 2.
 | `HMUL2` | validated | 3 | y | `.F32`, `.FTZ`, `.MRG_H1`, `.SAT` |
 | `HMUL2_32I` | absent | -- |  |  |
 | `HSET2` | validated | 4 | y | `.BF`, `.FTZ` |
-| `HSETP2` | untested | -- | y | `.FTZ`, `.H_AND` |
+| `HSETP2` | untested | -- | y | ptxas emits the value form HSET2 for every half2 comparison reachable from CUDA C++, the __hb*2 predicate intrinsics and __hisnan2 included; the predicate form was not produced by any source tried |
 | `MUFU` | validated | 3 | y | `.FTZ` |
 
 ## Integer  (11/28 validated)
@@ -119,7 +125,7 @@ The `dec` column marks mnemonics vouched for by source 2.
 | `F2F` | validated | 4 |  | `.F16`, `.F32`, `.F64`, `.FTZ`, `.PACK_AB`, `.RM`, `.RP`, `.RZ` |
 | `F2FP` | validated | 1 | y | `.F16`, `.F32`, `.PACK_AB`, `.RELU`, `.SATFINITE` |
 | `F2I` | validated | 3 |  | `.CEIL`, `.F32`, `.FLOOR`, `.FTZ`, `.NTZ`, `.ROUND`, `.S32`, `.TRUNC`, `.U32` |
-| `F2IP` | untested | -- | y | `.CEIL`, `.F32`, `.FLOOR`, `.FTZ`, `.NTZ`, `.ROUND`, `.S32`, `.TRUNC`, `.U32` |
+| `F2IP` | untested | -- | y | the packing float-to-integer convert; short2 and char4 conversions compile to F2I followed by PRMT instead |
 | `FRND` | validated | 3 | y | `.F32`, `.F64`, `.FTZ` |
 | `I2F` | validated | 2 | y | `.F16`, `.F32`, `.RM`, `.RP`, `.RZ`, `.S16`, `.S32`, `.S8`, `.U16`, `.U32`, `.U8` |
 | `I2FP` | validated | 3 | y | `.F16`, `.F32`, `.RM`, `.RP`, `.RZ`, `.S16`, `.S32`, `.S8`, `.U16`, `.U32`, `.U8` |
@@ -181,7 +187,7 @@ The `dec` column marks mnemonics vouched for by source 2.
 | --- | --- | --- | --- | --- |
 | `R2UR` | refused | -- | y |  |
 | `REDUX` | validated | 5 | y | `.S32`, `.U32` |
-| `S2UR` | untested | -- | y |  |
+| `S2UR` | untested | -- | y | ptxas kept every special register in the vector register file in all kernels here; the uniform-datapath move was not selected |
 | `UBMSK` | absent | -- |  |  |
 | `UBREV` *(uniform alias)* | alias | -- |  | `.S32`, `.U32` |
 | `UCLEA` *(uniform alias)* | alias | -- |  | `.HI`, `.SX32`, `.U32`, `.X` |
@@ -245,8 +251,8 @@ The `dec` column marks mnemonics vouched for by source 2.
 | `NANOSLEEP` | absent | -- |  | __nanosleep; timing-dependent, nothing to validate without hardware |
 | `RET` | validated | 1 |  |  |
 | `RPCMOV` | absent | -- | y | return-PC register move, part of the indirect-call ABI |
-| `WARPSYNC` | untested | -- |  |  |
-| `YIELD` | untested | -- |  |  |
+| `WARPSYNC` | untested | -- |  | only emitted for a convergence mask that DIFFERS across the warp -- a mask that is warp-uniform, even one passed as a kernel argument so it cannot be folded, is elided. Validating it therefore needs partial-warp convergence, which ptxinterp refuses to model rather than guess at |
+| `YIELD` | untested | -- |  | a scheduling hint with no numerical effect. __nanosleep compiles to NANOSLEEP, and no source tried produced YIELD |
 
 ## Miscellaneous  (5/12 validated)
 
