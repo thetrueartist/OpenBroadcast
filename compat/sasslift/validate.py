@@ -268,8 +268,19 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
     scalars = {s.name: s.value for s in spec.scalars()}
     if spec.oracle is not None:
         model = spec.oracle({b.name: inputs[b.name] for b in spec.buffers()}, scalars, spec.n)
-        model_ok, model_why = compare({k: v for k, v in model.items()},
-                                      {k: lift_out[k][:len(v)] for k, v in model.items()})
+        got = {k: lift_out[k][:len(v)] for k, v in model.items()}
+        # A model may declare that it does not define every element. The integer fuzzer uses
+        # this for elements whose reference value is reachable only through C++ signed
+        # overflow: that is undefined behaviour, nvcc is entitled to assume it cannot happen
+        # (and does -- deleting `abs` around a product, shifting one logically), so there is
+        # no single correct answer to compare against on those elements.
+        where = spec.extra.get("model_defined") or {}
+        if where:
+            skipped = sum(int((~m).sum()) for m in where.values())
+            rec["model_elements_undefined"] = skipped
+            model = {k: (v[where[k]] if k in where else v) for k, v in model.items()}
+            got = {k: (v[where[k]] if k in where else v) for k, v in got.items()}
+        model_ok, model_why = compare(model, got)
         rec["matches_model"] = model_ok
         if not model_ok:
             rec["status"] = "model_mismatch"

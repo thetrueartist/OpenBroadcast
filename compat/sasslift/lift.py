@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isa  # noqa: E402
 import sassir  # noqa: E402
 from ptxbuild import LiftError, PtxBuilder  # noqa: E402
-from sassir import Kernel  # noqa: E402
+from sassir import Kernel, Reg  # noqa: E402
 from toolchain import ParamLayout, Toolchain, kernel_params, shared_size  # noqa: E402
 
 PTX_VERSION = "8.5"
@@ -80,9 +80,78 @@ def _emit_params(b: PtxBuilder, kernel: str, layout: ParamLayout) -> list[str]:
     return decls + ["PARAMS_END"] + loads
 
 
+# -- hardware-dependent refinement detection ------------------------------------------------
+
+#: Single-precision opcodes that ptxas emits with a *directed* rounding mode only inside a
+#: correctly-rounded divide / sqrt / reciprocal expansion. Round-to-nearest is the default
+#: everywhere else, so an explicit .RM/.RP/.RZ here is the signature of such a sequence.
+_DIRECTED_FP = {"FFMA", "FADD", "FMUL", "F2F", "I2F", "F2I"}
+_DIRECTED_MODS = ("RM", "RP", "RZ")
+
+
+def hardware_dependent_refinement(kernel: Kernel) -> str:
+    """Detect a bit-exact refinement of a MUFU approximation, which cannot be lifted soundly.
+
+    MUFU is the hardware's approximation unit. Its PTX counterparts (`rcp.approx.f32` and
+    friends) are *defined* to be approximate, so lifting MUFU to them is the right mapping and
+    the last bits legitimately differ between devices.
+
+    ptxas also builds the correctly-rounded operations (`div.rn.f32`, `sqrt.rn.f32`,
+    `__frcp_rn`) on top of MUFU, by refining the estimate and then bracketing the result with
+    directed-rounding FFMAs to decide the final mantissa bit. That algorithm is only correct
+    for an estimate whose error is within NVIDIA's documented bound: hand it a different
+    device's approximation and it does not simply round differently, it returns a wrong answer.
+
+    So a MUFU result reaching a directed-rounding float instruction makes the whole sequence
+    hardware-dependent. This is a register taint analysis: seed the destinations of every MUFU,
+    propagate through any instruction that reads a tainted register, and iterate to a fixpoint.
+    Branches are ignored, which over-approximates the taint set -- the safe direction, since a
+    false positive refuses a kernel and a false negative would ship unverified numerics.
+
+    Returns a human-readable reason, or "" if the kernel is clear.
+    """
+    def regs(instr) -> list[int]:
+        return [o.num for o in instr.operands if isinstance(o, Reg)]
+
+    tainted: set[int] = set()
+    for _ in range(len(kernel.instrs) + 1):
+        before = len(tainted)
+        for instr in kernel.instrs:
+            srcs = regs(instr)
+            if not srcs:
+                continue
+            dst = srcs[0] if isinstance(instr.operands[0], Reg) else None
+            if instr.op == "MUFU":
+                if dst is not None:
+                    tainted.add(dst)
+                continue
+            # Reading a tainted register taints what this instruction defines. Operand 0 is
+            # counted as a source too, which only ever widens the set.
+            if dst is not None and any(r in tainted for r in srcs):
+                tainted.add(dst)
+        if len(tainted) == before:
+            break
+    if not tainted:
+        return ""
+    for instr in kernel.instrs:
+        if instr.op not in _DIRECTED_FP or not instr.mod(*_DIRECTED_MODS):
+            continue
+        if any(r in tainted for r in regs(instr)):
+            return (f"{instr.key} at 0x{instr.addr:x} rounds a value derived from MUFU with a "
+                    "directed rounding mode. That is ptxas's correctly-rounded divide / sqrt / "
+                    "reciprocal expansion, whose result depends on the exact bit pattern of "
+                    "MUFU's approximation tables -- a property of the hardware that cannot be "
+                    "modelled here. Refusing rather than emitting unverified numerics.")
+    return ""
+
+
 def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 shared_bytes: int = 0) -> LiftResult:
     res = LiftResult(kernel.name, instruction_count=len(kernel.instrs))
+    reason = hardware_dependent_refinement(kernel)
+    if reason:
+        res.error = reason
+        return res
     b = PtxBuilder(kernel.name, layout)
     uses_shared = any(ins.op in ("LDS", "STS", "ATOMS", "LDSM") for ins in kernel.instrs)
     if uses_shared:

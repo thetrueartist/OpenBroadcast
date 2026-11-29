@@ -710,3 +710,106 @@ def test_simulated_driver_is_never_mistaken_for_hardware():
     info = sim_driver.SimulatedCuda().device_info()
     assert "NOT a GPU" in info.name
     assert "simulated" in info.driver_library
+
+
+# -- undefined behaviour in the integer reference model --------------------------------------
+
+def test_signed_overflow_is_marked_undefined_not_compared():
+    """nvcc assumes signed overflow cannot happen, so the model must not claim those elements.
+
+    `abs(a * a)` compiles to a bare multiply with no IABS at all: the product "cannot" be
+    negative, so the abs is dead code. The wrapping answer this model computes is therefore not
+    the only correct compilation, and the fuzzer has to exclude those elements.
+    """
+    import numpy as np
+    import fuzz
+    tree = fuzz.Node("call", "abs", (fuzz.Node("bin", "*", (fuzz.Node("var", "a"),
+                                                            fuzz.Node("var", "a"))),))
+    env = {"a": np.array([3, 70000, -70000, 1], dtype=np.int32)}
+    ub = []
+    out = fuzz.eval_int(tree, env, signed=True, undefined=ub)
+    assert ub[0].tolist() == [False, True, True, False]
+    assert out[0] == 9 and out[3] == 1
+
+
+def test_unsigned_arithmetic_is_never_undefined():
+    """Wrapping is defined for unsigned types, so the mask must stay empty."""
+    import numpy as np
+    import fuzz
+    tree = fuzz.Node("bin", "*", (fuzz.Node("var", "a"), fuzz.Node("var", "a")))
+    ub = []
+    fuzz.eval_int(tree, {"a": np.array([70000, 4000000000], dtype=np.uint32)},
+                  signed=False, undefined=ub)
+    assert not ub[0].any()
+
+
+def test_select_only_inherits_undefined_behaviour_from_the_taken_branch():
+    """The untaken arm of a ternary is not evaluated, so its overflow must not taint the result."""
+    import numpy as np
+    import fuzz
+    a = fuzz.Node("var", "a")
+    overflow = fuzz.Node("bin", "*", (a, a))
+    tree = fuzz.Node("select", "<", (a, fuzz.Node("const", "", (), 0), overflow, a))
+    env = {"a": np.array([-70000, 70000], dtype=np.int32)}
+    ub = []
+    fuzz.eval_int(tree, env, signed=True, undefined=ub)
+    # a < 0 takes the overflowing arm; a > 0 takes the plain one.
+    assert ub[0].tolist() == [True, False]
+
+
+def test_unsigned_literals_carry_a_u_suffix():
+    """An unsuffixed literal is `int`, which would make min() compare as signed."""
+    import fuzz
+    tree = fuzz.Node("call", "min", (fuzz.Node("un", "~", (fuzz.Node("const", "", (), 20),)),
+                                     fuzz.Node("var", "b")))
+    assert fuzz.render(tree, "uint") == "min((~(20u)), b)"
+    assert fuzz.render(tree, "int") == "min((~(20)), b)"
+
+
+# -- refusing hardware-dependent refinements ------------------------------------------------
+
+def test_mufu_feeding_directed_rounding_is_refused():
+    """ptxas's correctly-rounded reciprocal cannot be lifted soundly, so it must be refused."""
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=24"
+        /*0000*/                   MUFU.RCP R6, R5 ;
+        /*0010*/                   FFMA R7, R5, R6, -0x1 ;
+        /*0020*/                   FFMA.RM R8, R6, R7, R6 ;
+        /*0030*/                   RET.ABS.NODEC R20 0x0 ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    reason = lift.hardware_dependent_refinement(kern)
+    assert "MUFU" in reason and "FFMA.RM" in reason
+    assert lift.lift_kernel(kern, None).ok is False
+
+
+def test_mufu_used_as_a_plain_approximation_is_not_refused():
+    """`__fdividef` and friends use MUFU without the bit-exact bracketing, and must still lift."""
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=24"
+        /*0000*/                   MUFU.RCP R6, R5 ;
+        /*0010*/                   FMUL R7, R4, R6 ;
+        /*0020*/                   RET.ABS.NODEC R20 0x0 ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    assert lift.hardware_dependent_refinement(kern) == ""
+
+
+def test_directed_rounding_without_mufu_is_not_refused():
+    """Directed rounding on its own is fine: only a MUFU-derived value is hardware-dependent."""
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=24"
+        /*0000*/                   FFMA.RM R8, R4, R5, R6 ;
+        /*0010*/                   RET.ABS.NODEC R20 0x0 ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    assert lift.hardware_dependent_refinement(kern) == ""

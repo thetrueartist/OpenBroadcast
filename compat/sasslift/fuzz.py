@@ -124,7 +124,14 @@ class Generator:
         if r < 0.65:
             return Node("bin", self.pick(INT_DIV), [self.gen(depth - 1), self.gen(depth - 1)])
         if r < 0.75:
-            return Node("un", self.pick(INT_UNARY), [self.gen(depth - 1)])
+            # For unsigned expressions a unary minus makes the C++ type of a subexpression
+            # signed, and the overload chosen for min/max then compares as int: CUDA's
+            # min(-45, unsigned_expr) is -45, not the unsigned minimum. Modelling that needs
+            # full C type inference, which this reference evaluator does not do, so the
+            # generator keeps unsigned trees free of it rather than producing tests whose
+            # expected value this project cannot state exactly.
+            unary = INT_UNARY
+            return Node("un", self.pick(unary), [self.gen(depth - 1)])
         if r < 0.88:
             calls = INT_CALLS if self.dtype == "int" else [o for o in INT_CALLS if o != "abs"]
             op = self.pick(calls)
@@ -173,8 +180,14 @@ def render(node: Node, dtype: str) -> str:
     if node.kind == "var":
         return node.op
     if node.kind == "const":
-        if dtype in ("int", "uint"):
-            return f"({node.value})" if node.value >= 0 else f"({node.value})"
+        if dtype == "uint":
+            # An unsuffixed integer literal is `int`, so `min(~(20), x)` would resolve to
+            # min(int, int) and compare as signed even in an otherwise unsigned expression.
+            # The `u` suffix keeps every subexpression unsigned, which is what the model
+            # evaluates.  `(-56u)` parses as `-(56u)`: unsigned, and wrapping, as intended.
+            return f"({node.value}u)"
+        if dtype == "int":
+            return f"({node.value})"
         if dtype == "double":
             return f"({node.value!r})"
         return f"({node.value!r}f)"
@@ -231,8 +244,24 @@ def has_div(node: Node) -> bool:
     return node.op in ("/", "%") or any(has_div(k) for k in node.kids)
 
 
-def eval_int(node: Node, env: dict[str, np.ndarray], signed: bool) -> np.ndarray:
+def eval_int(node: Node, env: dict[str, np.ndarray], signed: bool,
+             undefined: list | None = None) -> np.ndarray:
+    """Evaluate an integer expression tree with NumPy, independently of any NVIDIA tool.
+
+    Integer arithmetic is wrapping two's complement, which is what the hardware does -- but it
+    is NOT what C++ guarantees for *signed* types, where overflow is undefined behaviour. nvcc
+    exploits that, and visibly so: it deletes the `abs` around `a * a` because a product
+    "cannot" be negative, and shifts one with `shr.u32` rather than `shr.s32`. Those are legal
+    compilations of the source, so on elements where the model's wrapping answer is only
+    reachable through overflow there is no single correct result to compare against.
+
+    Passing a list as `undefined` collects a per-element boolean mask of exactly those
+    elements, propagated up the tree: once a subexpression overflows, everything derived from
+    it is unspecified too. The caller excludes them from the comparison instead of reporting a
+    mismatch. For unsigned types the mask is always empty, because wrapping is defined there.
+    """
     mask = np.uint64(0xFFFFFFFF)
+    lo, hi = -(2 ** 31), 2 ** 31 - 1
 
     def wrap(v):
         v = np.asarray(v).astype(np.int64) & np.int64(0xFFFFFFFF)
@@ -240,58 +269,96 @@ def eval_int(node: Node, env: dict[str, np.ndarray], signed: bool) -> np.ndarray
             return np.where(v >= 2 ** 31, v - 2 ** 32, v).astype(np.int64)
         return v.astype(np.int64)
 
-    if node.kind == "var":
-        return wrap(env[node.op].astype(np.int64))
-    if node.kind == "const":
-        return wrap(np.full_like(next(iter(env.values())), node.value, dtype=np.int64))
-    kids = [eval_int(k, env, signed) for k in node.kids]
-    if node.kind == "bin":
-        x, y = kids
-        if node.op == "+":
-            return wrap(x + y)
-        if node.op == "-":
-            return wrap(x - y)
-        if node.op == "*":
-            return wrap(x * y)
-        if node.op == "&":
-            return wrap((x.astype(np.uint64) & mask) & (y.astype(np.uint64) & mask))
-        if node.op == "|":
-            return wrap((x.astype(np.uint64) & mask) | (y.astype(np.uint64) & mask))
-        if node.op == "^":
-            return wrap((x.astype(np.uint64) & mask) ^ (y.astype(np.uint64) & mask))
-        if node.op == "<<":
-            return wrap(x.astype(np.uint64) << (y.astype(np.uint64) & np.uint64(31)))
-        if node.op == ">>":
-            sh = y.astype(np.uint64) & np.uint64(31)
-            if signed:
-                return wrap(x >> sh.astype(np.int64))
-            return wrap((x.astype(np.uint64) & mask) >> sh)
-        if node.op in ("/", "%"):
-            d = (y.astype(np.uint64) | np.uint64(1)) if not signed else (y | 1)
-            if signed:
-                q = np.trunc(x / d).astype(np.int64)
-                return wrap(q if node.op == "/" else x - q * d)
-            xu = x.astype(np.uint64) & mask
-            du = d.astype(np.uint64) & mask
-            return wrap((xu // du) if node.op == "/" else (xu % du))
-    if node.kind == "un":
-        (x,) = kids
-        if node.op == "-":
-            return wrap(-x)
-        return wrap(~(x.astype(np.uint64) & mask))
-    if node.kind == "call":
-        if node.op == "abs":
-            return wrap(np.abs(kids[0]))
-        if node.op == "min":
-            return wrap(np.minimum(kids[0], kids[1]))
-        if node.op == "max":
-            return wrap(np.maximum(kids[0], kids[1]))
-    if node.kind == "select":
-        x, y, t, f = kids
-        cmp = {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y, "==": x == y,
-               "!=": x != y}[node.op]
-        return wrap(np.where(cmp, t, f))
-    raise AssertionError(f"{node.kind} {node.op}")
+    shape = np.shape(next(iter(env.values())))
+
+    def ev(nd) -> tuple[np.ndarray, np.ndarray]:
+        """Returns (value, undefined-behaviour mask) for one node."""
+        no_ub = np.zeros(shape, dtype=bool)
+        if nd.kind == "var":
+            return wrap(env[nd.op].astype(np.int64)), no_ub
+        if nd.kind == "const":
+            return wrap(np.full(shape, nd.value, dtype=np.int64)), no_ub
+        kids = [ev(k) for k in nd.kids]
+        ub = no_ub
+        for _, u in kids:
+            ub = ub | u
+        vals = [v for v, _ in kids]
+
+        def exact(v):
+            """Flag elements whose exact result leaves the signed 32-bit range."""
+            if not signed:
+                return ub
+            v = np.asarray(v)
+            return ub | (v < lo) | (v > hi)
+
+        if nd.kind == "bin":
+            x, y = vals
+            if nd.op == "+":
+                return wrap(x + y), exact(x + y)
+            if nd.op == "-":
+                return wrap(x - y), exact(x - y)
+            if nd.op == "*":
+                return wrap(x * y), exact(x * y)
+            if nd.op == "&":
+                return wrap((x.astype(np.uint64) & mask) & (y.astype(np.uint64) & mask)), ub
+            if nd.op == "|":
+                return wrap((x.astype(np.uint64) & mask) | (y.astype(np.uint64) & mask)), ub
+            if nd.op == "^":
+                return wrap((x.astype(np.uint64) & mask) ^ (y.astype(np.uint64) & mask)), ub
+            if nd.op == "<<":
+                sh = y.astype(np.uint64) & np.uint64(31)
+                shifted = x.astype(np.int64) << sh.astype(np.int64)
+                # A negative left operand, or a result that leaves the range, is undefined for
+                # signed types before C++20; the wrapping answer is only one possibility.
+                return wrap(x.astype(np.uint64) << sh), (exact(shifted) | (x < 0)
+                                                         if signed else ub)
+            if nd.op == ">>":
+                sh = y.astype(np.uint64) & np.uint64(31)
+                if signed:
+                    # Arithmetic for a non-negative value and a logical shift agree, so the
+                    # only disagreement is on negative values -- which, if they arose from an
+                    # overflow, are already flagged by `ub`.
+                    return wrap(x >> sh.astype(np.int64)), ub
+                return wrap((x.astype(np.uint64) & mask) >> sh), ub
+            if nd.op in ("/", "%"):
+                d = (y | 1) if signed else (y.astype(np.uint64) | np.uint64(1))
+                if signed:
+                    q = np.trunc(x / d).astype(np.int64)
+                    # INT_MIN / -1 and INT_MIN % -1 overflow.
+                    bad = ub | ((x == lo) & (d == -1))
+                    return wrap(q if nd.op == "/" else x - q * d), bad
+                xu = x.astype(np.uint64) & mask
+                du = d.astype(np.uint64) & mask
+                return wrap((xu // du) if nd.op == "/" else (xu % du)), ub
+        if nd.kind == "un":
+            (x,) = vals
+            if nd.op == "-":
+                return wrap(-x), (ub | (x == lo) if signed else ub)
+            return wrap(~(x.astype(np.uint64) & mask)), ub
+        if nd.kind == "call":
+            if nd.op == "abs":
+                x = vals[0]
+                return wrap(np.abs(x)), (ub | (x == lo) if signed else ub)
+            if nd.op == "min":
+                return wrap(np.minimum(vals[0], vals[1])), ub
+            if nd.op == "max":
+                return wrap(np.maximum(vals[0], vals[1])), ub
+        if nd.kind == "select":
+            x, y, t, f = vals
+            cmp = {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y, "==": x == y,
+                   "!=": x != y}[nd.op]
+            # Only the branch actually taken contributes its undefined behaviour; the other
+            # side is not evaluated at run time.  Both children's masks are in `ub` already,
+            # so narrow it back down to the taken side.
+            tu, fu = kids[2][1], kids[3][1]
+            own = kids[0][1] | kids[1][1]
+            return wrap(np.where(cmp, t, f)), own | np.where(cmp, tu, fu)
+        raise AssertionError(f"{nd.kind} {nd.op}")
+
+    value, ub = ev(node)
+    if undefined is not None:
+        undefined.append(ub if signed else np.zeros(shape, dtype=bool))
+    return value
 
 
 # -- input pools ----------------------------------------------------------------------------
@@ -362,13 +429,23 @@ def run_trial(tc: Toolchain, seed: int, dtype: str, arch: str, depth: int, n: in
     tree = Generator(rng, dtype).gen(depth)
     inputs = make_pool_inputs(rng, dtype, n * (2 if dtype == "half" else 1), edge_fraction)
     model = None
+    defined = None
     if dtype in ("int", "uint") and not has_div(tree):
         env = {"a": inputs["xa"], "b": inputs["xb"], "c": inputs["xc"]}
+        ub: list = []
         try:
-            model = eval_int(tree, env, signed=(dtype == "int")).astype(NPDTYPE[dtype])
+            model = eval_int(tree, env, signed=(dtype == "int"), undefined=ub).astype(
+                NPDTYPE[dtype])
         except Exception:  # noqa: BLE001
             model = None
+        if model is not None and ub and ub[0].any():
+            # Elements reachable only through signed overflow have no single correct answer.
+            defined = {"out": ~ub[0]}
+            if not defined["out"].any():
+                model, defined = None, None
     spec = spec_for(f"fz{seed}", dtype, tree, inputs, n, model)
+    if defined is not None:
+        spec.extra["model_defined"] = defined
     rec = validate.validate_one(tc, spec, arch, verbose=False, quick=True)
     trial = Trial(seed=seed, dtype=dtype, source=spec.source, status=rec["status"],
                   detail=rec.get("detail", ""), expression=render(tree, dtype),

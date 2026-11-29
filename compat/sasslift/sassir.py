@@ -224,7 +224,12 @@ _FLOATIMM = re.compile(r"^[-+]?(?:\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+|INF|
 
 def _split_operands(text: str) -> list[str]:
     """Split on commas that are not inside brackets, then on the space that separates a
-    register from an adjacent branch target (as in "RET.REL.NODEC R6 `(label)")."""
+    register from an adjacent branch target.
+
+    nvdisasm writes the return address operand of a relocatable return without a comma, in two
+    forms: a relative target, "RET.REL.NODEC R6 `(label)", and an absolute one,
+    "RET.ABS.NODEC R20 0x0".
+    """
     out, depth, cur = [], 0, ""
     for ch in text:
         if ch in "[(":
@@ -240,7 +245,7 @@ def _split_operands(text: str) -> list[str]:
         out.append(cur.strip())
     split: list[str] = []
     for tok in out:
-        m = re.match(r"^(\S+)\s+(`\(.+\))$", tok.strip())
+        m = re.match(r"^(\S+)\s+(`\(.+\)|[-+]?0[xX][0-9a-fA-F]+|[-+]?\d+)$", tok.strip())
         if m:
             split.extend([m.group(1), m.group(2)])
         else:
