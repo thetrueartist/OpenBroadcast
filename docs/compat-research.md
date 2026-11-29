@@ -380,9 +380,26 @@ It also found two legal PTX forms ZLUDA (`eb89ae3`) does not parse: `lop3.b32` i
 at all, and neither is `set.CmpOp.BoolOp.f16x2.f16x2`. Both are worth fixing upstream (category
 2). The lifter avoids depending on either, which is why the AMD result above needs no ZLUDA patch.
 
-Gaps and numerical caveats are listed in `compat/sasslift/README.md` rather than here; the
-significant ones are shared and local memory, tensor cores, double precision, atomics, and the
-fact that `MUFU` maps to PTX `.approx` forms whose bit pattern is device-specific by nature.
+Instruction coverage, gaps and numerical caveats are not listed here, because keeping a second
+copy in prose is how such a list becomes wrong. Three generated or dedicated documents hold them:
+
+* **`docs/sasslift-coverage.md`** -- the instruction coverage matrix, generated from the code by
+  `compat/sasslift/coverage.py`. It distinguishes *validated* (a kernel containing the
+  instruction was lifted and its numbers compared) from *implemented but untested*, from
+  *refused*, from *absent*, because collapsing those four would overstate what has been checked.
+* **`docs/sasslift-performance.md`** -- translation cost, generated code size, and the two
+  optimisations that were measured and then declined because the measurement said they bought
+  nothing.
+* **`docs/sasslift-hardware-readiness.md`** -- the exact command to run on the AMD machine, what
+  it tests, what to expect, and the remaining uncertainties ordered by how likely each is to
+  cause a visible failure.
+
+The significant limitations: tensor cores, texture and surface memory and `cp.async` are not
+implemented and refuse by name; the correctly-rounded float divide, sqrt and reciprocal
+expansion is refused because it refines a `MUFU` estimate and then brackets the result with
+directed-rounding FFMAs, which is only correct for an estimate with NVIDIA's accuracy; and
+`MUFU` itself maps to PTX `.approx` forms whose bit pattern is device-specific by nature, so a
+kernel containing one has its float outputs compared to a tolerance rather than bit-exactly.
 
 ### ZLUDA's parser on NVIDIA's real PTX (measured)
 
