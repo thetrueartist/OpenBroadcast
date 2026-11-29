@@ -142,7 +142,9 @@ class GatewayServer:
     def client_config(self) -> dict:
         exe = sys.executable
         if getattr(sys, "frozen", False):
-            stdio = {"command": exe, "args": ["--mcp-stdio"]}
+            from pathlib import Path
+            cli = Path(exe).with_name("OpenBroadcastCLI.exe" if sys.platform == "win32" else "OpenBroadcastCLI")
+            stdio = {"command": str(cli if cli.exists() else exe), "args": ["--mcp-stdio"]}
         else:
             stdio = {"command": exe, "args": ["-m", "openbroadcast", "--mcp-stdio"]}
         return {"mcpServers": {MCP_SERVER_NAME: {"type": "http", "url": self.url}},

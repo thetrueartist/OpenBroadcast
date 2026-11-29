@@ -22,7 +22,7 @@ if os.path.isdir("skills"):
     datas.append(("skills", "skills"))
 hiddenimports += ["PySide6.QtSvg", "scipy.special._cdflib", "scipy.signal"]
 
-a = Analysis(["openbroadcast/__main__.py"], pathex=["."], binaries=binaries, datas=datas,
+a = Analysis(["launcher.py"], pathex=["."], binaries=binaries, datas=datas,
              hiddenimports=hiddenimports, excludes=["tkinter", "matplotlib", "PyQt5", "PyQt6", "IPython"],
              noarchive=False)
 pyz = PYZ(a.pure)

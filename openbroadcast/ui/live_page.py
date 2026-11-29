@@ -356,7 +356,7 @@ class LivePage(QWidget):
     def _retry_camera(self):
         import threading
         self._fill_cameras()
-        threading.Thread(target=self.engine._restart_camera, daemon=True).start()
+        threading.Thread(target=self.engine._restart_camera, args=(True,), daemon=True).start()
 
     def _cam_selected(self, i):
         if self._building:

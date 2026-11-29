@@ -165,6 +165,7 @@ class CameraCapture:
         self.error = ""
         self.measured_fps = 0.0
         self._file = False
+        self._orphans: list = []
 
     @property
     def is_open(self) -> bool:
@@ -198,7 +199,7 @@ class CameraCapture:
         self.fps = float(cap.get(cv2.CAP_PROP_FPS) or fps) or fps
         self.info = info
         self._cap = cap
-        self._stop.clear()
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="camera", daemon=True)
         self._thread.start()
         log.info("Camera %s opened at %dx%d@%.0f", info.name, self.width, self.height, self.fps)
@@ -207,8 +208,9 @@ class CameraCapture:
     def _loop(self):
         n = 0
         t0 = time.monotonic()
-        while not self._stop.is_set():
-            cap = self._cap
+        stop = self._stop
+        cap = self._cap
+        while not stop.is_set():
             if cap is None:
                 break
             ok, frame = cap.read()
@@ -221,6 +223,8 @@ class CameraCapture:
                 self.error = "Camera stopped delivering frames"
                 time.sleep(0.05)
                 continue
+            if stop.is_set():
+                break
             with self._cv:
                 self._frame = frame
                 self._seq += 1
@@ -232,6 +236,9 @@ class CameraCapture:
                 self.measured_fps = n / dt
                 n = 0
                 t0 = time.monotonic()
+        if cap is not None and cap in self._orphans:
+            self._orphans.remove(cap)
+            cap.release()
 
     def read(self, last_seq: int, timeout: float = 0.5) -> tuple[Optional[np.ndarray], int, float]:
         with self._cv:
@@ -275,13 +282,18 @@ class CameraCapture:
         self._stop.set()
         with self._cv:
             self._cv.notify_all()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-        if self._cap is not None:
-            self._cap.release()
+        cap, thread = self._cap, self._thread
         self._cap = None
         self._thread = None
         self._frame = None
+        if thread is not None:
+            thread.join(timeout=3.0)
+            if thread.is_alive():
+                # reader is stuck in a driver call: let it release the device when it returns
+                self._orphans.append(cap)
+                return
+        if cap is not None:
+            cap.release()
 
 
 class FileSource:

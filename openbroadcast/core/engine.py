@@ -39,6 +39,10 @@ class Engine:
         self.gateway = None
         self._cameras_cache: list = []
         self._cameras_ts = 0.0
+        self._cam_lock = threading.Lock()
+        self._mic_lock = threading.Lock()
+        self._spk_lock = threading.Lock()
+        self._cam_config = None
         self.started = False
         self.state.subscribe(self._on_state)
 
@@ -143,6 +147,10 @@ class Engine:
             self.notify(f"Failed to update effect: {e}", "warning", "EFFECT_UPDATE_FAILED")
 
     def _restart_mic(self) -> None:
+        with self._mic_lock:
+            self._restart_mic_locked()
+
+    def _restart_mic_locked(self) -> None:
         from ..audio import devices as ad
         if self.mic_route is None:
             return
@@ -160,13 +168,22 @@ class Engine:
                             "warning", "input-device-mic-endpoint-loop-msg")
                 sel = alt
                 self.state.set_device(catalog.MICROPHONE, alt.id)
-        if vout is None:
+        r = self.mic_route
+        if r.running and r.input_device and sel and r.input_device.id == sel.id and \
+                (r.output_device and r.output_device.id) == (vout and vout.id):
+            return
+        if vout is None and not getattr(self, "_vmic_warned", False):
+            self._vmic_warned = True
             self.notify("Virtual microphone not found. " + ad.setup_instructions(), "warning",
                         "VIRTUAL_MICROPHONE_MISSING")
         self.mic_route.start(sel, vout)
         self.emit("audio:mic", self.mic_route.status())
 
     def _restart_speaker(self) -> None:
+        with self._spk_lock:
+            self._restart_speaker_locked()
+
+    def _restart_speaker_locked(self) -> None:
         from ..audio import devices as ad
         if self.speaker_route is None:
             return
@@ -188,6 +205,10 @@ class Engine:
         if vin is None:
             # nothing to process; keep the route idle but usable for the speaker test
             self.speaker_route.start(None, sel) if self.state.enabled_effects(catalog.SPEAKER) else None
+            return
+        r = self.speaker_route
+        if r.running and r.input_device and r.input_device.id == vin.id and \
+                (r.output_device and r.output_device.id) == (sel and sel.id):
             return
         self.speaker_route.start(vin, sel)
         self.emit("audio:speaker", self.speaker_route.status())
@@ -219,7 +240,11 @@ class Engine:
                 return c
         return None
 
-    def _restart_camera(self) -> None:
+    def _restart_camera(self, force: bool = False) -> None:
+        with self._cam_lock:
+            self._restart_camera_locked(force)
+
+    def _restart_camera_locked(self, force: bool) -> None:
         if self.video is None:
             return
         sec = self.state.section(catalog.CAMERA)
@@ -233,7 +258,13 @@ class Engine:
         w = int(res.get("width") or 1280)
         h = int(res.get("height") or 720)
         fps = float(res.get("frameRate") or 30)
+        cfg = (info.id if info else None, w, h, fps, bool(self.video.framegen))
+        if not force and cfg == self._cam_config and self.video.capture.is_open:
+            return
+        self._cam_config = cfg
         ok = self.video.open_camera(info, w, h, fps)
+        if not ok:
+            self._cam_config = None
         if info is not None and not ok:
             self.notify(self.video.capture.error or "Camera unavailable", "warning", "CAMERA_UNAVAILABLE")
         self.emit("camera:opened", self.video.status())
