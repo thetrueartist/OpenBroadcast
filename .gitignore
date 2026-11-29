@@ -7,8 +7,7 @@ build/
 dist/
 *.spec.bak
 .pytest_cache/
-models/*.onnx
-models/**/*.onnx
+/models/
 *.log
 .idea/
 .vscode/

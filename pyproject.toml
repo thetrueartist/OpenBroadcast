@@ -33,7 +33,7 @@ openbroadcast = "openbroadcast.__main__:main"
 include = ["openbroadcast*"]
 
 [tool.setuptools.package-data]
-openbroadcast = ["assets/*", "assets/**/*"]
+openbroadcast = ["assets/*", "assets/**/*", "locales/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

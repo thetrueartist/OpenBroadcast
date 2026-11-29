@@ -93,22 +93,36 @@ class NoiseRemoval(AudioEffect):
 
 
 class RoomEchoRemoval(AudioEffect):
-    """Online WPE (early/late reflections) followed by statistical late-reverb
+    """Neural room-echo removal (our GRU model, see training/dereverb) with the
+    classic chain as fallback: online WPE followed by statistical late-reverb
     suppression with blind RT60 tracking."""
 
     def __init__(self, effect_id: str = "room_echo_removal"):
+        from . import neural_dereverb
         self.effect_id = effect_id
+        self.backend = "dsp"
+        self._nn = None
+        if neural_dereverb.available():
+            try:
+                self._nn = neural_dereverb.NeuralDereverb(audio_session_factory)
+                self.backend = "neural"
+            except Exception as e:  # noqa: BLE001
+                log.warning("neural room echo removal unavailable (%s); using DSP", e)
         self._wpe = dsp.OnlineWPE()
         self._d = dsp.DereverbSuppressor()
         self._run = _HopSplit(self._d, self._d.hop)
-        self.latency = self._wpe.latency + self._d.latency
+        self.latency = self._nn.latency if self._nn else self._wpe.latency + self._d.latency
 
     def configure(self, params: dict) -> None:
         s = float(params.get("strength", 0.8))
         self._d.set_strength(s)
         self._wpe.amount = min(1.0, 0.4 + s)
+        if self._nn:
+            self._nn.set_strength(s)
 
     def process(self, x: np.ndarray) -> np.ndarray:
+        if self._nn:
+            return self._nn.process_hop(x)
         return self._run(self._wpe.process_hop(x))
 
     @property
@@ -116,6 +130,8 @@ class RoomEchoRemoval(AudioEffect):
         return self._d.rt60
 
     def reset(self) -> None:
+        if self._nn:
+            self._nn.reset()
         self._wpe.reset()
         self._d.reset()
 
@@ -252,7 +268,9 @@ class AudioChain:
             if isinstance(e, NoiseRemoval):
                 info[eid] = e.backend
             elif isinstance(e, StudioVoice):
-                info[eid] = f"{e._nr.backend}+dsp"
+                info[eid] = f"{e._nr.backend}+{e._dr.backend}+dsp"
+            elif isinstance(e, RoomEchoRemoval):
+                info[eid] = e.backend
             else:
                 info[eid] = "dsp"
         return info

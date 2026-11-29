@@ -16,6 +16,9 @@ datas += collect_data_files("imageio_ffmpeg", include_py_files=False)
 binaries += collect_dynamic_libs("imageio_ffmpeg")
 if os.path.isdir("models"):
     datas.append(("models", "models"))
+for pkg_dir in ("openbroadcast/assets", "openbroadcast/locales"):
+    if os.path.isdir(pkg_dir):
+        datas.append((pkg_dir, pkg_dir))
 if os.path.isdir("vcam"):
     datas.append(("vcam", "vcam"))
 if os.path.isdir("skills"):
