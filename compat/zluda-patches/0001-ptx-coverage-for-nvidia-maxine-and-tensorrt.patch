@@ -1,5 +1,5 @@
 diff --git a/ptx/lib/zluda_ptx_impl.cpp b/ptx/lib/zluda_ptx_impl.cpp
-index d209ac4..a4782ee 100644
+index d209ac4..b24a898 100644
 --- a/ptx/lib/zluda_ptx_impl.cpp
 +++ b/ptx/lib/zluda_ptx_impl.cpp
 @@ -146,6 +146,18 @@ extern "C"
@@ -21,7 +21,32 @@ index d209ac4..a4782ee 100644
      uint32_t FUNC(sreg_laneid)()
      {
          return __lane_id();
-@@ -1128,6 +1140,199 @@ extern "C"
+@@ -847,6 +859,24 @@ extern "C"
+         return uint2::Native_vec_{x0, x1};
+     }
+ 
++    // .x1: lanes 0-7 supply the eight row addresses (PTX ISA, ldmatrix).
++    uint1::Native_vec_ FUNC(ldmatrix_m8n8_x1_b16)(void SHARED_SPACE *address)
++    {
++        return uint1::Native_vec_{load_single_matrix(address, 0)};
++    }
++
++    uint1::Native_vec_ FUNC(ldmatrix_m8n8_x1_trans_b16)(void SHARED_SPACE *address)
++    {
++        return uint1::Native_vec_{load_single_matrix_trans(address, 0)};
++    }
++
++    uint2::Native_vec_ FUNC(ldmatrix_m8n8_x2_trans_b16)(void SHARED_SPACE *address)
++    {
++        uint32_t x0 = load_single_matrix_trans(address, 0);
++        uint32_t x1 = load_single_matrix_trans(address, 8);
++        return uint2::Native_vec_{x0, x1};
++    }
++
+     uint4::Native_vec_ FUNC(ldmatrix_m8n8_x4_b16)(void SHARED_SPACE *address)
+     {
+         uint32_t x0 = load_single_matrix(address, 0);
+@@ -1128,6 +1158,199 @@ extern "C"
      }
  }
  
@@ -221,6 +246,26 @@ index d209ac4..a4782ee 100644
  template <typename T, typename A, typename B, int BOffset, typename OcklFunc>
  __device__ T dp2a_impl(T a, T b, T c, OcklFunc ockl_func)
  {
+diff --git a/ptx/src/pass/insert_implicit_conversions.rs b/ptx/src/pass/insert_implicit_conversions.rs
+index 7c205f8..db1474b 100644
+--- a/ptx/src/pass/insert_implicit_conversions.rs
++++ b/ptx/src/pass/insert_implicit_conversions.rs
+@@ -345,6 +345,15 @@ fn should_convert_relaxed_dst(
+         return None;
+     }
+     match (dst_type, instr_type) {
++        // Packed half registers (.f16x2/.bf16x2) are 32-bit containers for ptxas: NVIDIA's cuda_fp16
++        // NaN-aware max/min writes `set.gtu.u32.f16x2` into a `.reg .f16x2` and masks it with and.b32.
++        // Accept same-size integer results into them as a plain bit copy.
++        (ast::Type::Scalar(dst @ (ast::ScalarType::F16x2 | ast::ScalarType::BF16x2)), ast::Type::Scalar(instr))
++            if matches!(instr.kind(), ast::ScalarKind::Unsigned | ast::ScalarKind::Signed)
++                && instr.size_of() == dst.size_of() =>
++        {
++            Some(ConversionKind::Default)
++        }
+         (ast::Type::Scalar(dst_type), ast::Type::Scalar(instr_type)) => match instr_type.kind() {
+             ast::ScalarKind::Bit => {
+                 if instr_type.size_of() <= dst_type.size_of() {
 diff --git a/ptx/src/pass/mod.rs b/ptx/src/pass/mod.rs
 index 3ed6e35..e1526b7 100644
 --- a/ptx/src/pass/mod.rs
@@ -266,7 +311,7 @@ index 3ed6e35..e1526b7 100644
              PtxSpecialRegister::LanemaskLe => "sreg_lanemask_le",
              PtxSpecialRegister::LanemaskGe => "sreg_lanemask_ge",
 diff --git a/ptx/src/pass/replace_instructions_with_functions.rs b/ptx/src/pass/replace_instructions_with_functions.rs
-index a67295b..6315255 100644
+index a67295b..9e44b4e 100644
 --- a/ptx/src/pass/replace_instructions_with_functions.rs
 +++ b/ptx/src/pass/replace_instructions_with_functions.rs
 @@ -520,22 +520,26 @@ fn run_instruction<'input>(
@@ -301,11 +346,59 @@ index a67295b..6315255 100644
                  match alayout {
                      ast::MatrixLayout::Row => "row",
                      ast::MatrixLayout::Col => "col",
+@@ -678,7 +682,7 @@ fn run_instruction<'input>(
+             let number = match data.number {
+                 ptx_parser::MatrixNumber::X2 => "x2",
+                 ptx_parser::MatrixNumber::X4 => "x4",
+-                ptx_parser::MatrixNumber::X1 => return Err(error_todo()),
++                ptx_parser::MatrixNumber::X1 => "x1",
+             };
+             let trans = if data.transpose { "_trans" } else { "" };
+             let type_str = match data.type_ {
 diff --git a/ptx_parser/src/ast.rs b/ptx_parser/src/ast.rs
-index ca0a2c6..bff8e5f 100644
+index ca0a2c6..d384ed2 100644
 --- a/ptx_parser/src/ast.rs
 +++ b/ptx_parser/src/ast.rs
-@@ -2895,33 +2895,72 @@ pub struct ReduxSyncData {
+@@ -568,9 +568,12 @@ ptx_parser_macros::generate_instruction_type!(
+         Set {
+             data: SetData,
+             arguments<T>: {
++                // ptxas accepts any same-size register as the destination; cuda_fp16's NaN-aware
++                // max/min writes `set.gtu.u32.f16x2` into a `.reg .f16x2` and uses it as a b32 mask.
+                 dst: {
+                     repr: T,
+-                    type: Type::from(data.dtype)
++                    type: Type::from(data.dtype),
++                    relaxed_type_check: true,
+                 },
+                 src1: {
+                     repr: T,
+@@ -587,7 +590,8 @@ ptx_parser_macros::generate_instruction_type!(
+             arguments<T>: {
+                 dst: {
+                     repr: T,
+-                    type: Type::from(data.dtype)
++                    type: Type::from(data.dtype),
++                    relaxed_type_check: true
+                 },
+                 src1: {
+                     repr: T,
+@@ -857,11 +861,13 @@ ptx_parser_macros::generate_instruction_type!(
+             type: !,
+             data: PrefetchData,
+             arguments<T>: {
++                // An address operand, like ld's source. With relaxed_type_check a plain 64-bit address
++                // register (`prefetch.global.L1 [%rd1]`) was compared against b8 and rejected as a
++                // MismatchedType; register+offset addresses happened to take a different path.
+                 src: {
+                     repr: T,
+                     type: Type::from(ScalarType::B8),
+                     space: { data.space },
+-                    relaxed_type_check: true
+                 }
+             }
+         },
+@@ -2895,33 +2901,72 @@ pub struct ReduxSyncData {
      pub reduction: Reduction,
  }
  

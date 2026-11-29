@@ -17,6 +17,9 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
 | `mma` (GPU library, `zluda_ptx_impl.cpp`) | 10 new entry points built on ZLUDA's existing fallback (DPP quad rotation + `ds_bpermute`), with a tf32 dot product (low 13 mantissa bits ignored, as on NVIDIA hardware) and saturating int8 dot products | needed for the new forms to run |
 | `.pragma` (parser) | accepted and ignored at module level | TensorRT emits `.pragma "abi_param_reg all";` before `.extern .func` |
 | `fma` (parser) | scalar `.bf16` accepted alongside `.bf16x2`/`.f16x2` | PTX ISA allows it; one TensorRT plugin uses it |
+| `prefetch` (AST) | address operand no longer `relaxed_type_check` | a plain 64-bit address (`prefetch.global.L1 [%rd1]`) was rejected as `MismatchedType` while `[%rd1+128]` worked; 10 of 11 such failures in a TensorRT sample |
+| `set` into packed-half registers (AST, implicit conversions) | `set`/`set.bool` destinations use relaxed checking, and same-size integer results may be stored into `.f16x2`/`.bf16x2` registers as a bit copy | NVIDIA's cuda_fp16 NaN-aware max/min: `{.reg .f16x2 sela; set.gtu.u32.f16x2 sela, a, b; and.b32 d, sela, a;}` |
+| `ldmatrix` (call naming, GPU library) | `.x1`, `.x1.trans` and `.x2.trans` (only `.x2`, `.x4`, `.x4.trans` existed; `.x1` returned `Todo`) | used by TensorRT's tensor-core kernels |
 | `%clock`, `%clock64` (passes, GPU library) | `%clock64` special register added; both implemented with the shader cycle counter (`sreg_clock` was referenced but never defined, so `%clock` failed at link) | TensorRT's `delayKernelEx` uses `%clock64`; an untranslatable module can break module registration |
 | cuBLASLt (`zluda_blaslt`, `zluda_common`) | implements `cublasLtMatmulAlgoInit`, `cublasLtMatmulAlgoConfigSetAttribute/GetAttribute`, `cublasLtMatmulAlgoCapGetAttribute`, `cublasLtMatmulAlgoCheck`, `cublasLtGetProperty`; `cublasLtGetVersion` no longer panics (`todo!()`); `cublasLtMatmul` accepts a NULL algorithm (documented cuBLASLt behaviour, previously `INVALID_VALUE`). Explicitly configured algorithms carry a marker and are resolved by hipBLASLt's heuristic for the concrete descriptors, cached until a descriptor changes | TensorRT 10.4 resolves these functions to restore cuBLASLt tactics stored in an engine |
 
@@ -44,6 +47,13 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
 - **Not yet verified:** the C++ has not been compiled (it needs the clang from ZLUDA's LLVM fork,
   being built), and nothing has executed on an AMD GPU. `compat/probes.py mma` is the hardware test:
   one kernel per form, checked against NumPy, runnable on NVIDIA (ground truth) and on AMD under ZLUDA.
+
+- **Translation of TensorRT builder kernels** (120-module random sample of those that parse):
+  75 compiled to `gfx1201` before these fixes; all remaining failures were then classified, and after
+  the `prefetch`, packed-half `set` and `ldmatrix` fixes the only failures left are (a) link errors on
+  GPU-library functions this patch adds (pending the library rebuild) and (b) 2 modules that declare
+  `.extern .func` and need run-time linking (`cuLinkCreate`/`cuLinkAddData`/`cuLinkComplete`, not
+  implemented in ZLUDA). `ptx_reduce.py` reduces a failing module to a minimal reproducer.
 
 ## Reproducing the census
 
