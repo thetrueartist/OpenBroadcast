@@ -93,7 +93,7 @@ speed and mean nothing. Real figures will be microseconds.
 | claim | evidence | strength |
 | --- | --- | --- |
 | The lifted PTX computes what the SASS computes | 26/26 hand-written kernels bit-identical to NVIDIA's own PTX for the same source, and to an independent NumPy model where one exists | strong, but it is the *interpreter's* reading of both |
-| …including on adversarial inputs | differential fuzzing: 4000 trials gave **2 mismatches and zero model disagreements**, and a further 3000 on the fixed code gave **1**, which was the known `abs(INT_MIN)` undefined-behaviour case. Input pools cover NaN, both infinities, subnormals, signed zeros, INT_MIN and overflow boundaries | strong for unsigned and float; see the caveat below for signed |
+| …including on adversarial inputs | differential fuzzing, ~10,200 trials in all. 4000 gave **2 mismatches**, 3000 on the fixed code gave **1** (the known `abs(INT_MIN)` undefined-behaviour case), and a final 2500 on the *strengthened* fuzzer — comparing more elements per trial, and small magnitudes that were never reachable before — gave **zero mismatches, zero model disagreements and zero harness errors**. Input pools cover NaN, both infinities, subnormals, signed zeros, INT_MIN and overflow boundaries | strong for unsigned and float; see the caveat below for signed |
 | The lifted PTX is accepted by ZLUDA | all 26 compile to gfx1201 code objects through **unmodified** ZLUDA | strong, and it is a real compile, not a parse |
 | The lifted PTX *runs correctly* on an RX 9070 XT | **none** | this is what the run is for |
 | Translation is deterministic | byte-identical across repeated lifts, repeated parses and different orderings | strong |
@@ -103,6 +103,13 @@ The gap in that table is deliberate and is the point: everything above the fourt
 checkable here, and the fourth row is not checkable here at all.
 
 ## What the fuzzing found
+
+The final campaign is the one to weigh: 2500 trials against a fuzzer that had just been made
+strictly stronger — a wider spread of input magnitudes, 42% rather than 30% of signed elements
+actually compared, and wholly-undefined programs skipped instead of mis-reported. It found
+nothing. A stronger test finding nothing is worth more than a weaker one finding nothing, which
+is why it was run after the strengthening rather than before.
+
 
 Across the campaigns, differential fuzzing found **six defects in the lifter** and **six in this
 project's own interpreter**. The interpreter ones matter as much: each was a case where the
