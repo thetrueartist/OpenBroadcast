@@ -39,7 +39,19 @@ import testkernels  # noqa: E402
 import validate  # noqa: E402
 from toolchain import Toolchain, kernel_params, shared_size  # noqa: E402
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
+
+#: The directory every path inside the .zip sits under, fixed so that a consumer can find
+#: manifest.json at a known location whatever the exporting directory was called.
+ARCHIVE_ROOT = "corpus"
+
+#: Scalar kernel arguments are recorded with the dtype the kernel declares and a value in that
+#: dtype's own JSON form -- an integer for an integer dtype, a float only for a float one.
+#: Version 2 stored every value through float(), which is lossless in JSON but became lossy the
+#: moment the harness rebuilt it: a uint32 like 0x9E3779B9 needs 32 significand bits and
+#: float32 has 24, so the kernel received a different number than the reference did.
+SCALAR_NUMPY = {"int32": np.int32, "uint32": np.uint32, "int64": np.int64,
+                "uint64": np.uint64, "float32": np.float32, "float64": np.float64}
 
 
 def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path) -> dict:
@@ -97,7 +109,9 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
         parameter_order=[p.name for p in spec.params],
         buffers={b.name: {"dtype": b.dtype, "out": b.out, "count": int(inputs[b.name].size)}
                  for b in spec.buffers()},
-        scalars=[{"name": s.name, "dtype": s.dtype, "value": float(s.value)}
+        scalars=[{"name": s.name, "dtype": s.dtype,
+                  "value": (float(s.value) if s.dtype.startswith("float")
+                            else int(s.value))}
                  for s in spec.scalars()],
         grid=list(grid), block=[spec.block, 1, 1],
         shared_bytes=shared_size(cubin, spec.name),
@@ -169,10 +183,13 @@ def main() -> int:
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
     archive = Path(a.zip) if a.zip else out.with_suffix(".zip")
+    # The archive always uses a fixed internal root, independent of --out. Naming it after the
+    # output directory meant a consumer could not locate manifest.json without scanning, and
+    # two exports made with different --out produced archives of different shape.
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
         for path in sorted(out.rglob("*")):
             if path.is_file():
-                z.write(path, path.relative_to(out.parent))
+                z.write(path, Path(ARCHIVE_ROOT) / path.relative_to(out))
     print(f"\n{len(exported)}/{len(entries)} kernels exported to {out} and {archive}")
     return 0 if exported else 1
 

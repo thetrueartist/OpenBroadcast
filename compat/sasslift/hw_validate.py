@@ -67,6 +67,14 @@ SMOKE_PTX = """
 
 # -- dependency and environment checks -------------------------------------------------------
 
+#: Scalar dtypes the corpus manifest may declare for a kernel argument. Held as names, not
+#: NumPy types, because numpy is imported lazily here so that a missing numpy is reported by
+#: check_dependencies rather than crashing on import. A dtype outside this set is reported as
+#: unsupported rather than guessed at: passing an argument as the wrong type produces wrong
+#: numbers that look exactly like a translation bug.
+SCALAR_DTYPES = frozenset({"int32", "uint32", "int64", "uint64", "float32", "float64"})
+
+
 def check_dependencies(install: bool) -> list[dict]:
     checks = []
     checks.append({"name": "python", "ok": sys.version_info >= (3, 9),
@@ -166,8 +174,15 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
     buffers = {k[len("in_"):]: data[k] for k in data.files if k.startswith("in_")}
     expected = {k[len("expected_"):]: data[k] for k in data.files if k.startswith("expected_")}
     outputs = [b for b, meta in entry["buffers"].items() if meta["out"]]
-    scalars = [(s["name"], np.array([s["value"]],
-                                    dtype=np.int32 if s["dtype"] == "int32" else np.float32))
+    # Each scalar is built in the dtype the manifest names. Collapsing everything that is not
+    # int32 to float32 silently changed the value of any wider or unsigned argument, which the
+    # kernel then read as different bits than the reference values were computed from.
+    bad = [s["dtype"] for s in entry["scalars"] if s["dtype"] not in SCALAR_DTYPES]
+    if bad:
+        return {"name": name, "status": "unsupported_scalar_dtype",
+                "detail": f"the manifest declares scalar dtype(s) {sorted(set(bad))}, which "
+                          "this harness cannot marshal; add them to SCALAR_DTYPES"}
+    scalars = [(s["name"], np.array([s["value"]], dtype=np.dtype(s["dtype"])))
                for s in entry["scalars"]]
     cuda = Cuda() if simulate else Cuda(library or None)
     info = cuda.device_info(device)

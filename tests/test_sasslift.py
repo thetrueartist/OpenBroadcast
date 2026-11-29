@@ -1240,3 +1240,39 @@ def test_every_pinned_tool_has_a_sha256():
         # The pin must name an exact version, so a silent upstream bump cannot change results.
         assert re.search(r"\d+\.\d+\.\d+", archive), f"{name} is not pinned to a version"
         assert outdir in archive, f"{name}: extracted directory does not match the archive"
+
+
+def test_corpus_scalars_round_trip_in_their_declared_dtype():
+    """A kernel argument must reach the GPU as the type and value the reference used.
+
+    The corpus used to store every scalar through float(), and the harness rebuilt anything
+    that was not int32 as float32. A uint32 like 0x9E3779B9 needs 32 significand bits and
+    float32 has 24, so the kernel received a different number than the expected outputs were
+    computed from -- which shows up as a wrong result and looks exactly like a lifter bug.
+    """
+    import json
+    import zipfile
+
+    import numpy as np
+
+    import hw_validate
+    corpus = SL / "corpus.zip"
+    if not corpus.is_file():
+        pytest.skip("corpus.zip not built")
+    with zipfile.ZipFile(corpus) as z:
+        manifest = json.loads(z.read(f"{corpus.stem}/manifest.json"))
+    assert manifest["format_version"] >= 3, "scalar encoding predates the dtype fix"
+    seen = set()
+    for entry in manifest["kernels"]:
+        for s in entry.get("scalars", []):
+            seen.add(s["dtype"])
+            assert s["dtype"] in hw_validate.SCALAR_DTYPES, s
+            rebuilt = np.array([s["value"]], dtype=np.dtype(s["dtype"]))
+            # The stored value must survive the round trip into its own dtype exactly.
+            if s["dtype"].startswith("float"):
+                assert float(rebuilt[0]) == float(s["value"])
+            else:
+                assert int(rebuilt[0]) == int(s["value"]), (entry["name"], s)
+                assert isinstance(s["value"], int), (
+                    f"{entry['name']}: {s['name']} stored as {type(s['value']).__name__}")
+    assert "uint32" in seen, "no uint32 scalar in the corpus: the regression is not covered"
