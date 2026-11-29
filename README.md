@@ -44,6 +44,10 @@ for the full feature-by-feature table.
 4. **Speaker effects (optional)**: install a second cable (VB-Audio Cable A+B, Hi-Fi Cable or VoiceMeeter).
    Set your chat app's output to that cable. OpenBroadcast cleans it up and plays it on your headset.
 
+> Tip: to make the device names match the original app, open *Sound settings › More sound settings*,
+> right-click **CABLE Output** (Recording tab) › Properties and rename it to `Microphone (OpenBroadcast)`.
+> Apps will then list that name.
+>
 > Tip: Settings › AI processing lets you choose the GPU. On laptops with both a Radeon iGPU and a dGPU,
 > pick the discrete card.
 

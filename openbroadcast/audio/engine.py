@@ -205,7 +205,10 @@ class AudioRoute:
         self.in_fifo = Fifo(SR * 2)
         self.out_fifo = Fifo(SR * 2)
         self.resampler = DriftResampler()
-        self.target_fill = HOP * 3
+        self.target_fill = HOP * 2  # adapts between 2 and 6 hops depending on device jitter
+        self._underrun_mark = 0
+        self._stable_since = time.monotonic()
+        self._adapt_t = time.monotonic()
         self._in_stream = None
         self._out_stream = None
         self._thread: Optional[threading.Thread] = None
@@ -271,10 +274,28 @@ class AudioRoute:
                     tap(block, out)
                 except Exception:  # noqa: BLE001
                     pass
+            self._adapt_latency()
             self.resampler.update(len(self.out_fifo), self.target_fill)
             self.out_fifo.write(self.resampler(out))
             if self.monitor_fifo is not None:
                 self.monitor_fifo.write(out)
+
+    def _adapt_latency(self) -> None:
+        now = time.monotonic()
+        if now - self._adapt_t < 1.0 or self._out_stream is None:
+            return
+        self._adapt_t = now
+        new_underruns = self.underruns - self._underrun_mark
+        self._underrun_mark = self.underruns
+        if new_underruns >= 2 and self.target_fill < HOP * 6:
+            self.target_fill += HOP
+            self._stable_since = now
+            log.info("%s: output jitter, raising buffer to %d ms", self.name, 1000 * self.target_fill // SR)
+        elif new_underruns:
+            self._stable_since = now
+        elif now - self._stable_since > 60 and self.target_fill > HOP * 2:
+            self.target_fill -= HOP // 2
+            self._stable_since = now
 
     # ---------------------------------------------------------- lifecycle
     def start(self, input_device: Optional[devmod.AudioDevice], output_device: Optional[devmod.AudioDevice],

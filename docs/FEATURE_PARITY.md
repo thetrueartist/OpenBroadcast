@@ -31,6 +31,9 @@ work on GeForce RTX hardware, so every effect here is a fresh implementation bui
 | Keyboard shortcuts (toggle camera/mic/speaker effects) | ✅ | Global on Windows (RegisterHotKey), in-app elsewhere; same validation rules |
 | Launch on startup, close to tray, theme, walkthrough, logs | ✅ | |
 | **AI agent MCP server** (2.3 feature) | ✅ | Same 10 tools + Stream Deck toggles, same schemas/errors, Streamable HTTP on 127.0.0.1:18100-18109 `/gateway`, base64 `gateway.json`, stdio bridge |
-| Virtual camera "Camera (NVIDIA Broadcast)" | ⚠️ different | Uses OBS Virtual Camera / Unity Capture on Windows, v4l2loopback on Linux |
-| Virtual mic "Microphone (NVIDIA Broadcast)" | ⚠️ different | Uses VB-Audio Cable on Windows; created automatically with PipeWire/PulseAudio on Linux |
+| Virtual camera "Camera (NVIDIA Broadcast)" | ✅ "Camera (OpenBroadcast)" | Bundled Unity Capture (MIT) DirectShow filter registered under our name by the installer; OBS Virtual Camera as fallback; v4l2loopback on Linux |
+| Virtual mic "Microphone (NVIDIA Broadcast)" | ⚠️ needs VB-Audio Cable on Windows | NVIDIA ships a signed kernel audio driver; we route into VB-Cable (rename its endpoint to match). Linux devices are created automatically |
+| Virtual speaker "Speakers (NVIDIA Broadcast)" | ⚠️ needs a 2nd cable on Windows | VB-Cable A+B / Hi-Fi Cable / VoiceMeeter |
+| 20+ UI languages | ⚠️ English only | Strings are centralised enough to add Qt translations later |
+| Speaker test samples are studio recordings | ⚠️ synthesised | Generated procedurally (no bundled recordings) |
 | Telemetry | ❌ intentionally omitted | |
