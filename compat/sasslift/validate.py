@@ -259,7 +259,19 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
         rec["detail"] = f"{type(e).__name__}: {e}"[:400]
         return rec
 
-    same, why = compare(nv_out, lift_out)
+    # A spec may declare that not every element has a single correct answer. The integer
+    # fuzzer uses this for elements whose value is reachable only through C++ undefined
+    # behaviour, because NVIDIA's PTX and NVIDIA's own SASS are then themselves two legal and
+    # differing compilations of the same source -- see fuzz.run_trial for the worked example.
+    # Comparing a faithful lift against either one on those elements proves nothing.
+    eq_where = spec.extra.get("equivalence_defined") or {}
+    if eq_where:
+        rec["equivalence_elements_undefined"] = sum(int((~m).sum()) for m in eq_where.values())
+        nv_cmp = {k: (v[eq_where[k]] if k in eq_where else v) for k, v in nv_out.items()}
+        lift_cmp = {k: (v[eq_where[k]] if k in eq_where else v) for k, v in lift_out.items()}
+    else:
+        nv_cmp, lift_cmp = nv_out, lift_out
+    same, why = compare(nv_cmp, lift_cmp)
     rec["equivalent_to_nvidia_ptx"] = same
     if not same:
         rec["status"] = "MISMATCH"
