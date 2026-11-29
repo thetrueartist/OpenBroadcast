@@ -367,6 +367,10 @@ def main() -> int:
     ap.add_argument("--arch", default="sm_86")
     ap.add_argument("--out", default="", help="write PTX here instead of stdout")
     ap.add_argument("--show-sass", action="store_true")
+    ap.add_argument("--peephole", action="store_true",
+                    help="shrink the PTX with compat/sasslift/peephole.py (about 7%% fewer "
+                         "lines; measured to make no difference to ZLUDA's compile time, so "
+                         "it is off by default -- see peephole.py --measure)")
     a = ap.parse_args()
     tc = Toolchain()
     if a.cu:
@@ -385,6 +389,11 @@ def main() -> int:
         if r.ok:
             print(f"// {r.kernel}: {r.translated}/{r.instruction_count} instructions lifted",
                   file=sys.stderr)
+            if a.peephole:
+                import peephole
+                r.ptx, stats = peephole.optimise(r.ptx)
+                print(f"//   peephole: {stats['forwarded']} moves forwarded, "
+                      f"{stats['dead_removed']} dead instructions removed", file=sys.stderr)
             for n in r.notes:
                 print(f"//   note: {n}", file=sys.stderr)
             if a.out:

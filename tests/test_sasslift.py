@@ -6,6 +6,7 @@ not in the cache (see compat/sasslift/toolchain.py).
 """
 from __future__ import annotations
 
+import io
 import re
 import sys
 from pathlib import Path
@@ -949,3 +950,156 @@ def test_isetp_ex_is_the_second_half_of_a_64_bit_compare():
     assert "setp.eq.u32" in text, text
     assert "or.pred" in text and "and.pred" in text, text
     assert lift.hardware_dependent_refinement(kern) == ""
+
+
+# -- the PTX peephole -----------------------------------------------------------------------
+
+def test_peephole_forwards_a_single_use_temporary():
+    import peephole
+    ptx = "\n".join([
+        "\tadd.f16x2 %t6, %r2, %r5;",
+        "\tmov.b32 %r0, %t6;",
+    ])
+    out, stats = peephole.optimise(ptx)
+    assert stats["forwarded"] == 1
+    assert out.strip() == "add.f16x2 %r0, %r2, %r5;"
+
+
+def test_peephole_keeps_a_temporary_with_another_reader():
+    """Forwarding would lose the second read."""
+    import peephole
+    ptx = "\n".join([
+        "\tadd.f16x2 %t6, %r2, %r5;",
+        "\tmov.b32 %r0, %t6;",
+        "\tmov.b32 %r1, %t6;",
+    ])
+    out, stats = peephole.optimise(ptx)
+    assert stats["forwarded"] == 0
+    assert "%t6" in out
+
+
+def test_peephole_allows_the_destination_to_be_a_source():
+    """PTX reads every source before writing, so mul %r0, %r0, %r2 is well defined."""
+    import peephole
+    ptx = "\n".join([
+        "\tmul.f16x2 %t7, %r0, %r2;",
+        "\tmov.b32 %r0, %t7;",
+    ])
+    out, stats = peephole.optimise(ptx)
+    assert stats["forwarded"] == 1
+    assert out.strip() == "mul.f16x2 %r0, %r0, %r2;"
+
+
+def test_peephole_respects_guard_predicates():
+    """A guard on one line but not the other changes when the register is written."""
+    import peephole
+    ptx = "\n".join([
+        "\t@%p1 add.s32 %t1, %r2, %r3;",
+        "\tmov.b32 %r4, %t1;",
+    ])
+    _, stats = peephole.optimise(ptx)
+    assert stats["forwarded"] == 0
+
+
+def test_peephole_never_removes_a_side_effecting_instruction():
+    """A load whose result is unread still must not vanish: it can fault."""
+    import peephole
+    ptx = "\n".join([
+        "\tld.global.u32 %t1, [%rd2];",
+        "\tst.global.u32 [%rd3], %r9;",
+        "\tatom.global.add.u32 %t2, [%rd4], %r1;",
+        "\tbar.sync 0;",
+    ])
+    out, stats = peephole.optimise(ptx)
+    assert stats["dead_removed"] == 0
+    for keep in ("ld.global", "st.global", "atom.global", "bar.sync"):
+        assert keep in out
+
+
+def test_peephole_removes_a_dead_pure_instruction():
+    import peephole
+    ptx = "\n".join([
+        "\tadd.s32 %t1, %r2, %r3;",   # %t1 is never read
+        "\tmov.b32 %r9, %r2;",
+    ])
+    out, stats = peephole.optimise(ptx)
+    assert stats["dead_removed"] == 1
+    assert "%t1" not in out
+
+
+def test_peephole_never_rewrites_a_sass_register_as_if_it_were_a_temporary():
+    """%r, %ur, %p and %pr are kernel state a later instruction may read."""
+    import peephole
+    ptx = "\n".join([
+        "\tadd.s32 %r1, %r2, %r3;",
+        "\tmov.b32 %r4, %r1;",
+    ])
+    out, stats = peephole.optimise(ptx)
+    assert stats["forwarded"] == 0 and stats["dead_removed"] == 0
+    assert "%r1" in out
+
+
+def test_peephole_leaves_every_corpus_kernel_bit_identical():
+    """The whole point: 7% smaller PTX must compute exactly the same numbers."""
+    import json
+    import zipfile
+
+    import numpy as np
+
+    import peephole
+    import ptxinterp
+    corpus = SL / "corpus.zip"
+    if not corpus.is_file():
+        pytest.skip("corpus.zip not built")
+    with zipfile.ZipFile(corpus) as z:
+        root = corpus.stem
+        manifest = json.loads(z.read(f"{root}/manifest.json"))
+        checked = 0
+        for entry in manifest["kernels"]:
+            if entry["status"] != "ok":
+                continue
+            name = entry["name"]
+            ptx = z.read(f"{root}/{name}/lifted.ptx").decode()
+            with z.open(f"{root}/{name}/data.npz") as fh:
+                data = np.load(io.BytesIO(fh.read()))
+            small, stats = peephole.optimise(ptx)
+            assert len(small) <= len(ptx)
+            buffers = {k[len("in_"):]: data[k] for k in data.files if k.startswith("in_")}
+            expected = {k[len("expected_"):]: data[k]
+                        for k in data.files if k.startswith("expected_")}
+
+            def run(text):
+                mem = ptxinterp.Memory()
+                addrs = {n: mem.alloc(max(v.nbytes, 1)) for n, v in buffers.items()}
+                for n, v in buffers.items():
+                    mem.write(addrs[n], v.tobytes())
+                prog = ptxinterp.parse_ptx(text)
+                params = {}
+                scalars = {s["name"]: s for s in entry["scalars"]}
+                for declared, pname in zip(prog.params, entry["parameter_order"]):
+                    if pname in addrs:
+                        params[declared.name] = int(addrs[pname]).to_bytes(8, "little")
+                    else:
+                        s = scalars[pname]
+                        dt = np.int32 if s["dtype"] == "int32" else (
+                            np.uint32 if s["dtype"] == "uint32" else np.float32)
+                        params[declared.name] = np.array(s["value"], dtype=dt).tobytes()
+                runner = (ptxinterp.run_kernel_block if entry.get("warp_lockstep")
+                          else ptxinterp.run_kernel)
+                runner(text, params, mem, tuple(entry["grid"]), tuple(entry["block"]))
+                return {n: np.frombuffer(mem.read(addrs[n], buffers[n].nbytes),
+                                         dtype=buffers[n].dtype).copy() for n in expected}
+
+            got = run(small)
+            for key, want in expected.items():
+                a, b = want, got[key]
+                if want.dtype.kind == "f":
+                    same = np.array_equal(a.view(np.uint32) if a.dtype == np.float32 else a,
+                                          b.view(np.uint32) if b.dtype == np.float32 else b)
+                    same = same or np.array_equal(np.isnan(a), np.isnan(b)) and np.array_equal(
+                        a[~np.isnan(a)], b[~np.isnan(b)])
+                else:
+                    same = np.array_equal(a, b)
+                assert same, f"{name}/{key} changed after the peephole"
+            checked += 1
+        assert checked >= 20, f"only {checked} kernels checked"
