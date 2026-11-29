@@ -1538,6 +1538,49 @@ def _atomic(b: PtxBuilder, i: Instr) -> None:
 
 # -- warp communication ---------------------------------------------------------------------
 
+@handler("LDL", "STL")
+def _local_access(b: PtxBuilder, i: Instr) -> None:
+    """Local-memory load and store: a thread's own frame, for spills and address-taken locals.
+
+    The same shape as LDS/STS, against `.local` rather than `.shared`. ptxas emits the wide
+    `.128` forms freely when storing a whole array, so the vector widths matter here.
+    """
+    _check_mods(i, set(LOAD_WIDTHS) | {"U", "ZD", "LU"})
+    ops = _drop_trailing_preds(i)
+    if len(ops) != 2:
+        raise LiftError(f"{i.op} with {len(ops)} operands")
+    ptx_t, words = _access_width(i)
+    if i.op == "LDL":
+        dst, mem = ops
+        if not isinstance(mem, Mem):
+            raise LiftError(f"LDL from {mem!r}")
+        addr = b.local_address(mem)
+        if words == 1:
+            t = b.tmp_b32()
+            load_t = ptx_t if ptx_t in ("u8", "s8", "u16", "s16") else "u32"
+            b.emit(f"ld.local.{load_t} {t}, [{addr}];")
+            b.write_b32(dst, t)
+            return
+        if not isinstance(dst, Reg):
+            raise LiftError("wide local load into a non-register")
+        regs = [b.reg(dst.num + k) for k in range(words)]
+        b.emit(f"ld.local.v{words}.u32 {{{', '.join(regs)}}}, [{addr}];")
+        return
+    mem, src = ops
+    if not isinstance(mem, Mem):
+        raise LiftError(f"STL to {mem!r}")
+    addr = b.local_address(mem)
+    if words == 1:
+        val = b.read_b32(src)
+        store_t = ptx_t if ptx_t in ("u8", "s8", "u16", "s16") else "u32"
+        b.emit(f"st.local.{store_t} [{addr}], {val};")
+        return
+    if not isinstance(src, Reg):
+        raise LiftError("wide local store from a non-register")
+    regs = [b.reg(src.num + k) for k in range(words)]
+    b.emit(f"st.local.v{words}.u32 [{addr}], {{{', '.join(regs)}}};")
+
+
 @handler("LDS", "STS")
 def _shared_access(b: PtxBuilder, i: Instr) -> None:
     """Shared-memory load and store."""

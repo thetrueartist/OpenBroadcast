@@ -37,7 +37,7 @@ import lift  # noqa: E402
 import sassir  # noqa: E402
 import testkernels  # noqa: E402
 import validate  # noqa: E402
-from toolchain import Toolchain, kernel_params, shared_size  # noqa: E402
+from toolchain import Toolchain, kernel_params, frame_size, shared_size  # noqa: E402
 
 FORMAT_VERSION = 3
 
@@ -67,7 +67,7 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
         entry.update(status="no_kernel_in_sass")
         return entry
     res = lift.lift_kernel(kern, kernel_params(cubin).get(spec.name), arch,
-                           shared_size(cubin, spec.name))
+                           shared_size(cubin, spec.name), frame_size(cubin, spec.name))
     if not res.ok:
         entry.update(status="refused", detail=res.error)
         return entry

@@ -32,7 +32,7 @@ import lift  # noqa: E402
 import ptxinterp  # noqa: E402
 import sassir  # noqa: E402
 import testkernels  # noqa: E402
-from toolchain import Toolchain, kernel_params, shared_size  # noqa: E402
+from toolchain import Toolchain, kernel_params, frame_size, shared_size  # noqa: E402
 
 DTYPE = {"float32": np.float32, "int32": np.int32, "uint32": np.uint32,
          "float16": np.float16}
@@ -220,7 +220,7 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
     rec["sass_instructions"] = len(target.instrs)
     rec["opcodes"] = sorted(target.opcode_histogram())
     result = lift.lift_kernel(target, kernel_params(cubin).get(spec.name), arch,
-                              shared_size(cubin, spec.name))
+                              shared_size(cubin, spec.name), frame_size(cubin, spec.name))
     rec["notes"] = result.notes
     if not result.ok:
         rec["status"] = "refused"
@@ -307,7 +307,8 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
         _, sass_c, cubin_c = _build(tc, spec, arch, contract=True)
         kc = next((k for k in sassir.parse_sass(sass_c) if k.name == spec.name), None)
         rc = lift.lift_kernel(kc, kernel_params(cubin_c).get(spec.name), arch,
-                              shared_size(cubin_c, spec.name))
+                              shared_size(cubin_c, spec.name),
+                              frame_size(cubin_c, spec.name))
         if not rc.ok:
             rec["status"] = "refused_with_contraction"
             rec["detail"] = rc.error

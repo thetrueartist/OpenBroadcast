@@ -1140,5 +1140,47 @@
   "contraction_max_rel_error_vs_uncontracted": 0.0,
   "contraction_instruction_selection_reproduced": false,
   "contraction_instruction_selection_detail": "ATOM.E.ADD.STRONG.GPU: 1->0, ATOM.E.OR.STRONG.GPU: 1->0, ATOMG.E.ADD.STRONG.GPU: 0->1, ATOMG.E.OR.STRONG.GPU: 0->1, IADD3: 3->9, IMAD.IADD: 1->2, IMAD.MOV.U32: 4->3, IMAD.U32: 0->2"
+ },
+ {
+  "kernel": "local_array",
+  "exercises": [
+   "LDL",
+   "STL"
+  ],
+  "status": "ok",
+  "detail": "",
+  "sass_instructions": 144,
+  "opcodes": [
+   "BRA",
+   "EXIT",
+   "IADD3",
+   "IMAD",
+   "IMAD.IADD",
+   "IMAD.MOV.U32",
+   "IMAD.SHL.U32",
+   "IMAD.WIDE",
+   "ISETP.GE.AND",
+   "LDG.E",
+   "LDL",
+   "LEA",
+   "LOP3.LUT",
+   "NOP",
+   "S2R",
+   "SHF.R.U32.HI",
+   "STG.E",
+   "STL.128",
+   "ULDC.64"
+  ],
+  "notes": [],
+  "lifted_lines": 818,
+  "reassembles": true,
+  "instruction_selection_reproduced": true,
+  "instruction_selection_detail": "",
+  "equivalent_to_nvidia_ptx": true,
+  "matches_model": true,
+  "contraction_bit_identical_to_uncontracted": true,
+  "contraction_max_rel_error_vs_uncontracted": 0.0,
+  "contraction_instruction_selection_reproduced": true,
+  "contraction_instruction_selection_detail": ""
  }
 ]

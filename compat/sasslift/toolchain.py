@@ -180,6 +180,11 @@ EIFMT_NVAL, EIFMT_BVAL, EIFMT_HVAL, EIFMT_SVAL = 1, 2, 3, 4
 EIATTR_PARAM_CBANK = 0x0A
 EIATTR_CBANK_PARAM_SIZE = 0x19
 EIATTR_KPARAM_INFO = 0x17
+#: Size in bytes of a kernel's per-thread local memory frame -- what NVIDIA's PTX declares as
+#: `__local_depot<n>`. It lives in the cubin's GLOBAL .nv.info, not the per-kernel one, as an
+#: 8-byte payload of (symbol table index, frame size), so the index has to be resolved against
+#: .symtab to find out which kernel it belongs to.
+EIATTR_FRAME_SIZE = 0x11
 
 
 @dataclass
@@ -222,6 +227,65 @@ def section_sizes(elf: bytes) -> dict[str, int]:
 def shared_size(elf: bytes, kernel: str) -> int:
     """Statically allocated shared memory for one kernel, in bytes."""
     return section_sizes(elf).get(f".nv.shared.{kernel}", 0)
+
+
+def symbol_names(elf: bytes) -> dict[int, str]:
+    """Symbol table index -> name, for resolving the function index in .nv.info payloads."""
+    secs = _sections(elf)
+    symtab, strtab = secs.get(".symtab", b""), secs.get(".strtab", b"")
+    out: dict[int, str] = {}
+    for idx in range(len(symtab) // 24):          # Elf64_Sym is 24 bytes
+        (name_off,) = struct.unpack_from("<I", symtab, idx * 24)
+        if not name_off or name_off >= len(strtab):
+            continue
+        end = strtab.index(b"\0", name_off)
+        out[idx] = strtab[name_off:end].decode(errors="replace")
+    return out
+
+
+def frame_sizes(elf: bytes) -> dict[str, int]:
+    """Per-thread local memory frame size for each kernel, in bytes.
+
+    This is the size of the array NVIDIA's own PTX declares as `__local_depot<n>`: the space a
+    kernel's spills and address-taken locals live in, which SASS reaches with LDL and STL
+    relative to R1. Zero, or absent, means the kernel uses no local memory.
+    """
+    blob = _sections(elf).get(".nv.info", b"")
+    names = symbol_names(elf)
+    out: dict[str, int] = {}
+    i = 0
+    while i + 2 <= len(blob):
+        if blob[i] == 0:
+            i += 1
+            continue
+        fmt, attr = blob[i], blob[i + 1]
+        i += 2
+        if fmt == EIFMT_NVAL:
+            continue
+        if fmt == EIFMT_BVAL:
+            i += 1
+            continue
+        if fmt == EIFMT_HVAL:
+            i += 2
+            continue
+        if fmt == EIFMT_SVAL:
+            (length,) = struct.unpack_from("<H", blob, i)
+            i += 2
+            payload = blob[i:i + length]
+            i += length
+            if attr == EIATTR_FRAME_SIZE and len(payload) >= 8:
+                sym, size = struct.unpack_from("<II", payload, 0)
+                name = names.get(sym)
+                if name:
+                    out[name] = size
+            continue
+        break
+    return out
+
+
+def frame_size(elf: bytes, kernel: str) -> int:
+    """Per-thread local memory frame size for one kernel, in bytes (0 if it uses none)."""
+    return frame_sizes(elf).get(kernel, 0)
 
 
 def _sections(elf: bytes) -> dict[str, bytes]:

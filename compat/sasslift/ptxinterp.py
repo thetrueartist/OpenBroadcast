@@ -171,6 +171,9 @@ class Program:
     labels: dict[str, int] = field(default_factory=dict)
     widths: dict[str, int] = field(default_factory=dict)  # register prefix -> bit width
     shared: dict[str, int] = field(default_factory=dict)  # .shared variable -> size in bytes
+    #: .local variable -> size in bytes. PTX's local space is PER THREAD, so unlike a shared
+    #: array each thread needs its own allocation; see Interpreter.run_thread.
+    local: dict[str, int] = field(default_factory=dict)
 
     def width_of(self, reg: str) -> int:
         if reg in self.widths:
@@ -186,6 +189,7 @@ _PARAM = re.compile(r"\.param\s+(?:\.align\s+(\d+)\s+)?\.(\w+)\s+([\w$]+)(?:\[(\
 _REGDECL = re.compile(r"\.reg\s+\.(\w+)\s+%([A-Za-z_$]+)<(\d+)>\s*$")
 _REGDECL_NAMED = re.compile(r"\.reg\s+\.(\w+)\s+([A-Za-z_$%][\w$%, ]*)$")
 _SHAREDDECL = re.compile(r"\.shared\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
+_LOCALDECL = re.compile(r"\.local\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
 TYPE_WIDTH = {"b8": 8, "s8": 8, "u8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 16,
               "b32": 32, "u32": 32, "s32": 32, "f32": 32, "b64": 64, "u64": 64, "s64": 64,
               "f64": 64, "pred": 1, "f16x2": 32}
@@ -248,6 +252,12 @@ def parse_ptx(text: str) -> Program:
                 ty, name, count = sm.groups()
                 unit = TYPE_WIDTH.get(ty, 32) // 8
                 prog.shared[name] = (int(count) if count else 1) * unit
+                continue
+            lm = _LOCALDECL.match(stmt)
+            if lm:
+                ty, name, count = lm.groups()
+                unit = TYPE_WIDTH.get(ty, 32) // 8
+                prog.local[name] = (int(count) if count else 1) * unit
                 continue
             if stmt.startswith("."):
                 continue
@@ -323,6 +333,9 @@ class Interpreter:
         self.mem = mem
         self.params = param_bytes
         self.shared_base = shared_base or {}
+        #: Base address of each `.local` array for the thread currently running. PTX's local
+        #: space is per thread, so unlike shared_base this is reallocated in run_thread.
+        self.local_base: dict[str, int] = {}
         self.regs: dict[str, int] = {}
         self.preds: dict[str, bool] = {}
         #: Stands in for the hardware clock: a monotonic counter advanced on every read. See
@@ -359,6 +372,8 @@ class Interpreter:
             return self.regs.get(tok, 0) & MASK[width]
         if tok in self.shared_base:
             return self.shared_base[tok] & MASK[width]
+        if tok in self.local_base:
+            return self.local_base[tok] & MASK[width]
         if re.match(r"^[A-Za-z_$][\w$]*$", tok):
             if tok in self.preds:
                 return 1 if self.preds[tok] else 0
@@ -430,6 +445,8 @@ class Interpreter:
             return offset, base
         if base in self.shared_base:
             return (self.shared_base[base] + offset) & MASK[64], None
+        if base in self.local_base:
+            return (self.local_base[base] + offset) & MASK[64], None
         return (self.read(base, 64) + offset) & MASK[64], None
 
     def load(self, tok: str, nbytes: int) -> bytes:
@@ -452,6 +469,11 @@ class Interpreter:
         self.thread = thread
         self.regs = {}
         self.preds = {}
+        # A fresh local frame per thread, because that is what `.local` means. Reusing one
+        # would let a kernel read what the previous thread left behind, and NVIDIA's PTX and
+        # the lifted PTX would then agree for the wrong reason.
+        self.local_base = {name: self.mem.alloc(max(nbytes, 1))
+                           for name, nbytes in self.p.local.items()}
         pc, steps = 0, 0
         while pc < len(self.p.insns):
             steps += 1
@@ -575,15 +597,27 @@ class Interpreter:
             return self._cvt(i, pc, mods)
 
         if op in ("rcp", "sqrt", "rsqrt", "ex2", "lg2", "sin", "cos", "tanh"):
-            x = _bits_f32(self.read(a[1], 32))
+            # The width comes from the instruction's type. rcp.rn.f64 and sqrt.rn.f64 both
+            # exist, and reading 32 bits of a double took the low word of the operand and then
+            # wrote a 32-bit result into a 64-bit register, leaving its high word stale.
+            width = 64 if ty == "f64" else 32
+            unpack, pack = (_bits_f64, _f64_bits) if width == 64 else (_bits_f32, _f32_bits)
+            x = unpack(self.read(a[1], width))
             try:
                 v = {"rcp": lambda z: 1.0 / z, "sqrt": math.sqrt,
                      "rsqrt": lambda z: 1.0 / math.sqrt(z), "ex2": lambda z: 2.0 ** z,
                      "lg2": math.log2, "sin": math.sin, "cos": math.cos,
                      "tanh": math.tanh}[op](x)
             except (ValueError, ZeroDivisionError, OverflowError):
-                v = math.inf if op in ("rcp", "rsqrt", "ex2") and x >= 0 else math.nan
-            self.write(a[0], _f32_bits(float(v)), 32)
+                # 1/+0 is +inf and 1/-0 is -inf, per IEEE 754; a negative operand to sqrt or
+                # rsqrt is a NaN. math.copysign carries the sign of a zero correctly.
+                if op in ("rcp", "rsqrt") and x == 0.0:
+                    v = math.copysign(math.inf, x)
+                elif op in ("rcp", "rsqrt", "ex2") and x > 0:
+                    v = math.inf
+                else:
+                    v = math.nan
+            self.write(a[0], pack(float(v)), width)
             return pc + 1
 
         if op == "shf":

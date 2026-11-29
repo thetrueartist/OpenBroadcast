@@ -23,7 +23,7 @@ import isa  # noqa: E402
 import sassir  # noqa: E402
 from ptxbuild import LiftError, PtxBuilder  # noqa: E402
 from sassir import Kernel, Pred, Reg  # noqa: E402
-from toolchain import ParamLayout, Toolchain, kernel_params, shared_size  # noqa: E402
+from toolchain import ParamLayout, Toolchain, kernel_params, frame_size, shared_size  # noqa: E402
 
 PTX_VERSION = "8.5"
 
@@ -209,7 +209,7 @@ def hardware_sensitive_ops(kernel: Kernel) -> list[str]:
     return sorted({i.key for i in kernel.instrs if i.op == "MUFU"})
 
 def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
-                shared_bytes: int = 0) -> LiftResult:
+                shared_bytes: int = 0, local_bytes: int = 0) -> LiftResult:
     res = LiftResult(kernel.name, instruction_count=len(kernel.instrs))
     reason = hardware_dependent_refinement(kernel)
     if reason:
@@ -224,6 +224,13 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                          ".nv.shared section size")
             return res
         b.shared_symbol = f"{kernel.name}_smem"
+    if any(ins.op in ("LDL", "STL") for ins in kernel.instrs):
+        if local_bytes <= 0:
+            res.error = ("kernel accesses local memory but the cubin reports no frame size "
+                         "(EIATTR_FRAME_SIZE) for it, so the frame's extent is unknown")
+            return res
+        b.local_symbol = f"{kernel.name}_frame"
+        b.local_bytes = local_bytes
     try:
         chunks = _emit_params(b, kernel.name, layout)
     except LiftError as e:
@@ -336,6 +343,10 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
         decls.append(f"\t.reg .pred %upp<{max(b.used_upreds) + 2}>;")
     if b.shared_symbol:
         decls.append(f"\t.shared .align 16 .b8 {b.shared_symbol}[{shared_bytes}];")
+    if b.local_symbol:
+        # Aligned to 16 to match what NVIDIA's own PTX declares for __local_depot, so a
+        # `.128` store lifted from STL.128 keeps the alignment ptxas assumed.
+        decls.append(f"\t.local .align 16 .b8 {b.local_symbol}[{local_bytes}];")
     for kind, count in sorted(b._counts.items()):
         if count:
             decls.append(f"\t.reg .{_reg_type(kind)} %{kind}<{count}>;")
@@ -363,13 +374,15 @@ def _reg_type(kind: str) -> str:
 
 
 def lift_sass(sass_text: str, params: dict[str, ParamLayout], arch: str = "sm_86",
-              only: str | None = None, shared: dict[str, int] | None = None) -> list[LiftResult]:
+              only: str | None = None, shared: dict[str, int] | None = None,
+              local: dict[str, int] | None = None) -> list[LiftResult]:
     out = []
     for k in sassir.parse_sass(sass_text):
         if only and k.name != only:
             continue
         layout = params.get(k.name, ParamLayout())
-        out.append(lift_kernel(k, layout, arch, (shared or {}).get(k.name, 0)))
+        out.append(lift_kernel(k, layout, arch, (shared or {}).get(k.name, 0),
+                               (local or {}).get(k.name, 0)))
     return out
 
 
@@ -398,7 +411,8 @@ def main() -> int:
         print(sass)
     names = [k.name for k in sassir.parse_sass(sass)]
     shared = {n: shared_size(cubin, n) for n in names}
-    results = lift_sass(sass, kernel_params(cubin), a.arch, a.kernel or None, shared)
+    local = {n: frame_size(cubin, n) for n in names}
+    results = lift_sass(sass, kernel_params(cubin), a.arch, a.kernel or None, shared, local)
     rc = 0
     for r in results:
         if r.ok:

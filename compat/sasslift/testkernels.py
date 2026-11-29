@@ -928,3 +928,54 @@ extern "C" __global__ void atomic_generic(const int *x, int *scratch, int *out,
     oracle=lambda b, s, n: {"out": b["x"].astype(np.int32)},
     seed=26,
 ))
+
+
+# -- 27. local memory ------------------------------------------------------------------------
+# A per-thread array with a dynamic index cannot live in registers, so ptxas puts it in the
+# local window and reaches it with LDL and STL relative to R1, the stack pointer. The frame's
+# size comes from the cubin's EIATTR_FRAME_SIZE, which is what NVIDIA's own PTX declares as
+# __local_depot. ptxas stores the whole array with the wide STL.128 form.
+
+spec(KernelSpec(
+    name="local_array",
+    source=r"""
+extern "C" __global__ void local_array(const int *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int buf[16];
+    for (int j = 0; j < 16; ++j) buf[j] = x[i] + j * 3;
+    int s = 0;
+    // The index depends on the data, so the compiler cannot turn these into register reads.
+    // Masking with 15 keeps it in range for every input, including negative ones: an
+    // out-of-range local access would be undefined behaviour, not a test.
+    for (int j = 0; j < 16; ++j) s += buf[((unsigned)(x[i] >> j) + (unsigned)j) & 15u] ^ j;
+    out[i] = s;
+}
+""",
+    params=[Buf("x", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    exercises=("LDL", "STL"),
+    oracle=lambda b, s, n: {"out": _local_array_model(b["x"])},
+    seed=27,
+))
+
+
+def _local_array_model(x):
+    M = 0xFFFFFFFF
+
+    def as_s32(u: int) -> int:
+        """Reinterpret the low 32 bits as a signed int, the way the hardware does."""
+        u &= M
+        return u - (1 << 32) if u >= (1 << 31) else u
+
+    out = np.zeros(len(x), dtype=np.int64)
+    for i in range(len(x)):
+        v = int(x[i])
+        buf = [as_s32(v + j * 3) for j in range(16)]
+        s = 0
+        for j in range(16):
+            # C's >> on a negative int is an arithmetic shift on this hardware; the cast to
+            # unsigned then reinterprets the bits, and & 15 keeps the index in range.
+            idx = (((v >> j) & M) + j) & 15
+            s = as_s32(s + as_s32(buf[idx] ^ j))
+        out[i] = s
+    return out.astype(np.int32)

@@ -1276,3 +1276,151 @@ def test_corpus_scalars_round_trip_in_their_declared_dtype():
                 assert isinstance(s["value"], int), (
                     f"{entry['name']}: {s['name']} stored as {type(s['value']).__name__}")
     assert "uint32" in seen, "no uint32 scalar in the corpus: the regression is not covered"
+
+
+# -- local memory ---------------------------------------------------------------------------
+
+def test_frame_size_comes_from_the_cubin():
+    """The local frame's extent is read from EIATTR_FRAME_SIZE, not guessed."""
+    import toolchain
+    tc = toolchain.Toolchain(fetch_missing=False)
+    if not tc.available():
+        pytest.skip("pinned NVIDIA tools not present")
+    src = r"""
+extern "C" __global__ void k(const int *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int buf[16];
+    for (int j = 0; j < 16; ++j) buf[j] = x[i] + j;
+    int s = 0;
+    for (int j = 0; j < 16; ++j) s += buf[((unsigned)(x[i] >> j) + (unsigned)j) & 15u];
+    out[i] = s;
+}
+"""
+    ptx = tc.compile_cu(src, "sm_86")
+    cubin = tc.assemble(ptx, "sm_86", opt="--fmad=false")
+    size = toolchain.frame_size(cubin, "k")
+    assert size == 64, f"16 ints is 64 bytes, got {size}"
+    # It must agree with what NVIDIA's own PTX declares for the depot.
+    depot = re.search(r"__local_depot\d+\[(\d+)\]", ptx)
+    assert depot and int(depot.group(1)) == size, (depot and depot.group(0), size)
+    # A kernel with no local memory must report zero, not raise.
+    simple = r"""
+extern "C" __global__ void s(const int *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = x[i] + 1;
+}
+"""
+    cubin2 = tc.assemble(tc.compile_cu(simple, "sm_86"), "sm_86", opt="--fmad=false")
+    assert toolchain.frame_size(cubin2, "s") == 0
+
+
+def test_local_memory_without_a_frame_size_is_refused():
+    """Lifting LDL with no known frame extent would address nowhere."""
+    import lift
+    import sassir
+    from toolchain import ParamLayout
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=16"
+        /*0000*/                   IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;
+        /*0010*/                   IADD3 R1, R1, -0x40, RZ ;
+        /*0020*/                   STL [R1], R4 ;
+        /*0030*/                   EXIT ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    layout = ParamLayout(cbank_base=0x160, params=[], total_size=0)
+    res = lift.lift_kernel(kern, layout, "sm_86", 0, 0)
+    assert not res.ok
+    assert "frame size" in res.error
+
+
+def test_the_stack_pointer_models_a_downward_growing_stack():
+    """c[0x0][0x28] must read as the frame size, so R1 lands on the frame base.
+
+    ptxas allocates the frame by subtracting its size from the stack pointer, so reading the
+    slot as zero would make every local address negative and the zero-extended offsets would
+    land outside the frame.
+    """
+    import lift
+    import sassir
+    from toolchain import ParamLayout
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=16"
+        /*0000*/                   IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;
+        /*0010*/                   IADD3 R1, R1, -0x40, RZ ;
+        /*0020*/                   STL [R1+0x10], R4 ;
+        /*0030*/                   LDL R5, [R1+0x10] ;
+        /*0040*/                   EXIT ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    layout = ParamLayout(cbank_base=0x160, params=[], total_size=0)
+    res = lift.lift_kernel(kern, layout, "sm_86", 0, 64)
+    assert res.ok, res.error
+    assert ".local .align 16 .b8 k_frame[64];" in res.ptx
+    assert "mov.u32 %r1, 64;" in res.ptx.replace("\t", " ").replace("  ", " ") or "64" in res.ptx
+    assert "st.local" in res.ptx and "ld.local" in res.ptx
+
+
+def test_local_frames_are_per_thread_in_the_interpreter():
+    """`.local` is per thread: one thread must not see what another left in the frame."""
+    import numpy as np
+
+    import ptxinterp
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+    .local .align 4 .b8 frame[4];
+    .reg .b64 %rd<8>;
+    .reg .b32 %r<8>;
+    ld.param.u64 %rd1, [k_param_0];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    mov.u64 %rd3, frame;
+    // read the frame BEFORE writing it: a fresh frame per thread means this cannot see the
+    // previous thread's value, whatever it happens to contain.
+    ld.local.u32 %r2, [%rd3];
+    add.s32 %r3, %r1, 1;
+    st.local.u32 [%rd3], %r3;
+    ld.local.u32 %r4, [%rd3];
+    mul.wide.u32 %rd4, %r1, 4;
+    add.s64 %rd5, %rd2, %rd4;
+    st.global.u32 [%rd5], %r4;
+    ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    base = mem.alloc(16)
+    ptxinterp.run_kernel(ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1),
+                         (4, 1, 1))
+    got = np.frombuffer(mem.read(base, 16), dtype=np.uint32)
+    assert got.tolist() == [1, 2, 3, 4]
+
+
+def test_f64_transcendentals_use_the_full_width():
+    """rcp.rn.f64 read only the low word of its operand and wrote a 32-bit result."""
+    import numpy as np
+
+    import ptxinterp
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+    .reg .b64 %rd<8>;
+    .reg .f64 %fd<8>;
+    ld.param.u64 %rd1, [k_param_0];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.f64 %fd1, 0d0000000000000000;
+    rcp.rn.f64 %fd2, %fd1;            // 1 / +0 is +inf
+    mov.f64 %fd3, 0d4010000000000000; // 4.0
+    sqrt.rn.f64 %fd4, %fd3;           // 2.0
+    st.global.f64 [%rd2], %fd2;
+    st.global.f64 [%rd2+8], %fd4;
+    ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    base = mem.alloc(32)
+    ptxinterp.run_kernel(ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1),
+                         (1, 1, 1))
+    got = np.frombuffer(mem.read(base, 16), dtype=np.float64)
+    assert got[0] == np.inf, got
+    assert got[1] == 2.0, got

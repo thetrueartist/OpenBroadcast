@@ -55,6 +55,9 @@ SHARED_WINDOW_BASE = {0x18: "lo", 0x1C: "hi"}
 # Slots whose value no lifted kernel needs: the local stack pointer initialiser and the global
 # memory descriptor ptxas materialises into UR4. Reading them yields zero, which is correct for
 # kernels that use no local memory and no descriptor-form addressing (both are rejected in lift).
+#: The stack pointer slot. Read as zero for a kernel with no local frame (see BANK0_ZERO),
+#: and as the frame size for one that has a frame -- see _read_const32.
+STACK_POINTER = 0x28
 BANK0_ZERO = {0x28, 0x118, 0x11C}
 
 SREG_MAP = {
@@ -113,6 +116,8 @@ class PtxBuilder:
     param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
     notes: list[str] = field(default_factory=list)
     shared_symbol: str | None = None  # name of the .shared array this kernel declares
+    local_symbol: str | None = None   # name of the .local frame this kernel declares
+    local_bytes: int = 0              # size of that frame, needed to model the stack pointer
     #: Cached (low, high) words of the shared generic-window base, see _shared_window_half.
     _shared_window: tuple[str, str] | None = None
     label_prefix: str = ""            # distinguishes the labels of each inlined instance
@@ -258,6 +263,19 @@ class PtxBuilder:
             return t
         if off in SHARED_WINDOW_BASE:
             return self._shared_window_half(SHARED_WINDOW_BASE[off])
+        if off == STACK_POINTER and self.local_symbol:
+            # c[0x0][0x28] is the stack pointer the driver hands the kernel, and the stack
+            # grows DOWNWARD: ptxas emits
+            #     IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]
+            #     IADD3 R1, R1, -<frame size>, RZ
+            # so every later local address is R1 plus a positive offset. Reading this slot as
+            # the frame size makes R1 come out as 0 after that subtraction, which turns every
+            # R1-derived address into a byte offset into the frame -- exactly what
+            # local_address() then adds to the `.local` array's own address.
+            #
+            # Reading it as zero (which is what BANK0_ZERO does for kernels with no frame)
+            # would make R1 negative, and the zero-extended offsets would land nowhere.
+            return str(self.local_bytes)
         if off in BANK0_ZERO:
             return "0"
         base = self.layout.cbank_base
@@ -515,6 +533,34 @@ class PtxBuilder:
         self.emit(f"mov.u64 {addr}, {self.shared_symbol};")
         if mem.ureg is not None and not mem.ureg.is_zero:
             raise LiftError("uniform-register shared addressing")
+        if mem.base is not None and not mem.base.is_zero:
+            off = self.tmp_b64()
+            self.emit(f"cvt.u64.u32 {off}, {self._scaled_offset(mem.base)};")
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {off};")
+            addr = t
+        if mem.offset:
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {mem.offset};")
+            addr = t
+        return addr
+
+    def local_address(self, mem: Mem) -> str:
+        """A local-memory operand.
+
+        SASS reaches a thread's local frame with LDL and STL relative to R1, the stack pointer,
+        which ptxas initialises from c[0x0][0x28]. That constant reads as zero here (see
+        BANK0_ZERO), so an address computed from R1 is a byte offset into the frame, and adding
+        it to the address of the kernel's own `.local` array gives the same location. PTX's
+        `.local` state space is per-thread, exactly as SASS's local window is.
+        """
+        if self.local_symbol is None:
+            raise LiftError("local-memory access in a kernel that declares no local frame; the "
+                            "cubin reported no EIATTR_FRAME_SIZE for it")
+        addr = self.tmp_b64()
+        self.emit(f"mov.u64 {addr}, {self.local_symbol};")
+        if mem.ureg is not None and not mem.ureg.is_zero:
+            raise LiftError("uniform-register local addressing")
         if mem.base is not None and not mem.base.is_zero:
             off = self.tmp_b64()
             self.emit(f"cvt.u64.u32 {off}, {self._scaled_offset(mem.base)};")
