@@ -6,6 +6,7 @@ not in the cache (see compat/sasslift/toolchain.py).
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -270,7 +271,7 @@ def test_every_spec_declares_what_it_exercises():
     assert testkernels.SPECS
     for s in testkernels.SPECS:
         assert s.exercises, s.name
-        assert s.source.strip().startswith('extern "C"'), s.name
+        assert 'extern "C" __global__' in s.source, s.name
 
 
 @pytest.mark.slow
@@ -294,3 +295,133 @@ def test_lifted_ptx_declares_matching_parameter_sizes():
     assert ".b8 smoke_param_0[8]" in res.ptx
     assert ".b8 smoke_param_3[4]" in res.ptx
     tc.assemble(res.ptx, "sm_86")
+
+
+# -- half precision, warp mode and the bitwise decomposition ---------------------------------
+
+def test_half_word_swizzle_parses():
+    i = sassir.parse_instruction("   /*0000*/ HADD2.F32 R0, -RZ, R2.H0_H0 ;")
+    assert i.op == "HADD2" and i.mods == ("F32",)
+    assert i.operands[1] == sassir.Reg(sassir.RZ_NUM, neg=True)
+    assert i.operands[2] == sassir.Reg(2, sel="H0_H0")
+    assert str(i.operands[2]) == "R2.H0_H0"
+
+
+def test_swizzle_refused_on_plain_32bit_read():
+    b = _builder()
+    with pytest.raises(ptxbuild.LiftError):
+        b.read_b32(sassir.Reg(2, sel="H1_H1"))
+
+
+def test_half2_f32_variant_converts_rather_than_packing():
+    """HADD2.F32 is an f16->f32 convert: NVIDIA's own PTX for the same source is cvt.f32.f16."""
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ HADD2.F32 R0, -RZ, R2.H0_H0 ;"))
+    body = "\n".join(b.body)
+    assert "cvt.f32.f16" in body and "add.f32" in body
+    assert "add.f16x2" not in body
+
+
+def test_half2_plain_variant_is_packed():
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ HADD2 R0, R2, R5 ;"))
+    assert any("add.f16x2" in line for line in b.body)
+
+
+@pytest.mark.parametrize("lut,expected_op", [(0xC0, "and.b32"), (0xFC, "or.b32"),
+                                             (0x3C, "xor.b32"), (0xF0, None)])
+def test_lop3_common_tables_lower_to_single_operations(lut, expected_op):
+    b = _builder()
+    out = isa._emit_lop3(b, lut, ["%ra", "%rb", "%rc"])
+    body = "\n".join(b.body)
+    if expected_op:
+        assert expected_op in body
+        # "or.b32" is a substring of "xor.b32", so match on a word boundary
+        assert len(re.findall(r"\b(?:and|or|xor|not)\.b32", body)) == 1
+    else:
+        assert out == "%ra"  # table 0xF0 is just `a`
+
+
+def test_lop3_decomposition_matches_every_truth_table():
+    """All 256 three-input bitwise functions, checked against the table they claim to implement."""
+    A, B, C = 0xF0F0F0F0, 0xCCCCCCCC, 0xAAAAAAAA
+    for lut in range(256):
+        b = _builder()
+        res = isa._emit_lop3(b, lut, ["%ra", "%rb", "%rc"])
+        ptx = (".visible .entry k(.param .u64 p) {\n"
+               " .reg .b32 %ra; .reg .b32 %rb; .reg .b32 %rc;\n"
+               " .reg .b32 %t<80>; .reg .b64 %rd<2>;\n"
+               " ld.param.u64 %rd1, [p];\n"
+               f" mov.b32 %ra, {A:#x}; mov.b32 %rb, {B:#x}; mov.b32 %rc, {C:#x};\n"
+               + "\n".join(b.body) + f"\n st.u32 [%rd1], {res};\n ret; }}")
+        mem = ptxinterp.Memory()
+        base = mem.alloc(4)
+        ptxinterp.run_kernel(ptx, {"p": base.to_bytes(8, "little")}, mem, (1, 1, 1), (1, 1, 1))
+        got = int.from_bytes(mem.read(base, 4), "little")
+        want = 0
+        for bit in range(32):
+            idx = ((A >> bit & 1) << 2) | ((B >> bit & 1) << 1) | (C >> bit & 1)
+            want |= ((lut >> idx) & 1) << bit
+        assert got == want, f"table {lut:#04x}"
+
+
+def test_warp_mode_executes_a_butterfly_shuffle():
+    ptx = """
+.visible .entry k(.param .u64 k_param_0, .param .u64 k_param_1) {
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<6>;
+	.reg .pred %p<3>;
+	ld.param.u64 %rd1, [k_param_0];
+	ld.param.u64 %rd2, [k_param_1];
+	mov.u32 %r1, %tid.x;
+	mul.wide.u32 %rd3, %r1, 4;
+	add.s64 %rd4, %rd1, %rd3;
+	ld.u32 %r2, [%rd4];
+	shfl.sync.bfly.b32 %r3|%p1, %r2, 1, 31, -1;
+	add.s32 %r4, %r2, %r3;
+	add.s64 %rd5, %rd2, %rd3;
+	st.u32 [%rd5], %r4;
+	ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    src = mem.alloc(4 * 32)
+    dst = mem.alloc(4 * 32)
+    for i in range(32):
+        mem.write(src + 4 * i, i.to_bytes(4, "little"))
+    ptxinterp.run_kernel_warp(ptx, {"k_param_0": src.to_bytes(8, "little"),
+                                    "k_param_1": dst.to_bytes(8, "little")},
+                              mem, (1, 1, 1), (32, 1, 1))
+    got = [int.from_bytes(mem.read(dst + 4 * i, 4), "little") for i in range(32)]
+    assert got == [i + (i ^ 1) for i in range(32)]
+
+
+def test_warp_mode_rejects_divergent_control_flow():
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+	.reg .b32 %r<4>;
+	.reg .b64 %rd<2>;
+	.reg .pred %p<2>;
+	ld.param.u64 %rd1, [k_param_0];
+	mov.u32 %r1, %tid.x;
+	setp.lt.u32 %p1, %r1, 4;
+	@%p1 bra DIVERGE;
+	st.u32 [%rd1], %r1;
+DIVERGE:
+	ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4)
+    with pytest.raises(ptxinterp.InterpError, match="divergent"):
+        ptxinterp.run_kernel_warp(ptx, {"k_param_0": base.to_bytes(8, "little")}, mem,
+                                  (1, 1, 1), (32, 1, 1))
+
+
+@pytest.mark.slow
+def test_half2_kernel_validates_end_to_end():
+    import validate
+    tc = _toolchain_or_skip()
+    spec = next(s for s in testkernels.SPECS if s.name == "half2_convert")
+    rec = validate.validate_one(tc, spec, "sm_86", verbose=False)
+    assert rec["status"] == "ok", rec

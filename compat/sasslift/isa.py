@@ -322,8 +322,8 @@ def _lop3(b: PtxBuilder, i: Instr) -> None:
     a, bb, c, lut = ops
     if not isinstance(lut, Imm):
         raise LiftError("LOP3 with a non-immediate truth table")
-    t = b.tmp_b32()
-    b.emit(f"lop3.b32 {t}, {b.read_b32(a)}, {b.read_b32(bb)}, {b.read_b32(c)}, {lut.value:#x};")
+    srcs = [b.read_b32(o) for o in (a, bb, c)]
+    t = _emit_lop3(b, int(lut.value) & 0xFF, srcs)
     if pred_out is not None and pred_out.num != 7:
         p = b.tmp_pred()
         b.emit(f"setp.eq.b32 {p}, {t}, 0;")  # the secondary output is a zero test
@@ -331,6 +331,75 @@ def _lop3(b: PtxBuilder, i: Instr) -> None:
     if preds and any(p.num != 7 for p in preds):
         raise LiftError("LOP3 with a predicate source")
     b.write_b32(dst, t)
+
+
+# A three-input bitwise function is specified by an 8-bit truth table: output bit = table bit at
+# index (a<<2)|(b<<1)|c. PTX has lop3.b32 for exactly this, but not every consumer implements it
+# (ZLUDA at eb89ae3 does not), so it is decomposed here into and/or/not. These are the tables that
+# ptxas actually emits often enough to be worth naming; anything else falls back to a sum of
+# minterms, which is always correct and which the consuming compiler folds.
+LOP3_DIRECT = {
+    0xF0: "a", 0xCC: "b", 0xAA: "c",
+    0x0F: "~a", 0x33: "~b", 0x55: "~c",
+    0xC0: "a&b", 0xA0: "a&c", 0x88: "b&c", 0x80: "a&b&c",
+    0xFC: "a|b", 0xFA: "a|c", 0xEE: "b|c", 0xFE: "a|b|c",
+    0x3C: "a^b", 0x5A: "a^c", 0x66: "b^c", 0x96: "a^b^c",
+    0x30: "a&~b", 0x0C: "~a&b", 0x50: "a&~c", 0x0A: "~a&c", 0x22: "~b&c", 0x44: "b&~c",
+}
+
+
+def _emit_lop3(b: PtxBuilder, lut: int, srcs: list[str]) -> str:
+    """Materialise a three-input bitwise function, returning the register holding the result."""
+    if lut == 0x00:
+        return "0"
+    if lut == 0xFF:
+        t = b.tmp_b32()
+        b.emit(f"mov.b32 {t}, -1;")
+        return t
+    names = dict(zip("abc", srcs))
+    inverted: dict[str, str] = {}
+
+    def value(tok: str) -> str:
+        if tok.startswith("~"):
+            key = tok[1:]
+            if key not in inverted:
+                t = b.tmp_b32()
+                b.emit(f"not.b32 {t}, {b.materialize(names[key])};")
+                inverted[key] = t
+            return inverted[key]
+        return names[tok]
+
+    expr = LOP3_DIRECT.get(lut)
+    if expr is not None:
+        for op, ptx in (("^", "xor"), ("|", "or"), ("&", "and")):
+            if op in expr:
+                parts = expr.split(op)
+                acc = b.materialize(value(parts[0]))
+                for nxt in parts[1:]:
+                    t = b.tmp_b32()
+                    b.emit(f"{ptx}.b32 {t}, {acc}, {b.materialize(value(nxt))};")
+                    acc = t
+                return acc
+        return b.materialize(value(expr))
+    # sum of minterms
+    terms = []
+    for minterm in range(8):
+        if not (lut >> minterm) & 1:
+            continue
+        literals = [tok if minterm & bit else "~" + tok
+                    for tok, bit in (("a", 4), ("b", 2), ("c", 1))]
+        acc = b.materialize(value(literals[0]))
+        for lit in literals[1:]:
+            t = b.tmp_b32()
+            b.emit(f"and.b32 {t}, {acc}, {b.materialize(value(lit))};")
+            acc = t
+        terms.append(acc)
+    acc = terms[0]
+    for extra in terms[1:]:
+        t = b.tmp_b32()
+        b.emit(f"or.b32 {t}, {acc}, {extra};")
+        acc = t
+    return acc
 
 
 @handler("SHF")
@@ -655,6 +724,152 @@ def _mufu(b: PtxBuilder, i: Instr) -> None:
     b.write_b32(dst, t)
 
 
+# -- half precision -------------------------------------------------------------------------
+
+HALF_CMPS = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge",
+             "EQU": "equ", "NEU": "neu", "LTU": "ltu", "LEU": "leu", "GTU": "gtu",
+             "GEU": "geu", "NUM": "num", "NAN": "nan"}
+HALF_COMBINES = {"AND": "and", "OR": "or", "XOR": "xor"}
+
+
+@handler("HADD2", "HMUL2", "HFMA2")
+def _half2_arith(b: PtxBuilder, i: Instr) -> None:
+    """Packed half arithmetic, and with `.F32` the single-f32 forms.
+
+    `.F32` does not mean an f16x2 result: it converts lane 0 of each operand to f32 and computes
+    in f32, producing one float. ptxas uses it for f16->f32 conversion, where NVIDIA's own PTX
+    for the same source is `cvt.f32.f16`:
+        HADD2.F32 R0, -RZ, R2.H0_H0   ==   cvt.f32.f16 of R2's low half
+    """
+    _check_mods(i, {"F32", "FTZ", "MRG_H1", "SAT"})
+    if i.mod("MRG_H1"):
+        raise LiftError(f"{i.key}: merge-into-high-half form is not modelled")
+    if i.mod("SAT"):
+        raise LiftError(f"{i.key}.SAT is not modelled")
+    ops = _drop_trailing_preds(i)
+    want = 4 if i.op == "HFMA2" else 3
+    if len(ops) != want:
+        raise LiftError(f"{i.op} with {len(ops)} operands")
+    dst, srcs = ops[0], ops[1:]
+    ptx_op = {"HADD2": "add", "HMUL2": "mul", "HFMA2": "fma.rn"}[i.op]
+    if i.mod("F32"):
+        vals = [b.read_f16_lane0_as_f32(s) for s in srcs]
+        out = b.tmp_f32()
+        b.emit(f"{ptx_op}.f32 {out}, {', '.join(vals)};")
+        b.write_b32(dst, out)
+        return
+    vals = [b.read_f16x2(s) for s in srcs]
+    out = b.tmp_b32()
+    b.emit(f"{ptx_op}.f16x2 {out}, {', '.join(vals)};")
+    b.write_b32(dst, out)
+
+
+@handler("HMNMX2")
+def _hmnmx2(b: PtxBuilder, i: Instr) -> None:
+    """Packed half min/max; the selector predicate picks the minimum when true."""
+    _check_mods(i, {"FTZ", "NAN"})
+    ops = list(i.operands)
+    dst, a, c = ops[0], ops[1], ops[2]
+    p = next((o for o in ops[3:] if isinstance(o, Pred)), None)
+    if p is None:
+        raise LiftError("HMNMX2 without a selector predicate")
+    av, cv = b.read_f16x2(a), b.read_f16x2(c)
+    mn, mx = b.tmp_b32(), b.tmp_b32()
+    b.emit(f"min.f16x2 {mn}, {av}, {cv};")
+    b.emit(f"max.f16x2 {mx}, {av}, {cv};")
+    out = b.tmp_b32()
+    b.emit(f"selp.b32 {out}, {mn}, {mx}, {b.read_pred(p)};")
+    b.write_b32(dst, out)
+
+
+@handler("HSET2")
+def _hset2(b: PtxBuilder, i: Instr) -> None:
+    """Per-lane half comparison producing a value. `.BF` makes the lanes 1.0h/0.0h ("boolean
+    float"); without it the lanes are integer masks, which PTX spells as a .u32 destination."""
+    _check_mods(i, set(HALF_CMPS) | set(HALF_COMBINES) | {"BF", "FTZ"})
+    cmp = next((HALF_CMPS[m] for m in i.mods if m in HALF_CMPS), None)
+    comb = next((HALF_COMBINES[m] for m in i.mods if m in HALF_COMBINES), None)
+    if cmp is None or comb is None:
+        raise LiftError(f"HSET2 without a comparison or combine: {i.key}")
+    ops = list(i.operands)
+    dst, a, c = ops[0], ops[1], ops[2]
+    pc = next((o for o in ops[3:] if isinstance(o, Pred)), None)
+    if pc is None:
+        raise LiftError("HSET2 without a combining predicate")
+    # Lowered as two exact f32 lane comparisons rather than `set.*.f16x2`, which the PTX ISA
+    # allows but not every consumer parses. Widening f16 to f32 is exact, so this is equivalent.
+    pcv = b.read_pred(pc)
+    # .BF ("boolean float") lanes are 1.0h / 0.0h; without it the lanes are 0xFFFF / 0x0000
+    true_lane = (0x3C00, 0x3C000000) if i.mod("BF") else (0xFFFF, 0xFFFF0000)
+    parts = []
+    for lane in (0, 1):
+        q = b.tmp_pred()
+        b.emit(f"setp.{cmp}.f32 {q}, {b.read_f16_lane_as_f32(a, lane)}, "
+               f"{b.read_f16_lane_as_f32(c, lane)};")
+        qc = b.tmp_pred()
+        b.emit(f"{comb}.pred {qc}, {q}, {pcv};")
+        part = b.tmp_b32()
+        b.emit(f"selp.b32 {part}, {true_lane[lane]:#x}, 0, {qc};")
+        parts.append(part)
+    out = b.tmp_b32()
+    b.emit(f"or.b32 {out}, {parts[0]}, {parts[1]};")
+    b.write_b32(dst, out)
+
+
+@handler("HSETP2")
+def _hsetp2(b: PtxBuilder, i: Instr) -> None:
+    """Per-lane half comparison producing one predicate per lane."""
+    _check_mods(i, set(HALF_CMPS) | set(HALF_COMBINES) | {"FTZ", "H_AND"})
+    cmp = next((HALF_CMPS[m] for m in i.mods if m in HALF_CMPS), None)
+    comb = next((HALF_COMBINES[m] for m in i.mods if m in HALF_COMBINES), None)
+    if cmp is None or comb is None:
+        raise LiftError(f"HSETP2 without a comparison or combine: {i.key}")
+    if i.mod("H_AND"):
+        raise LiftError("HSETP2.H_AND (lanes combined into one predicate) is not modelled")
+    ops = list(i.operands)
+    outs = []
+    while ops and isinstance(ops[0], Pred):
+        outs.append(ops.pop(0))
+    if len(outs) != 2 or len(ops) < 2:
+        raise LiftError(f"HSETP2 operand shape not recognised: {i}")
+    a, c = ops[0], ops[1]
+    pc = next((o for o in ops[2:] if isinstance(o, Pred)), None)
+    if pc is None:
+        raise LiftError("HSETP2 without a combining predicate")
+    # Two exact f32 lane comparisons, for the same portability reason as HSET2.
+    pcv = b.read_pred(pc)
+    for lane, out in enumerate(outs):
+        q = b.tmp_pred()
+        b.emit(f"setp.{cmp}.f32 {q}, {b.read_f16_lane_as_f32(a, lane)}, "
+               f"{b.read_f16_lane_as_f32(c, lane)};")
+        qc = b.tmp_pred()
+        b.emit(f"{comb}.pred {qc}, {q}, {pcv};")
+        if out.num != 7:
+            b.write_pred(out, qc)
+
+
+@handler("F2FP")
+def _f2fp(b: PtxBuilder, i: Instr) -> None:
+    """Pack two f32 values into an f16x2.
+
+    `F2FP.PACK_AB d, a, b` corresponds to PTX `cvt.rn.f16x2.f32 d, b, a`: PTX takes the operand
+    that lands in the HIGH half first, which is the reverse of the SASS order. The differential
+    test against NVIDIA's own PTX for __floats2half2_rn settles the direction.
+    """
+    _check_mods(i, {"PACK_AB", "F16", "F32", "SATFINITE", "RELU"})
+    if i.mod("SATFINITE", "RELU"):
+        raise LiftError(f"{i.key} is not modelled")
+    if not i.mod("PACK_AB"):
+        raise LiftError(f"{i.key}: only the PACK_AB form is modelled")
+    ops = _drop_trailing_preds(i)
+    if len(ops) != 3:
+        raise LiftError(f"F2FP with {len(ops)} operands")
+    dst, a, c = ops
+    out = b.tmp_b32()
+    b.emit(f"cvt.rn.f16x2.f32 {out}, {b.read_f32(a)}, {b.read_f32(c)};")
+    b.write_b32(dst, out)
+
+
 def _ftz(i: Instr) -> str:
     return ".ftz" if i.mod("FTZ") else ""
 
@@ -892,7 +1107,7 @@ def _barrier(b: PtxBuilder, i: Instr) -> None:
 UNIFORM_ALIASES = {
     "UMOV": "MOV", "UIADD3": "IADD3", "UIMAD": "IMAD", "ULOP3": "LOP3", "USHF": "SHF",
     "UPRMT": "PRMT", "UISETP": "ISETP", "USEL": "SEL", "ULEA": "LEA", "UIMNMX": "IMNMX",
-    "UF2FP": "F2FP", "UFLO": "FLO", "UPOPC": "POPC", "UCLEA": "LEA", "UPLOP3": "PLOP3",
+    "UF2FP": "F2FP", "UHADD2": "HADD2", "UFLO": "FLO", "UPOPC": "POPC", "UCLEA": "LEA", "UPLOP3": "PLOP3",
 }
 for _u, _v in UNIFORM_ALIASES.items():
     if _v in HANDLERS:

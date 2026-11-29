@@ -34,7 +34,8 @@ import sassir  # noqa: E402
 import testkernels  # noqa: E402
 from toolchain import Toolchain, kernel_params  # noqa: E402
 
-DTYPE = {"float32": np.float32, "int32": np.int32, "uint32": np.uint32}
+DTYPE = {"float32": np.float32, "int32": np.int32, "uint32": np.uint32,
+         "float16": np.float16}
 
 
 def make_inputs(spec: testkernels.KernelSpec) -> dict[str, np.ndarray]:
@@ -48,6 +49,8 @@ def make_inputs(spec: testkernels.KernelSpec) -> dict[str, np.ndarray]:
             out[b.name] = np.zeros(count, dtype=dt)
         elif dt == np.float32:
             out[b.name] = rng.uniform(-8, 8, count).astype(np.float32)
+        elif dt == np.float16:
+            out[b.name] = rng.uniform(-4, 4, count).astype(np.float16)
         elif dt == np.int32:
             out[b.name] = rng.integers(-5000, 5000, count, dtype=np.int32)
         else:
@@ -88,7 +91,8 @@ def read_outputs(spec, mem, addrs, inputs) -> dict[str, np.ndarray]:
 def run_ptx(spec, ptx: str, inputs):
     mem, addrs, params = build_memory(spec, inputs)
     grid = ((spec.n + spec.block - 1) // spec.block, 1, 1)
-    ptxinterp.run_kernel(ptx, params, mem, grid, (spec.block, 1, 1))
+    runner = ptxinterp.run_kernel_warp if spec.extra.get("warp") else ptxinterp.run_kernel
+    runner(ptx, params, mem, grid, (spec.block, 1, 1))
     return read_outputs(spec, mem, addrs, inputs)
 
 

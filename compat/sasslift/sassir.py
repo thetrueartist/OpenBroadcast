@@ -34,6 +34,7 @@ class Reg:
     neg: bool = False       # -R5
     absolute: bool = False  # |R5|
     invert: bool = False    # ~R5 (bitwise, used by LOP3)
+    sel: str = ""           # sub-word selector, e.g. H0_H0 (broadcast the low half), H1, B2
 
     @property
     def is_zero(self) -> bool:
@@ -43,6 +44,8 @@ class Reg:
         base = "RZ" if self.is_zero else f"R{self.num}"
         if self.size != 32:
             base += f".{self.size}"
+        if self.sel:
+            base += f".{self.sel}"
         if self.absolute:
             base = f"|{base}|"
         if self.invert:
@@ -189,7 +192,8 @@ _INSN = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:@(!?U?P\d|PT)\s+)?(.+?)\s*;?\s*$
 _LABEL = re.compile(r"^\s*(\.L_x_\d+|\.L_\d+):\s*$")
 _SECTION = re.compile(r'^\s*\.section\s+\.text\.([^,\s]+)')
 _REGCOUNT = re.compile(r'SHI_REGISTERS=(\d+)')
-_REG = re.compile(r"^(-)?(\|)?(~)?(R\d+|RZ)(?:\.(64|128))?(\|)?$")
+_SEL = r"H0_H0|H1_H1|H0_H1|H1_H0|H0|H1|B0|B1|B2|B3|B0_B0|B1_B1|B2_B2|B3_B3"
+_REG = re.compile(r"^(-)?(\|)?(~)?(R\d+|RZ)(?:\.(64|128))?(?:\.(" + _SEL + r"))?(\|)?$")
 _UREG = re.compile(r"^(-)?(UR\d+|URZ)(?:\.(64|128))?$")
 _PRED = re.compile(r"^(!)?(P\d|PT)$")
 _CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\](\|)?$")
@@ -229,9 +233,9 @@ def parse_operand(tok: str) -> Operand:
         return _parse_mem(tok)
     m = _REG.match(tok)
     if m:
-        neg, abs1, inv, name, size, abs2 = m.groups()
+        neg, abs1, inv, name, size, sel, abs2 = m.groups()
         return Reg(RZ_NUM if name == "RZ" else int(name[1:]), int(size or 32),
-                   neg == "-", bool(abs1 and abs2), inv == "~")
+                   neg == "-", bool(abs1 and abs2), inv == "~", sel or "")
     m = _UREG.match(tok)
     if m:
         neg, name, size = m.groups()

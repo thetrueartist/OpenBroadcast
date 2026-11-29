@@ -16,7 +16,7 @@ from typing import Callable
 
 import numpy as np
 
-F32, I32, U32 = "float32", "int32", "uint32"
+F32, I32, U32, F16 = "float32", "int32", "uint32", "float16"
 
 
 def fma32(a, b, c):
@@ -344,8 +344,125 @@ extern "C" __global__ void warp_shuffle(const float *x, float *out, int n) {
 """,
     params=[Buf("x", F32), Buf("out", F32, out=True), Scalar("n", I32, 256)],
     exercises=("SHFL.BFLY", "FADD", "BRA"),
-    notes="lifts, but the single-thread interpreter cannot execute warp-cooperative code",
-    expect_refusal=False,
+    oracle=lambda b, s, n: {"out": _warp_xor_model(b["x"], n)},
     seed=9,
-    extra={"interpreter_unsupported": True},
+    extra={"warp": True},
 ))
+
+
+# -- 11..13. half precision -----------------------------------------------------------------
+# __half2 buffers hold two halves per thread, so they are declared as float16 with
+# elements_per_thread = 2 and the memory layout matches the packed register exactly.
+
+def _h2(arr):
+    return arr.astype(np.float16).reshape(-1, 2)
+
+
+def _fma16(a, b, c):
+    """f16 fused multiply-add with a single rounding, computed in float64 then narrowed."""
+    return (a.astype(np.float64) * b.astype(np.float64) + c.astype(np.float64)).astype(np.float16)
+
+
+spec(KernelSpec(
+    name="half2_arith",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void half2_arith(const __half2 *x, const __half2 *y, __half2 *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __half2 a = x[i], b = y[i];
+    __half2 r = __hadd2(a, b);
+    r = __hmul2(r, a);
+    r = __hfma2(a, b, r);
+    out[i] = r;
+}
+""",
+    params=[Buf("x", F16), Buf("y", F16), Buf("out", F16, out=True), Scalar("n", I32, 128)],
+    n=128,
+    exercises=("HADD2", "HMUL2", "HFMA2"),
+    oracle=lambda b, s, n: {"out": _half2_arith_model(b["x"], b["y"]).reshape(-1)},
+    seed=10,
+    extra={"elements_per_thread": 2},
+))
+
+
+def _half2_arith_model(x, y):
+    a, bb = _h2(x), _h2(y)
+    r = (a.astype(np.float64) + bb.astype(np.float64)).astype(np.float16)
+    r = (r.astype(np.float64) * a.astype(np.float64)).astype(np.float16)
+    return _fma16(a, bb, r)
+
+
+spec(KernelSpec(
+    name="half2_convert",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void half2_convert(const __half2 *x, const float *f, float *out,
+                                         __half2 *ho, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float2 v = __half22float2(x[i]);
+    out[i] = v.x + v.y;
+    ho[i] = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
+}
+""",
+    params=[Buf("x", F16), Buf("f", F32), Buf("out", F32, out=True), Buf("ho", F16, out=True),
+            Scalar("n", I32, 128)],
+    n=128,
+    exercises=("HADD2.F32", "F2FP.PACK_AB"),
+    oracle=lambda b, s, n: _half2_convert_model(b["x"], b["f"]),
+    seed=11,
+    extra={"elements_per_thread": 2},
+))
+
+
+def _half2_convert_model(x, f):
+    a = _h2(x)
+    lo = a[:, 0].astype(np.float32)
+    hi = a[:, 1].astype(np.float32)
+    packed = np.stack([f.astype(np.float32)[0::2].astype(np.float16),
+                       f.astype(np.float32)[1::2].astype(np.float16)], axis=1)
+    return {"out": (lo + hi).astype(np.float32), "ho": packed.reshape(-1)}
+
+
+spec(KernelSpec(
+    name="half2_compare",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void half2_compare(const __half2 *x, const __half2 *y, __half2 *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __half2 a = x[i], b = y[i];
+    __half2 g = __hgt2(a, b);
+    __half2 m = __hmax2(a, b);
+    out[i] = __hadd2(g, m);
+}
+""",
+    params=[Buf("x", F16), Buf("y", F16), Buf("out", F16, out=True), Scalar("n", I32, 128)],
+    n=128,
+    exercises=("HSET2.BF", "HMNMX2", "HADD2"),
+    oracle=lambda b, s, n: {"out": _half2_compare_model(b["x"], b["y"]).reshape(-1)},
+    seed=12,
+    extra={"elements_per_thread": 2},
+))
+
+
+def _half2_compare_model(x, y):
+    a, bb = _h2(x), _h2(y)
+    g = np.where(a > bb, np.float16(1.0), np.float16(0.0)).astype(np.float16)
+    m = np.maximum(a, bb).astype(np.float16)
+    return (g.astype(np.float64) + m.astype(np.float64)).astype(np.float16)
+
+
+def _warp_xor_model(x: np.ndarray, n: int) -> np.ndarray:
+    """A butterfly xor-reduction leaves every lane of a 32-wide warp holding the warp's sum.
+    Reduction order matters in floating point, so the model repeats the same butterfly."""
+    v = x.astype(np.float32).copy()
+    for d in (16, 8, 4, 2, 1):
+        nxt = np.empty_like(v)
+        for i in range(len(v)):
+            lane = i % 32
+            partner = (i - lane) + (lane ^ d)
+            nxt[i] = np.float32(v[i] + v[partner])
+        v = nxt
+    return v.astype(np.float32)

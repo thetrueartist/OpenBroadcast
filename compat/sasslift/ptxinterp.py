@@ -120,6 +120,8 @@ class Program:
     widths: dict[str, int] = field(default_factory=dict)  # register prefix -> bit width
 
     def width_of(self, reg: str) -> int:
+        if reg in self.widths:
+            return self.widths[reg]
         m = re.match(r"%([A-Za-z_$]+)\d*$", reg)
         if m and m.group(1) in self.widths:
             return self.widths[m.group(1)]
@@ -128,7 +130,8 @@ class Program:
 
 _ENTRY = re.compile(r"\.(?:visible\s+)?\.?entry\s+([\w$]+)\s*\((.*?)\)\s*\{", re.S)
 _PARAM = re.compile(r"\.param\s+(?:\.align\s+(\d+)\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
-_REGDECL = re.compile(r"\.reg\s+\.(\w+)\s+%([A-Za-z_$]+)<(\d+)>\s*;")
+_REGDECL = re.compile(r"\.reg\s+\.(\w+)\s+%([A-Za-z_$]+)<(\d+)>\s*$")
+_REGDECL_NAMED = re.compile(r"\.reg\s+\.(\w+)\s+([A-Za-z_$%][\w$%, ]*)$")
 TYPE_WIDTH = {"b8": 8, "s8": 8, "u8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 16,
               "b32": 32, "u32": 32, "s32": 32, "f32": 32, "b64": 64, "u64": 64, "s64": 64,
               "f64": 64, "pred": 1, "f16x2": 32}
@@ -151,29 +154,65 @@ def parse_ptx(text: str) -> Program:
         if depth <= 0:
             break
         out.append(line)
-    for line in out:
-        line = re.sub(r"//.*", "", line).strip()
-        if not line:
+    for raw_line in out:
+        raw_line = re.sub(r"//.*", "", raw_line).strip()
+        if not raw_line:
             continue
-        rm = _REGDECL.match(line)
-        if rm:
-            ty, prefix, _n = rm.groups()
-            prog.widths[prefix] = TYPE_WIDTH.get(ty, 32)
-            continue
-        if line.startswith("."):
-            continue
-        if line.endswith(":"):
-            prog.labels[line[:-1].strip()] = len(prog.insns)
-            continue
-        # a label may share a line with an instruction
-        lm = re.match(r"([\w$.]+):\s*(.+)$", line)
-        if lm and not lm.group(1).replace(".", "").isdigit():
-            prog.labels[lm.group(1)] = len(prog.insns)
-            line = lm.group(2).strip()
-        insn = _parse_insn(line)
-        if insn:
-            prog.insns.append(insn)
+        for stmt in _statements(raw_line):
+            stmt = stmt.strip()
+            # Strip inline-PTX scope braces. No instruction begins with a vector operand, so a
+            # leading "{" always opens a scope; a trailing "}" only closes one when the braces
+            # are unbalanced, which leaves "mov.b64 %rd1, {%r2, %r3}" alone.
+            if stmt.startswith("{"):
+                stmt = stmt[1:].lstrip()
+            if stmt.endswith("}") and stmt.count("}") > stmt.count("{"):
+                stmt = stmt[:-1].rstrip()
+            if not stmt or stmt in ("{", "}"):
+                continue
+            if stmt.endswith(":"):
+                prog.labels[stmt[:-1].strip()] = len(prog.insns)
+                continue
+            lm = re.match(r"([\w$.]+):\s*(.+)$", stmt)
+            if lm and not lm.group(1).replace(".", "").isdigit():
+                prog.labels[lm.group(1)] = len(prog.insns)
+                stmt = lm.group(2).strip()
+            rm = _REGDECL.match(stmt)
+            if rm:
+                ty, prefix, _n = rm.groups()
+                prog.widths[prefix] = TYPE_WIDTH.get(ty, 32)
+                continue
+            rm = _REGDECL_NAMED.match(stmt)
+            if rm:
+                ty, names = rm.groups()
+                for nm in names.split(","):
+                    nm = nm.strip()
+                    if nm and "<" not in nm:
+                        prog.widths[nm] = TYPE_WIDTH.get(ty, 32)
+                continue
+            if stmt.startswith("."):
+                continue
+            insn = _parse_insn(stmt)
+            if insn:
+                prog.insns.append(insn)
     return prog
+
+
+def _statements(line: str) -> list[str]:
+    """Split a line into `;`-terminated statements, ignoring `;` inside braces or brackets."""
+    out, depth, cur = [], 0, ""
+    for ch in line:
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+        if ch == ";" and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur)
+    return out
 
 
 def _split_args(text: str) -> list[str]:
@@ -251,6 +290,10 @@ class Interpreter:
             if tok in self.preds:
                 return 1 if self.preds[tok] else 0
             return self.regs.get(tok, 0) & MASK[width]
+        if re.match(r"^[A-Za-z_$][\w$]*$", tok):
+            if tok in self.preds:
+                return 1 if self.preds[tok] else 0
+            return self.regs.get(tok, 0) & MASK[width]  # inline-PTX local register
         raise InterpError(f"operand {tok!r}")
 
     def _special(self, tok: str) -> int:
@@ -281,7 +324,7 @@ class Interpreter:
             for k, n in enumerate(names):
                 self.regs[n.strip()] = (value >> (k * part)) & MASK[part]
             return
-        if not tok.startswith("%"):
+        if not tok.startswith("%") and not re.match(r"^[A-Za-z_$][\w$]*$", tok):
             raise InterpError(f"write to {tok!r}")
         self.regs[tok] = value & MASK[width]
 
@@ -405,8 +448,12 @@ class Interpreter:
             self.write(a[0], self.read(a[1], 64), 64)  # identity in a flat address space
             return pc + 1
 
+        if ty == "f16x2" and op in ("add", "sub", "mul", "fma", "min", "max", "abs", "neg"):
+            return self._half2_arith(i, pc, op)
         if op in ("add", "sub", "mul", "mad", "fma", "div", "min", "max", "abs", "neg", "rem"):
             return self._arith(i, pc, op, mods, ty, w)
+        if op == "set" and "f16x2" in mods:
+            return self._half2_set(i, pc, mods)
 
         if op in ("and", "or", "xor", "not", "shl", "shr", "cnot"):
             return self._logic(i, pc, op, ty, w)
@@ -434,6 +481,8 @@ class Interpreter:
             self.write(a[0], r, 32)
             return pc + 1
 
+        if op == "setp" and ty == "f16x2":
+            return self._half2_setp(i, pc, mods)
         if op == "setp":
             return self._setp(i, pc, mods, ty, w)
 
@@ -474,6 +523,86 @@ class Interpreter:
     def _wrf(self, tok: str, v: float, ty: str) -> None:
         bits = {"f32": _f32_bits, "f64": _f64_bits, "f16": _f16_bits}[ty](v)
         self.write(tok, bits, TYPE_WIDTH[ty])
+
+    @staticmethod
+    def _unpack_h2(bits: int) -> tuple[float, float]:
+        return _bits_f16(bits & 0xFFFF), _bits_f16((bits >> 16) & 0xFFFF)
+
+    @staticmethod
+    def _pack_h2(lo: float, hi: float) -> int:
+        return (_f16_bits(lo) & 0xFFFF) | ((_f16_bits(hi) & 0xFFFF) << 16)
+
+    def _half2_arith(self, i: Insn, pc: int, op: str) -> int:
+        a = i.args
+        lanes = [self._unpack_h2(self.read(t, 32)) for t in a[1:]]
+        out = []
+        for k in range(2):
+            xs = [v[k] for v in lanes]
+            if op == "add":
+                v = xs[0] + xs[1]
+            elif op == "sub":
+                v = xs[0] - xs[1]
+            elif op == "mul":
+                v = xs[0] * xs[1]
+            elif op == "fma":
+                v = xs[0] * xs[1] + xs[2]
+            elif op == "min":
+                v = min(xs)
+            elif op == "max":
+                v = max(xs)
+            elif op == "abs":
+                v = abs(xs[0])
+            else:
+                v = -xs[0]
+            out.append(v)
+        self.write(a[0], self._pack_h2(out[0], out[1]), 32)
+        return pc + 1
+
+    def _half2_cmp(self, cmp: str, x: float, y: float) -> bool:
+        nan = math.isnan(x) or math.isnan(y)
+        if cmp in ("equ", "neu", "ltu", "leu", "gtu", "geu") and nan:
+            return True
+        if nan:
+            return cmp in ("ne", "neu", "nan")
+        base = cmp.rstrip("u") if cmp not in ("num", "nan") else cmp
+        return {"eq": x == y, "ne": x != y, "lt": x < y, "le": x <= y, "gt": x > y,
+                "ge": x >= y, "num": True, "nan": False}[base]
+
+    def _half2_set(self, i: Insn, pc: int, mods: list[str]) -> int:
+        a = i.args
+        cmp = mods[0]
+        comb = next((m for m in mods if m in ("and", "or", "xor")), None)
+        boolean_float = mods.count("f16x2") == 2  # set.CmpOp.f16x2.f16x2 -> 1.0h / 0.0h lanes
+        la = self._unpack_h2(self.read(a[1], 32))
+        lb = self._unpack_h2(self.read(a[2], 32))
+        c = bool(self.read(a[3], 1)) if comb else True
+        lanes = []
+        for k in range(2):
+            r = self._half2_cmp(cmp, la[k], lb[k])
+            if comb:
+                r = {"and": r and c, "or": r or c, "xor": r != c}[comb]
+            lanes.append(r)
+        if boolean_float:
+            self.write(a[0], self._pack_h2(1.0 if lanes[0] else 0.0,
+                                           1.0 if lanes[1] else 0.0), 32)
+        else:
+            self.write(a[0], (0xFFFF if lanes[0] else 0) | ((0xFFFF if lanes[1] else 0) << 16), 32)
+        return pc + 1
+
+    def _half2_setp(self, i: Insn, pc: int, mods: list[str]) -> int:
+        a = i.args
+        cmp = mods[0]
+        comb = next((m for m in mods if m in ("and", "or", "xor")), None)
+        dsts = [s.strip() for s in a[0].split("|")]
+        la = self._unpack_h2(self.read(a[1], 32))
+        lb = self._unpack_h2(self.read(a[2], 32))
+        c = bool(self.read(a[3], 1)) if comb else True
+        for k, d in enumerate(dsts[:2]):
+            r = self._half2_cmp(cmp, la[k], lb[k])
+            if comb:
+                r = {"and": r and c, "or": r or c, "xor": r != c}[comb]
+            self.preds[d] = r
+        return pc + 1
 
     def _arith(self, i: Insn, pc: int, op: str, mods: list[str], ty: str, w: int) -> int:
         a = i.args
@@ -617,6 +746,14 @@ class Interpreter:
         if len(types) < 2:
             raise InterpError(f"cvt without two types: {i.raw}")
         dst_t, src_t = types[0], types[1]
+        if dst_t == "f16x2" and src_t == "f32" and len(a) == 3:
+            # cvt.rn.f16x2.f32 d, a, b : the first source becomes the HIGH half
+            hi = _bits_f32(self.read(a[1], 32))
+            lo = _bits_f32(self.read(a[2], 32))
+            self.write(a[0], self._pack_h2(lo, hi), 32)
+            return pc + 1
+        if src_t == "f16x2" or dst_t == "f16x2":
+            raise InterpError(f"cvt form not modelled: {i.raw}")
         dw, sw = TYPE_WIDTH[dst_t], TYPE_WIDTH[src_t]
         rounding = next((m for m in mods if m in ("rn", "rz", "rm", "rp", "rni", "rzi",
                                                   "rmi", "rpi")), None)
@@ -649,9 +786,119 @@ class Interpreter:
         return pc + 1
 
 
-def warp_shuffle_supported() -> bool:
-    """Warp-cooperative instructions are not executed by this single-thread interpreter."""
-    return False
+class Warp:
+    """Lockstep execution of 32 lanes, so warp-cooperative instructions can be validated.
+
+    Divergence is not modelled: every active lane must take the same branch. That covers the
+    warp-uniform control flow ptxas produces for shuffle-based reductions, and anything else
+    raises rather than silently computing with the wrong lane values.
+    """
+
+    WIDTH = 32
+
+    def __init__(self, prog: Program, mem: Memory, params: dict[str, bytes]):
+        self.p = prog
+        self.lanes = [Interpreter(prog, mem, params) for _ in range(self.WIDTH)]
+
+    def _shuffle(self, insn: Insn, active: list[bool]) -> None:
+        mode = next((m for m in insn.mods if m in ("idx", "up", "down", "bfly")), None)
+        if mode is None:
+            raise InterpError(f"shfl without a mode: {insn.raw}")
+        dst = insn.args[0]
+        dst_regs = [s.strip() for s in dst.split("|")]
+        values = [lane.read(insn.args[1], 32) for lane in self.lanes]
+        deltas = [lane.read(insn.args[2], 32) for lane in self.lanes]
+        clamps = [lane.read(insn.args[3], 32) for lane in self.lanes]
+        for i, lane in enumerate(self.lanes):
+            if not active[i]:
+                continue
+            b, c = deltas[i], clamps[i]
+            if (c & 0x1F) != 0x1F:
+                raise InterpError(f"shfl with a sub-warp segment mask {c:#x} is not modelled")
+            if mode == "bfly":
+                j, ok = i ^ (b & 0x1F), True
+            elif mode == "idx":
+                j, ok = b & 0x1F, True
+            elif mode == "up":
+                j = i - b
+                ok = j >= 0
+            else:
+                j = i + b
+                ok = j < self.WIDTH
+            lane.regs[dst_regs[0]] = values[j] if ok else values[i]
+            if len(dst_regs) > 1:
+                lane.preds[dst_regs[1]] = ok
+
+    def run(self, threads: list[Thread], max_steps: int = 1_000_000) -> None:
+        if len(threads) != self.WIDTH:
+            raise InterpError(f"warp mode needs exactly {self.WIDTH} threads")
+        for lane, th in zip(self.lanes, threads):
+            lane.thread = th
+            lane.regs = {}
+            lane.preds = {}
+        pc, steps = 0, 0
+        active = [True] * self.WIDTH
+        while any(active) and pc < len(self.p.insns):
+            steps += 1
+            if steps > max_steps:
+                raise InterpError("step limit exceeded in warp mode")
+            insn = self.p.insns[pc]
+            running = list(active)
+            if insn.pred is not None:
+                name, negate = insn.pred
+                for i, lane in enumerate(self.lanes):
+                    if running[i] and lane.preds.get(name, False) == negate:
+                        running[i] = False
+            if insn.op == "shfl":
+                self._shuffle(insn, running)
+                pc += 1
+                continue
+            if insn.op in ("bar", "membar", "fence", "activemask"):
+                pc += 1
+                continue
+            targets = set()
+            if insn.op in ("bra", "ret", "exit") and any(active[i] and not running[i]
+                                                         for i in range(self.WIDTH)):
+                # lanes masked off by the predicate fall through, which is divergence
+                targets.add(pc + 1)
+            for i, lane in enumerate(self.lanes):
+                if not running[i]:
+                    continue
+                nxt = lane.execute(insn, pc)
+                if nxt is None:
+                    active[i] = False
+                    targets.add("exit")
+                else:
+                    targets.add(nxt)
+            if not running.count(True):
+                pc += 1
+                continue
+            if len(targets) > 1:
+                raise InterpError(f"divergent control flow at {insn.raw!r}: warp mode requires "
+                                  "every active lane to take the same path")
+            only = targets.pop()
+            if only == "exit":
+                # every lane that ran has returned; lanes skipped by a predicate continue
+                pc = pc + 1
+            else:
+                pc = only
+
+
+def run_kernel_warp(ptx: str, params: dict[str, bytes], mem: Memory,
+                    grid: tuple[int, int, int], block: tuple[int, int, int]) -> None:
+    """Execute the grid a warp at a time. The block size must be a multiple of 32."""
+    prog = parse_ptx(ptx)
+    if (block[0] * block[1] * block[2]) % Warp.WIDTH:
+        raise InterpError("warp mode needs a block size that is a multiple of 32")
+    warp = Warp(prog, mem, params)
+    for bz in range(grid[2]):
+        for by in range(grid[1]):
+            for bx in range(grid[0]):
+                flat = [(tx, ty, tz) for tz in range(block[2]) for ty in range(block[1])
+                        for tx in range(block[0])]
+                for base in range(0, len(flat), Warp.WIDTH):
+                    chunk = flat[base:base + Warp.WIDTH]
+                    warp.run([Thread(t, (bx, by, bz), block, grid) for t in chunk])
 
 
 def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int, int, int],

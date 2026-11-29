@@ -37,6 +37,11 @@ COMPONENTS = {
     "nvrtc": ("cuda_nvrtc/linux-x86_64/cuda_nvrtc-linux-x86_64-12.6.85-archive.tar.xz",
               "a4289ba86f0deeccf4e1d94c58559eae4c8184fcb6eaade8fcab45584e6cf402",
               "cuda_nvrtc-linux-x86_64-12.6.85-archive"),
+    # cudart is fetched for its headers only (cuda_fp16.h and friends), which nvrtc needs on
+    # the include path to compile half-precision kernels.
+    "cudart": ("cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.6.77-archive.tar.xz",
+               "f74689258a60fd9c5bdfa7679458527a55e22442691ba678dcfaeffbf4391ef9",
+               "cuda_cudart-linux-x86_64-12.6.77-archive"),
     "nvdisasm": ("cuda_nvdisasm/linux-x86_64/cuda_nvdisasm-linux-x86_64-12.6.77-archive.tar.xz",
                  "aeae4d2bdeaaa0b9149f1c6f486d40b248e8f4f5f1fccba42de5ab69337f7252",
                  "cuda_nvdisasm-linux-x86_64-12.6.77-archive"),
@@ -93,6 +98,7 @@ class Toolchain:
         self.nvrtc_lib = self.cache / COMPONENTS["nvrtc"][2] / "lib"
         self.ptxas = self.cache / COMPONENTS["nvcc"][2] / "bin" / "ptxas"
         self.nvdisasm = self.cache / COMPONENTS["nvdisasm"][2] / "bin" / "nvdisasm"
+        self.include = self.cache / COMPONENTS["cudart"][2] / "include"
         self._nvrtc = None
 
     def available(self) -> bool:
@@ -121,6 +127,8 @@ class Toolchain:
         if rc != 0:
             raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
         opts = [f"--gpu-architecture=compute_{arch.removeprefix('sm_')}".encode()]
+        if self.include.is_dir():
+            opts.append(f"--include-path={self.include}".encode())
         opts += [o.encode() for o in (extra or [])]
         arr = (ctypes.c_char_p * len(opts))(*opts)
         rc = n.nvrtcCompileProgram(prog, len(opts), arr)

@@ -46,11 +46,13 @@ names an aligned pair as `R2.64`. No type inference runs anywhere in this lifter
 | `ptxinterp.py` | a small PTX interpreter, the differential-validation engine |
 | `testkernels.py` | the self-authored validation corpus |
 | `validate.py` | the whole differential pipeline |
+| `to_amd.py` | lifted PTX through ZLUDA's compiler to AMD code objects |
 
 ```
 python compat/sasslift/toolchain.py          # fetch and verify the public NVIDIA tools
 python compat/sasslift/lift.py --cu kernels/smoke.cu
 python compat/sasslift/validate.py           # the full corpus
+python compat/sasslift/to_amd.py --zoc <ZLUDA>/target/release/zoc
 ```
 
 ## How correctness is established
@@ -83,22 +85,56 @@ Two details of the method that turned out to matter:
 
 ### Current result
 
-`python compat/sasslift/validate.py`, sm_86, 10 self-authored kernels:
+`python compat/sasslift/validate.py`, sm_86, 13 self-authored kernels covering 53 distinct
+opcode-and-modifier forms:
 
 | | |
 |---|---:|
-| lifted PTX bit-identical to NVIDIA's PTX **and** to the independent model | **9 / 10** |
-| also reproduced ptxas's exact instruction selection on reassembly | 6 / 10 |
-| lifts and reassembles but not executable by the single-thread interpreter | 1 (`warp_shuffle`) |
+| lifted PTX bit-identical to NVIDIA's PTX **and** to the independent model | **13 / 13** |
+| also reproduced ptxas's exact instruction selection on reassembly | 6 / 13 |
 
-Hypotheses the differential test **confirmed** rather than assumed: `I2FP` has the same semantics
-as `I2F`; the uniform datapath opcodes (`UMOV`, `UIADD3`, `ULOP3`, ...) behave as their vector
-counterparts on uniform registers; `PLOP3`'s truth-table index is `(Pa<<2)|(Pb<<1)|Pc`, matching
-`LOP3`; `SHFL`'s output predicate is its *first* operand, before the destination.
+`python compat/sasslift/to_amd.py`, the same 13 kernels through **unmodified** ZLUDA:
+
+| | |
+|---|---:|
+| lifted PTX compiled to AMD `gfx1201` (RDNA4) code objects | **13 / 13** |
+
+The code objects are real: ELF machine `0xe0` (EM_AMDGPU), OS/ABI `0x40` (AMDHSA), target
+`amdgcn-amd-amdhsa-unknown-gfx1201`, one kernel descriptor each. Compiling is not executing — no
+GPU has run any of this — but the chain from Ampere machine code to RDNA4 machine code is closed,
+and the numerical evidence for the middle step is the differential validation above.
+
+Hypotheses the differential test **confirmed** rather than assumed:
+
+* `I2FP` has the same semantics as `I2F`.
+* The uniform datapath opcodes (`UMOV`, `UIADD3`, `ULOP3`, ...) behave as their vector
+  counterparts on uniform registers.
+* `PLOP3` indexes its truth table as `(Pa<<2)|(Pb<<1)|Pc`, matching `LOP3`.
+* `SHFL`'s output predicate is its *first* operand, before the destination.
+* `HADD2.F32` is **not** a packed add: it converts lane 0 of each operand to f32 and adds in f32,
+  which is how ptxas spells an f16-to-f32 conversion. NVIDIA's own PTX for the same source is
+  `cvt.f32.f16`.
+* `F2FP.PACK_AB`'s first source becomes the **high** half of the packed result.
+
+### Gaps this work found in ZLUDA's PTX front end
+
+Lifting exercises PTX that hand-written CUDA rarely reaches, which surfaced two forms ZLUDA
+(at `eb89ae3`) does not parse, both legal per the PTX ISA:
+
+* **`lop3.b32` is not implemented at all** (`prmt.b32` is). Since a three-input bitwise function
+  is the single most common thing ptxas emits for mask arithmetic, this blocks a large fraction of
+  real kernels.
+* **`set.CmpOp.BoolOp.f16x2.f16x2`**, the packed-half compare producing a value.
+
+Both are worth fixing upstream. The lifter does not depend on either: it decomposes `lop3` into
+and/or/not from the truth table (all 256 tables are checked exhaustively in the test suite) and
+lowers the half compares to exact f32 lane comparisons. That is why `to_amd.py` reports 13/13
+against an **unmodified** ZLUDA rather than needing a patch.
 
 ## Implemented instructions
 
 Moves and special registers: `MOV` `UMOV` `S2R` `S2UR` `CS2R` `ULDC` `SEL` `USEL` `PRMT` `UPRMT`
+Half precision: `HADD2` `HMUL2` `HFMA2` (including the `.F32` forms) `HMNMX2` `HSET2` `HSETP2` `F2FP`
 Integer: `IMAD` `UIMAD` `IADD3` `UIADD3` `IMNMX` `UIMNMX` `LOP3` `ULOP3` `SHF` `USHF` `LEA`
 `ULEA` `UCLEA` `ISETP` `UISETP`
 Floating point: `FADD` `FMUL` `FFMA` `FMNMX` `FSETP` `MUFU`
@@ -115,8 +151,6 @@ answer, which is worse than a refusal.
 
 Not implemented (each refuses explicitly):
 
-* Half precision: `HADD2`, `HMUL2`, `HFMA2`, `HSET2`, `HSETP2`, `F2FP`. PTX has `f16x2` forms for
-  these; the `.F32` accumulate variants need their semantics established empirically first.
 * Shared and local memory: `LDS`, `STS`, `LDL`, `STL` (needs the shared-size metadata and a
   `.shared` declaration), and descriptor-form addressing `[Rx+URy]`.
 * Double precision (`DADD`, `DMUL`, `DFMA`), integer dot products (`IDP`, `DP4A`), tensor cores
@@ -147,8 +181,10 @@ Numerical and semantic caveats where translation succeeds:
   address is a generic address after ptxas folded `cvta.to.global` away. Generic access is valid
   in any window, where `ld.global` would be undefined outside the global one.
 
-The single-thread interpreter cannot execute warp-cooperative kernels, so `SHFL` is validated
-structurally (it lifts and reassembles) but not yet numerically.
+`ptxinterp` has a warp mode that runs 32 lanes in lockstep, which is what lets `SHFL` be validated
+numerically. It does not model divergence: every active lane must take the same branch, and a
+predicated branch that only some lanes take raises rather than quietly computing with the wrong
+lane values. That covers the warp-uniform control flow ptxas produces for shuffle reductions.
 
 ## Licensing of what this uses
 

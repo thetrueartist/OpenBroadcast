@@ -135,6 +135,8 @@ class PtxBuilder:
     def read_b32(self, op) -> str:
         """A 32-bit value as a PTX operand usable where a .b32/.u32/.s32 source is expected."""
         if isinstance(op, Reg):
+            if op.sel:
+                raise LiftError(f"sub-word selector .{op.sel} on a 32-bit read of {op}")
             if op.is_zero:
                 base = "0"
             else:
@@ -217,6 +219,91 @@ class PtxBuilder:
             self.emit(f"abs.f32 {t}, {f};")
             f = t
         if neg:
+            t = self.tmp_f32()
+            self.emit(f"neg.f32 {t}, {f};")
+            f = t
+        return f
+
+    # Half-word swizzles select which 16-bit lane(s) a packed operand supplies. Implemented as a
+    # byte permute: each selector nibble picks a source byte, low nibble first.
+    SWIZZLE_PRMT = {"H0_H1": None, "": None, "H0_H0": 0x1010, "H1_H1": 0x3232, "H1_H0": 0x1032}
+
+    def read_f16x2(self, op) -> str:
+        """A packed f16x2 operand with its swizzle and per-lane negation applied."""
+        plain = _strip_float_mods(op)
+        if isinstance(plain, Reg):
+            plain = Reg(plain.num, plain.size, False, False, plain.invert, "")
+        elif isinstance(plain, Const):
+            plain = Const(plain.bank, plain.offset, plain.size, False, False)
+        value = self.read_b32(plain)
+        sel = getattr(op, "sel", "")
+        if sel not in self.SWIZZLE_PRMT:
+            raise LiftError(f"half-word selector .{sel} is not modelled")
+        prmt = self.SWIZZLE_PRMT[sel]
+        if prmt is not None:
+            t = self.tmp_b32()
+            self.emit(f"prmt.b32 {t}, {value}, 0, {prmt:#x};")
+            value = t
+        if getattr(op, "absolute", False):
+            t = self.tmp_b32()
+            self.emit(f"abs.f16x2 {t}, {value};")
+            value = t
+        if getattr(op, "neg", False):
+            t = self.tmp_b32()
+            self.emit(f"neg.f16x2 {t}, {value};")
+            value = t
+        return value
+
+    def materialize(self, value: str) -> str:
+        """Force an operand into a register.
+
+        Some PTX consumers accept only registers where the ISA also permits an immediate, so
+        instructions whose portability depends on it (lop3) route their sources through here.
+        """
+        if value.startswith("%"):
+            return value
+        t = self.tmp_b32()
+        self.emit(f"mov.b32 {t}, {value};")
+        return t
+
+    def read_f16_lane_as_f32(self, op, lane: int) -> str:
+        """One 16-bit lane of a packed operand, widened to f32.
+
+        Widening f16 to f32 is exact, so a comparison done on the widened values is identical to
+        the half-precision comparison, which is what lets the half compare instructions lower to
+        ordinary f32 predicates.
+        """
+        packed = self.read_f16x2(_without_float_mods(op))
+        if lane:
+            sh = self.tmp_b32()
+            self.emit(f"shr.u32 {sh}, {packed}, 16;")
+            packed = sh
+        h = self._fresh("h")
+        self.emit(f"cvt.u16.u32 {h}, {packed};")
+        f = self.tmp_f32()
+        self.emit(f"cvt.f32.f16 {f}, {h};")
+        if getattr(op, "absolute", False):
+            t = self.tmp_f32()
+            self.emit(f"abs.f32 {t}, {f};")
+            f = t
+        if getattr(op, "neg", False):
+            t = self.tmp_f32()
+            self.emit(f"neg.f32 {t}, {f};")
+            f = t
+        return f
+
+    def read_f16_lane0_as_f32(self, op) -> str:
+        """Lane 0 of a packed operand, widened to f32. Used by the `.F32` half instructions."""
+        packed = self.read_f16x2(_without_float_mods(op))
+        h = self._fresh("h")
+        self.emit(f"cvt.u16.u32 {h}, {packed};")
+        f = self.tmp_f32()
+        self.emit(f"cvt.f32.f16 {f}, {h};")
+        if getattr(op, "absolute", False):
+            t = self.tmp_f32()
+            self.emit(f"abs.f32 {t}, {f};")
+            f = t
+        if getattr(op, "neg", False):
             t = self.tmp_f32()
             self.emit(f"neg.f32 {t}, {f};")
             f = t
@@ -321,9 +408,20 @@ class PtxBuilder:
         return addr
 
 
+def _without_float_mods(op):
+    """Drop neg/abs but keep the sub-word selector, so they can be applied after widening."""
+    if isinstance(op, Reg):
+        return Reg(op.num, op.size, False, False, op.invert, op.sel)
+    if isinstance(op, Const):
+        return Const(op.bank, op.offset, op.size, False, False)
+    if isinstance(op, UReg):
+        return UReg(op.num, op.size, False)
+    return op
+
+
 def _strip_float_mods(op):
     if isinstance(op, Reg):
-        return Reg(op.num, op.size, False, False, op.invert)
+        return Reg(op.num, op.size, False, False, op.invert, op.sel)
     if isinstance(op, Const):
         return Const(op.bank, op.offset, op.size, False, False)
     if isinstance(op, UReg):
