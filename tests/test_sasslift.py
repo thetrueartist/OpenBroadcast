@@ -632,3 +632,81 @@ def test_saved_fuzz_regressions_all_pass():
     trials = fuzz.replay_regressions(tc, "sm_86", 64)
     bad = [t for t in trials if t.status not in fuzz.OK_STATUSES | fuzz.TOLERATED]
     assert not bad, [(t.seed, t.status, t.detail[:120]) for t in bad]
+
+
+# -- hardware validation harness -------------------------------------------------------------
+
+def test_corpus_bundle_is_committed_and_coherent():
+    """The corpus ships with the repository so the test machine needs no NVIDIA tools."""
+    import json
+    import zipfile
+    bundle = SL / "corpus.zip"
+    assert bundle.is_file(), "compat/sasslift/corpus.zip is missing"
+    with zipfile.ZipFile(bundle) as z:
+        names = z.namelist()
+        manifest_name = next(n for n in names if n.endswith("manifest.json"))
+        manifest = json.loads(z.read(manifest_name))
+        exported = [k for k in manifest["kernels"] if k["status"] == "ok"]
+        assert exported, "the bundle exports no kernels"
+        assert manifest["format_version"] >= 2
+        for entry in exported:
+            stem = manifest_name.rsplit("/", 1)[0]
+            assert f"{stem}/{entry['name']}/lifted.ptx" in names, entry["name"]
+            assert f"{stem}/{entry['name']}/data.npz" in names, entry["name"]
+            # every parameter must be either a buffer or a scalar, in signature order
+            known = set(entry["buffers"]) | {s["name"] for s in entry["scalars"]}
+            assert set(entry["parameter_order"]) == known, entry["name"]
+
+
+def test_expected_values_claim_no_gpu_involvement():
+    import json
+    import zipfile
+    with zipfile.ZipFile(SL / "corpus.zip") as z:
+        name = next(n for n in z.namelist() if n.endswith("manifest.json"))
+        manifest = json.loads(z.read(name))
+    note = manifest["how_expected_values_were_produced"]
+    assert "No GPU was involved" in note
+
+
+def test_simulated_hardware_run_passes_the_whole_corpus(tmp_path):
+    """Runs the shipped corpus through the interpreter, which exercises the harness itself."""
+    import subprocess
+    r = subprocess.run([sys.executable, str(SL / "hw_validate.py"), "--corpus",
+                        str(SL / "corpus.zip"), "--out", str(tmp_path / "res"),
+                        "--simulate", "--iterations", "1", "--timeout", "600"],
+                       capture_output=True, text=True, timeout=3000)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
+    assert "SIMULATED" in r.stdout
+    report = (tmp_path / "res" / "report.md").read_text()
+    assert "not evidence about any hardware" in report
+    import json
+    data = json.loads((tmp_path / "res" / "results.json").read_text())
+    assert data["simulated"] is True
+    assert data["summary"]["wrong_result"] == 0
+    assert data["summary"]["errored"] == 0
+    assert data["summary"]["correct"] == data["summary"]["kernels_run"]
+    assert all(c["ok"] for c in data["memory_checks"]), data["memory_checks"]
+
+
+def test_gpu_runner_reports_a_clear_error_without_a_driver():
+    """On a machine with no CUDA driver the harness must say so, not crash."""
+    import gpu_runner
+    with pytest.raises(gpu_runner.CudaError) as e:
+        gpu_runner.Cuda("definitely-not-a-real-library.so")
+    assert "load the CUDA driver library" in str(e.value)
+
+
+def test_hw_validate_dependency_check_reports_fixes():
+    import hw_validate
+    checks = hw_validate.check_dependencies(install=False)
+    names = {c["name"] for c in checks}
+    assert {"python", "numpy"} <= names
+    for c in checks:
+        assert c["ok"] or c["fix"], c
+
+
+def test_simulated_driver_is_never_mistaken_for_hardware():
+    import sim_driver
+    info = sim_driver.SimulatedCuda().device_info()
+    assert "NOT a GPU" in info.name
+    assert "simulated" in info.driver_library

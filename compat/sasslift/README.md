@@ -47,6 +47,12 @@ names an aligned pair as `R2.64`. No type inference runs anywhere in this lifter
 | `testkernels.py` | the self-authored validation corpus |
 | `validate.py` | the whole differential pipeline |
 | `to_amd.py` | lifted PTX through ZLUDA's compiler to AMD code objects |
+| `fuzz.py` | differential fuzzing with randomly generated CUDA programs |
+| `gpu_runner.py` | runs PTX on a real GPU over the CUDA Driver API, in pure Python |
+| `export_corpus.py` | builds `corpus.zip`: lifted PTX, inputs and expected outputs |
+| `hw_validate.py` | runs the corpus on a GPU and writes a report |
+| `sim_driver.py` | an interpreter-backed driver, to test the harness without a GPU |
+| `windows_hw_test.py` | the single command for hardware validation on Windows |
 
 ```
 python compat/sasslift/toolchain.py          # fetch and verify the public NVIDIA tools
@@ -54,6 +60,28 @@ python compat/sasslift/lift.py --cu kernels/smoke.cu
 python compat/sasslift/validate.py           # the full corpus
 python compat/sasslift/to_amd.py --zoc <ZLUDA>/target/release/zoc
 ```
+
+## Validating on real hardware
+
+The corpus ships in this repository as `corpus.zip`, carrying each kernel's lifted PTX, its
+input buffers and its expected outputs. Those expectations were produced here with no GPU, by
+interpreting NVIDIA's own PTX for the same source, and every exported kernel was additionally
+checked to give bit-identical results from its lifted PTX. So the test machine needs only Python
+and NumPy: no CUDA toolkit, no NVIDIA tools, no compiler.
+
+```
+python compat\sasslift\windows_hw_test.py --dir C:\sasslift
+```
+
+That checks Python and NumPy, finds or builds a patched ZLUDA, checks the AMD driver and
+HIP_PATH, runs every kernel **in its own subprocess** so a hang or driver crash is recorded
+against one kernel instead of ending the run, compares results bit-for-bit (treating NaN
+payloads as equal, since IEEE 754 leaves them unspecified), exercises memory transfer and
+synchronisation, measures PTX translation time, cached reload time, launch latency and
+throughput, and writes `results\report.md` plus a zip.
+
+`--simulate` rehearses the whole flow through this project's interpreter instead of a GPU. It
+tests the harness and is never hardware evidence; the report says so in its first line.
 
 ## How correctness is established
 
@@ -82,6 +110,34 @@ Two details of the method that turned out to matter:
   histograms with the original is reported as a fidelity signal, never as pass/fail. `LEA.HI` is
   lowered here to explicit 64-bit shift-and-add PTX, from which ptxas re-selects `IADD3` plus
   `SHF.R.U64` rather than regenerating `LEA.HI`: different encoding, bit-identical results.
+
+### Differential fuzzing
+
+`fuzz.py` builds random expression trees over int, uint, float, half and double, renders them as
+ordinary CUDA kernels, and puts each through the same pipeline. The oracle needs no model of
+floating point, because both sides run the same interpreter and ptxas contraction is excluded;
+integer trees are additionally evaluated in NumPy as a third implementation. Inputs are drawn
+from an edge-case pool (NaN, infinities, signed zeros, subnormals, extremes, integer overflow)
+as well as at random. A failure is shrunk to a minimal expression and saved under
+`regressions/`, which `--regressions` replays and the test suite asserts on.
+
+It found five real bugs that the hand-written kernels did not:
+
+* `IMAD.HI` adds a **64-bit** addend from a register pair, not a 32-bit addend of the high word.
+  ptxas's integer division depends on it, so every integer divide and modulo was wrong.
+* `LOP3`'s secondary predicate output is set when the result is **non-zero**; inverted, the
+  divide-by-zero fallback fired unconditionally.
+* Float immediates are **values, not bit patterns**: nvdisasm prints them as a decimal when
+  fractional and as a hex integer when integral, so `FADD`'s `-0x1` is `-1.0` and `0x64` is
+  `100.0`. Untyped `MOV` does print raw bits, and that split is exactly the typed-read design.
+* `FSEL`'s immediate follows the float rule too.
+* `I2F` ignored its rounding mode, which ptxas relies on to make a reciprocal estimate err
+  downward.
+
+It also found three bugs in this project's own interpreter that had been weakening the oracle:
+Python's order-dependent NaN handling in min/max instead of PTX's "return the other operand";
+float-to-float integral rounding being a no-op, so `truncf` compared equal while neither side
+computed it; and that rounding dropping the sign of zero, where the lifted PTX had been right.
 
 ### Current result
 
