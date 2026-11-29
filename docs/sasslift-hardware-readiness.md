@@ -93,7 +93,7 @@ speed and mean nothing. Real figures will be microseconds.
 | claim | evidence | strength |
 | --- | --- | --- |
 | The lifted PTX computes what the SASS computes | 26/26 hand-written kernels bit-identical to NVIDIA's own PTX for the same source, and to an independent NumPy model where one exists | strong, but it is the *interpreter's* reading of both |
-| …including on adversarial inputs | differential fuzzing: a 4000-trial campaign over int, uint, float, half and double at expression depth 4 gave 2625 ok, 1341 refused, **2 mismatches and zero model disagreements**, and both mismatches were already-known issues since fixed. Input pools include NaN, both infinities, subnormals, signed zeros, INT_MIN and overflow boundaries | strong |
+| …including on adversarial inputs | differential fuzzing: 4000 trials gave **2 mismatches and zero model disagreements**, and a further 3000 on the fixed code gave **1**, which was the known `abs(INT_MIN)` undefined-behaviour case. Input pools cover NaN, both infinities, subnormals, signed zeros, INT_MIN and overflow boundaries | strong for unsigned and float; see the caveat below for signed |
 | The lifted PTX is accepted by ZLUDA | all 26 compile to gfx1201 code objects through **unmodified** ZLUDA | strong, and it is a real compile, not a parse |
 | The lifted PTX *runs correctly* on an RX 9070 XT | **none** | this is what the run is for |
 | Translation is deterministic | byte-identical across repeated lifts, repeated parses and different orderings | strong |
@@ -124,6 +124,19 @@ at all because a product "cannot" be negative, and `abs(b) % x` with `b = INT_MI
 `abs.s32` + `rem.s32` in the PTX while the SASS drops the dividend's sign fix-up. Elements whose
 value is reachable only through overflow are excluded from both comparisons, because no answer
 there is the correct one.
+
+**A caveat on signed integers, which the trial count hides.** Signed overflow is undefined, so
+elements whose value is reachable only through it are excluded from the comparison — and on a
+depth-4 tree with several multiplies, that is a lot of them. Measured: **42% of signed elements
+remain comparable**, against **100% for unsigned**. It was 30% until the input pool was changed
+to span magnitudes instead of drawing uniformly from all of int32, which made nearly every
+product overflow and also meant small values were never tested at all. A further 3% of signed
+trees are undefined for *every* input and are now skipped outright rather than compared.
+
+So the signed-integer evidence is weaker than its trial count suggests. What carries the
+integer coverage is the unsigned path, which has no undefined behaviour and compares every
+element, and the fact that the lifter uses the same opcode handlers for both — signedness is a
+modifier on shared code, not a separate path.
 
 The 33% refusal rate is almost entirely one thing: the correctly-rounded float and double
 divide, sqrt and reciprocal expansion, which is refused by design (below). Refusals occur only

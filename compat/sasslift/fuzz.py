@@ -120,7 +120,17 @@ class Generator:
         if r < 0.55:
             # the shift amount is masked in the rendered source: shifting by >= width is
             # undefined in C, and an undefined program is not a useful differential test
-            return Node("bin", self.pick(INT_SHIFT), [self.gen(depth - 1), self.gen(depth - 1)])
+            op = self.pick(INT_SHIFT)
+            lhs, rhs = self.gen(depth - 1), self.gen(depth - 1)
+            if op == "<<" and self.dtype == "int" and lhs.kind == "const" and lhs.value < 0:
+                # Left-shifting a negative value is undefined for signed types before C++20,
+                # and a negative *constant* makes it undefined for every input, so the whole
+                # tree becomes untestable rather than merely partly so. Measured at 14% of
+                # signed trees before this. A negative value arriving through a variable is
+                # left alone: that is undefined per element, which the mask handles, and the
+                # remaining elements still test real behaviour.
+                lhs = replace(lhs, value=-lhs.value)
+            return Node("bin", op, [lhs, rhs])
         if r < 0.65:
             return Node("bin", self.pick(INT_DIV), [self.gen(depth - 1), self.gen(depth - 1)])
         if r < 0.75:
@@ -382,8 +392,21 @@ def make_pool_inputs(rng: np.random.Generator, dtype: str, count: int,
         if np_dt.kind == "f":
             base = rng.uniform(-8, 8, count).astype(np_dt)
         else:
-            base = rng.integers(np.iinfo(np_dt).min, np.iinfo(np_dt).max, count,
-                                dtype=np_dt)
+            # Varied magnitudes rather than uniform over the whole range. Drawing uniformly
+            # from all of int32 has two costs: small values essentially never appear, so the
+            # low-magnitude arithmetic real kernels do is never tested; and the product of two
+            # such values overflows almost always, which is undefined for signed types, so the
+            # undefined-behaviour mask then excludes the element and the trial compares
+            # nothing. Measured: 30% of elements comparable before this, which made the
+            # integer fuzzing far weaker than its trial count suggested.
+            #
+            # Choosing the bit width first keeps the full range reachable while making most
+            # elements small enough to compute defined results.
+            width = rng.integers(0, 32, count)
+            mag = (rng.random(count) * (2.0 ** width)).astype(np.int64)
+            if np_dt.kind == "i":
+                mag *= np.where(rng.random(count) < 0.5, -1, 1)
+            base = (mag & 0xFFFFFFFF).astype(np.uint32).astype(np_dt)
         picks = rng.random(count) < edge_fraction
         chosen = np.array([pool[int(k)] for k in rng.integers(0, len(pool), count)],
                           dtype=np_dt)
@@ -454,7 +477,21 @@ def run_trial(tc: Toolchain, seed: int, dtype: str, arch: str, depth: int, n: in
             # lift that faithfully reproduces the SASS must not be called wrong for that.
             defined = {"out": ~ub[0]}
             if not defined["out"].any():
-                model, defined = None, None
+                # Every element is undefined, so there is nothing left to compare and the
+                # trial proves nothing either way. An expression can reach this honestly: a
+                # subtree like `(-64) << b` shifts a negative value whatever the inputs are,
+                # which is undefined for signed types, and the whole tree inherits it.
+                #
+                # Discarding the mask here and comparing anyway -- which is what this used to
+                # do -- is the one wrong answer, because it reports a faithful lift of a
+                # program with no defined behaviour as a mismatch.
+                spec = spec_for(f"fz{seed}", dtype, tree, inputs, n, None)
+                return (Trial(seed=seed, dtype=dtype, source=spec.source,
+                              status="all_inputs_undefined",
+                              detail="every element depends on C++ undefined behaviour",
+                              expression=render(tree, dtype), opcodes=[],
+                              tree_size=tree.size()),
+                        tree, spec)
     spec = spec_for(f"fz{seed}", dtype, tree, inputs, n, model)
     if defined is not None:
         spec.extra["model_defined"] = defined
@@ -512,7 +549,8 @@ def minimise(tc: Toolchain, seed: int, dtype: str, arch: str, tree: Node,
 # -- regressions ----------------------------------------------------------------------------
 
 def save_regression(trial: Trial, minimal_expr: str,
-                    undefined: np.ndarray | None = None) -> Path:
+                    undefined: np.ndarray | None = None,
+                    inputs: dict[str, np.ndarray] | None = None) -> Path:
     """Write a failing case to disk so it is replayed on every later run.
 
     `undefined`, when given, is the per-element mask of elements whose value depends on C++
@@ -530,6 +568,14 @@ def save_regression(trial: Trial, minimal_expr: str,
     }
     if undefined is not None and undefined.any():
         body["undefined_indices"] = [int(i) for i in np.nonzero(undefined)[0]]
+    if inputs is not None:
+        # The inputs are stored, not regenerated from the seed on replay. A regression has to
+        # be self-contained: tuning the input pool -- which this project has done, to stop
+        # drawing uniformly from all of int32 -- otherwise silently changes what every saved
+        # case tests, and invalidates the undefined_indices recorded beside it.
+        body["inputs"] = {k: [int(x) if v.dtype.kind in "iu" else float(x) for x in v]
+                          for k, v in inputs.items()}
+        body["input_dtypes"] = {k: str(v.dtype) for k, v in inputs.items()}
     path.write_text(json.dumps(body, indent=1))
     return path
 
@@ -546,8 +592,15 @@ def replay_regressions(tc: Toolchain, arch: str, n: int) -> list[Trial]:
         dtype = case["dtype"]
         expr = case.get("minimal_expression") or case["expression"]
         name = f"rg{case['seed']}"
-        rng = np.random.default_rng(case["seed"])
-        inputs = make_pool_inputs(rng, dtype, n * (2 if dtype == "half" else 1), 0.5)
+        if case.get("inputs"):
+            dts = case.get("input_dtypes", {})
+            inputs = {k: np.array(v, dtype=np.dtype(dts.get(k, NPDTYPE[dtype])))
+                      for k, v in case["inputs"].items()}
+            n = len(next(iter(inputs.values()))) // (2 if dtype == "half" else 1)
+        else:
+            # Older regression files predate stored inputs and regenerate them from the seed.
+            rng = np.random.default_rng(case["seed"])
+            inputs = make_pool_inputs(rng, dtype, n * (2 if dtype == "half" else 1), 0.5)
         per = 2 if dtype == "half" else 1
         bd = NPDTYPE[dtype] if dtype != "double" else "float32"
         spec = KernelSpec(name=name, source=kernel_source(name, dtype, expr),
@@ -575,7 +628,10 @@ OK_STATUSES = {"ok"}
 # A refusal is a coverage gap, not a correctness failure: the lifter declined to translate rather
 # than emitting something it could not justify. Interpreter limits are likewise not lifter bugs.
 TOLERATED = {"refused", "interpreter_failed_on_nvidia_ptx", "compile_failed",
-             "interpreter_failed_on_lifted_ptx"}
+             "interpreter_failed_on_lifted_ptx",
+             # The generated program has no defined behaviour on any input, so there is
+             # nothing to compare: not a lifter failure, and not a pass either.
+             "all_inputs_undefined"}
 
 
 def main() -> int:
@@ -651,7 +707,7 @@ def main() -> int:
                 except Exception:  # noqa: BLE001
                     ub = []
                 undefined = ub[0] if ub else None
-            path = save_regression(trial, minimal, undefined)
+            path = save_regression(trial, minimal, undefined, inputs)
             failures.append(trial)
             print(f"\nFAILURE seed={seed} type={dtype} status={trial.status}")
             print(f"  {trial.detail[:200]}")

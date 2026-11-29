@@ -1489,3 +1489,113 @@ def test_a_fuzz_harness_error_is_reported_not_just_counted():
     printed = [ln for ln in block.splitlines() if "print(" in ln and "harness error" in ln]
     assert printed, "harness errors are not printed"
     assert not any("a.quiet" in ln for ln in printed), "harness errors are hidden by --quiet"
+
+
+# -- wholly undefined generated programs ----------------------------------------------------
+
+def test_a_wholly_undefined_tree_is_skipped_not_compared():
+    """If every element is undefined there is nothing to compare, and comparing is wrong.
+
+    A subtree that shifts a value which is negative for every input is undefined for signed
+    types before C++20, and the whole tree inherits it. The fuzzer used to discard the mask in
+    that case and compare everything, which reported a faithful lift of a program with no
+    defined behaviour as a mismatch. The seed is searched for rather than pinned, so a change
+    to the generator cannot quietly turn this test into a no-op.
+    """
+    import numpy as np
+
+    import fuzz
+    import toolchain
+    tc = toolchain.Toolchain(fetch_missing=False)
+    if not tc.available():
+        pytest.skip("pinned NVIDIA tools not present")
+    target = None
+    for seed in range(70000, 70600, 2):
+        rng = np.random.default_rng(seed)
+        tree = fuzz.Generator(rng, "int").gen(4)
+        pool = fuzz.make_pool_inputs(rng, "int", 64, 0.5)
+        env = {"a": pool["xa"], "b": pool["xb"], "c": pool["xc"]}
+        ub: list = []
+        try:
+            fuzz.eval_int(tree, env, signed=True, undefined=ub)
+        except Exception:  # noqa: BLE001
+            continue
+        if ub and ub[0].all():
+            target = seed
+            break
+    assert target is not None, "no wholly undefined tree found to test with"
+    trial, _, _ = fuzz.run_trial(tc, target, "int", "sm_86", 4, 64, 0.5)
+    assert trial.status == "all_inputs_undefined", trial.status
+    assert "undefined behaviour" in trial.detail
+    assert trial.status in fuzz.TOLERATED       # not counted as a failure
+
+
+def test_the_generator_does_not_left_shift_a_negative_constant():
+    """That is undefined for every input, so the trial can never test anything."""
+    import numpy as np
+
+    import fuzz
+
+    def bad(node):
+        if (node.kind == "bin" and node.op == "<<" and node.kids
+                and node.kids[0].kind == "const" and node.kids[0].value < 0):
+            return True
+        return any(bad(k) for k in node.kids)
+
+    offenders = 0
+    for seed in range(70000, 70400, 2):
+        tree = fuzz.Generator(np.random.default_rng(seed), "int").gen(4)
+        if bad(tree):
+            offenders += 1
+    assert offenders == 0, f"{offenders} trees left-shift a negative constant"
+
+
+def test_undefined_behaviour_masking_leaves_enough_to_test():
+    """The mask must not be so broad that the integer fuzzing stops proving anything.
+
+    Unsigned arithmetic wraps by definition, so every element must stay comparable. Signed
+    arithmetic genuinely loses some: a depth-4 tree with several multiplies will overflow
+    somewhere for many inputs, and those elements have no single correct answer. The floor
+    here is a regression guard -- it was 30% when the input pool drew uniformly from all of
+    int32, which made products overflow almost always.
+    """
+    import numpy as np
+
+    import fuzz
+    frac = {}
+    for dtype in ("int", "uint"):
+        total = tested = 0
+        for seed in range(70000, 70200, 2):
+            rng = np.random.default_rng(seed)
+            tree = fuzz.Generator(rng, dtype).gen(4)
+            pool = fuzz.make_pool_inputs(rng, dtype, 64, 0.5)
+            env = {"a": pool["xa"], "b": pool["xb"], "c": pool["xc"]}
+            ub: list = []
+            try:
+                fuzz.eval_int(tree, env, signed=(dtype == "int"), undefined=ub)
+            except Exception:  # noqa: BLE001
+                continue
+            if not ub:
+                continue
+            total += ub[0].size
+            tested += int((~ub[0]).sum())
+        assert total, f"no {dtype} trees evaluated"
+        frac[dtype] = tested / total
+    assert frac["uint"] == 1.0, "unsigned arithmetic has no undefined behaviour to mask"
+    assert frac["int"] > 0.38, f"only {100 * frac['int']:.0f}% of signed elements comparable"
+
+
+def test_integer_inputs_span_magnitudes():
+    """Drawing uniformly from all of int32 means small values never appear.
+
+    Real kernels do small-magnitude arithmetic, and a pool that never produces it leaves that
+    untested while also overflowing on nearly every multiply.
+    """
+    import numpy as np
+
+    import fuzz
+    pool = fuzz.make_pool_inputs(np.random.default_rng(1), "int", 4000, 0.5)["xa"]
+    v = np.abs(pool.astype(np.int64))
+    assert (v < 1000).mean() > 0.25, "too few small values"
+    assert (v > 1 << 24).mean() > 0.05, "too few large values"
+    assert pool.min() < -(1 << 30) and pool.max() > (1 << 30), "full range unreachable"
