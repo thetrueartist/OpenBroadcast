@@ -41,6 +41,7 @@ not show that anything will run.
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on the user's RX 9070 XT |
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; **three blockers in ZLUDA found, two fixed**, the third is the engine's SASS-only kernels |
+| 4 | Standalone SASS-to-PTX lifter (independent capability, not applied to any NVIDIA engine) | done, section 5b: 13/13 self-authored kernels bit-exact against NVIDIA's own PTX, 13/13 compiling to `gfx1201` through unmodified ZLUDA |
 | 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
@@ -334,6 +335,55 @@ driver, so the model, weights and kernels stay NVIDIA's. It has not been started
 It requires disassembling those kernels, which needs your go-ahead (see the
 legal notes).
 
+### 5b. A standalone SASS-to-PTX lifter [V]
+
+Section 5a establishes that the remaining blocker for the denoiser is kernels that exist only as
+Ampere machine code, with no PTX for ZLUDA to translate. Whether that specific engine's kernels
+may be translated is a licensing question, assessed separately in section 6 and not decided by
+this document. The *capability* is a general one, and `compat/sasslift/` implements it
+independently: a binary translator from `sm_86` SASS to PTX, developed and validated only against
+CUDA kernels written for this project and compiled with NVIDIA's public nvrtc, ptxas and nvdisasm.
+It contains no model weights, no kernels taken from any product and no decryption.
+
+Design note: the published SASS lifters (NVLift, NDSS BAR 2026, 47 instructions on SM75; CuLifter,
+arXiv 2604.27486, SM75/90/100/120 but not SM86) both target LLVM IR and must therefore recover
+register types, because SASS registers are untyped 32-bit slots. Targeting PTX removes that
+problem rather than solving it: PTX instructions carry their own type while `.b32` registers do
+not, so every SASS register becomes one `.b32` register and each instruction builds typed views
+with free `mov.b32` bitcasts. No type inference runs anywhere.
+
+Measured, with no GPU involved:
+
+| | |
+|---|---:|
+| self-authored kernels whose lifted PTX is bit-identical to NVIDIA's own PTX **and** to an independent NumPy model | **13 / 13** |
+| distinct SASS opcode-and-modifier forms those kernels cover | 53 |
+| lifted kernels that compile to AMD `gfx1201` (RDNA4) code objects through **unmodified** ZLUDA | **13 / 13** |
+| SASS opcodes implemented | 64 |
+
+The code objects are genuine (ELF machine `0xe0`, OS/ABI `0x40` AMDHSA, target
+`amdgcn-amd-amdhsa-unknown-gfx1201`). Compiling is not executing: no GPU has run any of it. The
+numerical claim is about the middle step, where NVIDIA's own compiler output for the same source
+is the ground truth.
+
+Two methodological points worth recording, because both initially looked like translation bugs:
+
+- ptxas contracts a multiply and an add into `FFMA` by default, removing a rounding, so SASS is
+  not numerically equivalent to the PTX it came from. The equivalence pass must build with
+  `--fmad=false`; otherwise a correct lift disagrees, by an unbounded relative amount in an
+  expression that cancels.
+- Reassembling the lifted PTX and comparing opcode histograms is a fidelity signal, not a
+  correctness criterion. `LEA.HI` lowers to explicit shift-and-add, from which ptxas re-selects
+  `IADD3` plus `SHF.R.U64`: different encoding, bit-identical results.
+
+It also found two legal PTX forms ZLUDA (`eb89ae3`) does not parse: `lop3.b32` is not implemented
+at all, and neither is `set.CmpOp.BoolOp.f16x2.f16x2`. Both are worth fixing upstream (category
+2). The lifter avoids depending on either, which is why the AMD result above needs no ZLUDA patch.
+
+Gaps and numerical caveats are listed in `compat/sasslift/README.md` rather than here; the
+significant ones are shared and local memory, tensor cores, double precision, atomics, and the
+fact that `MUFU` maps to PTX `.approx` forms whose bit pattern is device-specific by nature.
+
 ### ZLUDA's parser on NVIDIA's real PTX (measured)
 
 ZLUDA's own `ptx_parser`, run over every PTX module NVIDIA ships with the
@@ -444,6 +494,13 @@ A technical document, not legal advice. Each step is assessed on its own.
   the program's hardware queries for the device that will run it. The check it
   answers is a hardware capability check, not a measure controlling access to
   the model.
+- **The standalone lifter (section 5b)** is developed and tested only on kernels written for this
+  project and compiled with NVIDIA's public compiler. Deriving an instruction set's behaviour by
+  differential testing against a compiler's own output, using inputs you wrote, raises none of the
+  questions below: nothing is decompiled, and the tool is a translator in the same sense as QEMU's
+  TCG, Rosetta or ZLUDA's existing PTX front end. Whether any particular proprietary program may
+  then be run through it is a separate question about that program and its licence, not about the
+  translator, and this project has not applied it to NVIDIA's engine kernels.
 - **Translating the engine's SASS-only kernels (section 5a, item 4)** would mean
   decompiling NVIDIA program code that its loader hands to the driver, at load
   time, so that an independently created program (ZLUDA) can run it. That is the
