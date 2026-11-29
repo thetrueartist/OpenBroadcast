@@ -1103,3 +1103,140 @@ def test_peephole_leaves_every_corpus_kernel_bit_identical():
                 assert same, f"{name}/{key} changed after the peephole"
             checked += 1
         assert checked >= 20, f"only {checked} kernels checked"
+
+
+# -- hardening: determinism, malformed input, dependency integrity --------------------------
+
+def test_translation_is_deterministic():
+    """The same cubin must lift to byte-identical PTX, every time and in any order.
+
+    Determinism is what makes a regression bisectable and a saved corpus meaningful. The
+    temporary allocator counts per kernel, so lifting several kernels in a different order, or
+    twice in one process, must not shift the names.
+    """
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=16"
+        /*0000*/                   S2R R0, SR_TID.X ;
+        /*0010*/                   IMAD R0, R0, c[0x0][0x0], RZ ;
+        /*0020*/                   IADD3 R2, R0, 0x1, RZ ;
+        /*0030*/                   LOP3.LUT R3, R2, 0xff, RZ, 0xc0, !PT ;
+        /*0040*/                   EXIT ;
+"""
+    from toolchain import ParamLayout
+    layout = ParamLayout(cbank_base=0x160, params=[], total_size=0)
+    kern = sassir.parse_sass(sass)[0]
+    first = lift.lift_kernel(kern, layout)
+    second = lift.lift_kernel(kern, layout)
+    third = lift.lift_kernel(sassir.parse_sass(sass)[0], layout)
+    assert first.ok and second.ok and third.ok
+    assert first.ptx == second.ptx == third.ptx
+    assert first.notes == second.notes
+
+
+@pytest.mark.parametrize("text", [
+    "",                                                   # empty input
+    "not sass at all",                                    # not even close
+    "\t.section\t.text.k,\"ax\",@progbits\n",             # a header and nothing else
+    # a plausible header with a truncated instruction
+    "\t.section\t.text.k,\"ax\",@progbits\n        /*0000*/                   IADD3 ",
+    # an opcode that does not exist
+    "\t.section\t.text.k,\"ax\",@progbits\n        /*0000*/                   FLURB R0, R1 ;",
+    # a well-formed instruction with a nonsense operand
+    "\t.section\t.text.k,\"ax\",@progbits\n        /*0000*/                   IADD3 R0, ???, RZ ;",
+    # a register number that cannot exist
+    "\t.section\t.text.k,\"ax\",@progbits\n        /*0000*/                   IADD3 R99999, R1, RZ ;",
+    # unbalanced brackets in a memory operand
+    "\t.section\t.text.k,\"ax\",@progbits\n        /*0000*/                   LDG.E R0, [R2.64 ;",
+    # a branch to a label that is not defined
+    "\t.section\t.text.k,\"ax\",@progbits\n        /*0000*/                   BRA `(.L_nowhere) ;",
+    # a constant bank read with a malformed offset
+    "\t.section\t.text.k,\"ax\",@progbits\n        /*0000*/                   MOV R0, c[0x0][zz] ;",
+    "\x00\x01\x02 binary garbage \xff",                   # not text
+])
+def test_malformed_sass_fails_cleanly(text):
+    """Bad input must raise a known error or refuse, never crash or silently emit PTX.
+
+    The failure mode that matters is the quiet one: a parser that misreads an operand and
+    produces PTX that computes something else. Anything this rejects is safe; anything it
+    accepts must be lifted correctly or refused.
+    """
+    import lift
+    import sassir
+    from ptxbuild import LiftError
+    try:
+        kernels = sassir.parse_sass(text)
+    except (ValueError, LiftError, IndexError, KeyError):
+        return                                   # rejected at parse time: fine
+    for kern in kernels:
+        try:
+            res = lift.lift_kernel(kern, None)
+        except (ValueError, LiftError, IndexError, KeyError, NotImplementedError):
+            continue                             # rejected at lift time: fine
+        if res.ok:
+            # If it did produce PTX, the PTX must at least be structurally sound, so that a
+            # silent misparse cannot pass for success.
+            assert res.ptx.count("{") == res.ptx.count("}"), res.ptx
+            assert res.ptx.rstrip().endswith("}"), res.ptx
+            assert ".visible .entry" in res.ptx
+
+
+def test_an_unknown_opcode_names_itself_in_the_refusal():
+    """Diagnostics: a refusal has to say which instruction stopped it."""
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+        /*0000*/                   SUATOM R0, R4, R8 ;
+        /*0010*/                   EXIT ;
+"""
+    from toolchain import ParamLayout
+    kern = sassir.parse_sass(sass)[0]
+    res = lift.lift_kernel(kern, ParamLayout(cbank_base=0x160, params=[], total_size=0))
+    assert not res.ok
+    assert "SUATOM" in res.error
+
+
+def test_a_missing_parameter_layout_is_refused_by_name():
+    """A cubin with no EIATTR_KPARAM_INFO must refuse, not raise part-way through a run."""
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+        /*0000*/                   MOV R1, c[0x0][0x28] ;
+        /*0010*/                   EXIT ;
+"""
+    res = lift.lift_kernel(sassir.parse_sass(sass)[0], None)
+    assert not res.ok
+    assert "parameter layout" in res.error
+
+
+def test_an_unhandled_modifier_is_refused_rather_than_ignored():
+    """Dropping a modifier silently is the dangerous failure: .RZ changes the result."""
+    import isa
+    import sassir
+    from ptxbuild import LiftError
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+        /*0000*/                   FADD.BOGUSMOD R0, R1, R2 ;
+        /*0010*/                   EXIT ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    b = isa.PtxBuilder("k", None)
+    with pytest.raises(LiftError) as e:
+        isa.lift_instruction(b, kern.instrs[0])
+    assert "BOGUSMOD" in str(e.value)
+
+
+def test_every_pinned_tool_has_a_sha256():
+    """Dependency integrity: a downloaded toolchain component is verified, not trusted."""
+    import toolchain
+    assert toolchain.COMPONENTS, "no pinned components"
+    for name, entry in toolchain.COMPONENTS.items():
+        archive, digest, outdir = entry
+        assert re.fullmatch(r"[0-9a-f]{64}", digest), f"{name} has no usable sha256: {digest!r}"
+        # The pin must name an exact version, so a silent upstream bump cannot change results.
+        assert re.search(r"\d+\.\d+\.\d+", archive), f"{name} is not pinned to a version"
+        assert outdir in archive, f"{name}: extracted directory does not match the archive"

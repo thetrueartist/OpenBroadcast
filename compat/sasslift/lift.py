@@ -56,6 +56,14 @@ def _param_alignment(size: int) -> int:
 
 def _emit_params(b: PtxBuilder, kernel: str, layout: ParamLayout) -> list[str]:
     """Declare parameters as byte arrays and load each 4-byte chunk into a register."""
+    if layout is None:
+        # The cubin carried no parameter information for this kernel, so the layout of the
+        # constant bank is unknown and any parameter read would be a guess. Refuse by name
+        # rather than failing with an AttributeError part-way through a corpus run.
+        raise LiftError(
+            f"{kernel}: the cubin declares no parameter layout (.nv.info is missing its "
+            "EIATTR_KPARAM_INFO entries), so the constant-bank offsets of the kernel's "
+            "arguments are unknown and cannot be reconstructed")
     decls, loads = [], []
     for p in layout.sorted_params():
         name = f"{kernel}_param_{p.ordinal}"
@@ -216,7 +224,14 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                          ".nv.shared section size")
             return res
         b.shared_symbol = f"{kernel.name}_smem"
-    chunks = _emit_params(b, kernel.name, layout)
+    try:
+        chunks = _emit_params(b, kernel.name, layout)
+    except LiftError as e:
+        # Every LiftError must come back as a refusal on the result, not as an exception: a
+        # caller lifting a whole corpus has to be able to record one kernel's refusal and
+        # carry on, which is exactly what export_corpus.py and fuzz.py do.
+        res.error = str(e)
+        return res
     split = chunks.index("PARAMS_END")
     param_decls, param_loads = chunks[:split], chunks[split + 1:]
 
