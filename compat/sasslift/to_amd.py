@@ -15,6 +15,7 @@ validate.py.
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import re
 import struct
@@ -71,6 +72,44 @@ def compile_ptx(zoc: Path, ptx: str, arch: str) -> tuple[bool, str, dict]:
         return True, "", info
 
 
+def _compile_corpus(zoc: Path, corpus: Path, arch: str, json_out: str) -> int:
+    """Compile every kernel's lifted PTX straight out of a corpus archive.
+
+    `to_amd.py` without this lifts the test kernels again, which needs the NVIDIA toolchain and
+    covers only the hand-written ones. The corpus carries the PTX for the generated kernels as
+    well, so this checks the whole set that the hardware run will execute, and checks exactly
+    the bytes it will execute rather than a fresh lift of the same source.
+    """
+    import tempfile
+    import zipfile
+    with zipfile.ZipFile(corpus) as z:
+        root = "corpus"
+        manifest = json.loads(z.read(f"{root}/manifest.json"))
+        rows = []
+        for entry in manifest["kernels"]:
+            if entry["status"] != "ok":
+                continue
+            ptx = z.read(f"{root}/{entry['name']}/lifted.ptx")
+            fd, path = tempfile.mkstemp(suffix=".ptx")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(ptx)
+                r = subprocess.run([str(zoc), "--arch", arch, path],
+                                   capture_output=True, text=True)
+            finally:
+                os.unlink(path)
+            rows.append({"kernel": entry["name"], "ok": r.returncode == 0,
+                         "detail": "" if r.returncode == 0
+                                   else (r.stderr or r.stdout).strip()[:200]})
+    good = [r for r in rows if r["ok"]]
+    for r in rows:
+        print(f"  {'ok ' if r['ok'] else 'FAIL'} {r['kernel']:<28}{r['detail']}")
+    print(f"\n{len(good)}/{len(rows)} corpus kernels compiled to {arch} code objects")
+    if json_out:
+        Path(json_out).write_text(json.dumps(rows, indent=1))
+    return 0 if len(good) == len(rows) else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--zoc", required=True, help="path to ZLUDA's zoc binary")
@@ -78,11 +117,17 @@ def main() -> int:
     ap.add_argument("--sm", default="sm_86")
     ap.add_argument("--only", default="")
     ap.add_argument("--json", default="")
+    ap.add_argument("--corpus", default="",
+                    help="compile the lifted PTX already in a corpus .zip instead of lifting "
+                         "the test kernels afresh. This covers the generated kernels too, and "
+                         "needs no NVIDIA toolchain: the corpus ships its PTX.")
     a = ap.parse_args()
     zoc = Path(a.zoc)
     if not zoc.exists():
         print(f"zoc not found at {zoc}", file=sys.stderr)
         return 2
+    if a.corpus:
+        return _compile_corpus(zoc, Path(a.corpus), a.arch, a.json)
     tc = Toolchain()
     if not tc.available():
         print("the pinned NVIDIA tools are not available; run toolchain.py first", file=sys.stderr)
