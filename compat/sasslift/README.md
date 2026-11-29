@@ -221,42 +221,80 @@ transcribing a table.
 
 ## Known gaps and numerical limitations
 
-Not implemented (each refuses explicitly):
+Which opcodes are implemented, validated, refused or absent is in
+**`docs/sasslift-coverage.md`**, generated from the code. It is not repeated here: the list
+that used to live in this section went stale without anyone noticing, still claiming double
+precision, atomics, `RED`, `ISETP.EX`, directed rounding and `.SAT` as unimplemented long after
+they were validated.
 
-* Local memory: `LDL`, `STL`, and descriptor-form addressing `[Rx+URy]`.
-* `P2R` and `R2P`, which move the whole predicate register file to and from a general register.
-* Double precision (`DADD`, `DMUL`, `DFMA`), integer dot products (`IDP`, `DP4A`), tensor cores
-  (`HMMA`, `IMMA`, `LDSM`), sparsity (`IMAD.SP`), `ATOM*`, `RED`, surfaces and textures.
-* `MATCH`, `REDUX`.
-* Non-default float rounding (`.RP`, `.RM`, `.RZ`) and `.SAT`.
-* `ISETP.EX`, the 64-bit compare chain.
+What belongs here is the part no tool can generate: the semantic caveats that apply *where
+translation succeeds*.
 
-Numerical and semantic caveats where translation succeeds:
+### Refused by design, not merely missing
 
-* `MUFU` maps to PTX `.approx` forms. These are the same hardware operation on NVIDIA, so the
-  result is bit-identical there, but a different GPU's approximation differs. This is a property
-  of running approximate transcendentals on other hardware, not a translation error.
-* Cache, scope and coherence modifiers (`.CONSTANT`, `.STRONG`, `.SYS`, `.PRIVATE`) are dropped.
-  They do not change what a single kernel computes; they do affect cross-thread visibility, so
-  kernels relying on them for inter-thread ordering are outside what validation covers here.
-* `BSSY`/`BSYNC` convergence barriers are dropped, because divergence and reconvergence are
-  implicit in PTX and the consuming compiler re-derives them from the control-flow graph. This is
-  correct for the reducible control flow ptxas produces from structured CUDA, and would not be
-  for a kernel whose warp-level algorithm depends on a specific reconvergence point.
-* `SHFL` is lifted with a full `0xffffffff` member mask, since SASS carries no mask operand.
-* The `c[0x0][0x28]` stack-pointer slot and the `c[0x0][0x118]` global descriptor read as zero,
-  which is correct only for kernels that use neither local memory nor descriptor addressing. Both
-  of those are refused elsewhere, so the combination cannot silently occur.
-* Loads and stores become generic-space `ld`/`st` rather than `ld.global`, because the SASS
+* **The correctly-rounded float divide, sqrt and reciprocal expansion.** ptxas builds
+  `div.rn.f32`, `sqrt.rn.f32` and `__frcp_rn` by refining a `MUFU` estimate and then bracketing
+  the result with directed-rounding FFMAs to settle the last mantissa bit. That algorithm is
+  correct only for an estimate within NVIDIA's documented error bound, so on another device it
+  returns a *wrong* answer rather than a differently rounded one. `lift.py` detects it with a
+  register taint analysis from every `MUFU` destination and refuses. The fast Newton path alone
+  lifts bit-identically; only the exact path is refused.
+* **`FCHK`.** Its predicate is undocumented and must cover zero, subnormal, infinite and NaN
+  operands as well as normal operands whose quotient would over- or underflow.
+* **Tensor cores, texture and surface memory, `cp.async`**, and the indirect-branch and
+  graphics-pipeline instructions. None are reachable from the CUDA C++ this project generates.
+
+### Caveats where translation succeeds
+
+* **`MUFU` results are device-specific.** They map to PTX `.approx` forms, which are the same
+  hardware operation on NVIDIA, so the result is bit-identical there; another GPU's
+  approximation differs. A kernel containing one is marked `device_specific` in the corpus, and
+  the hardware harness compares its **float** outputs to a tolerance rather than bit-exactly.
+  Its **integer** outputs are still compared exactly: integer division refines a `MUFU.RCP`
+  estimate but ends in an exact comparison and correction, so the quotient does not depend on
+  the estimate's bits.
+* **`sqrtf` is the subtle case.** ptxas refines `MUFU.RSQ` with plain round-to-nearest FFMAs,
+  so there is no bracketing to refuse, but the result is still only correct to a few ulp on a
+  device whose tables differ. This project's own differential test cannot see that, because it
+  runs both NVIDIA's PTX and the lifted PTX in one interpreter where `sqrt.rn.f32` and
+  `rsqrt.approx.f32` are both computed exactly. Agreement there shows the translation is
+  faithful; it is **not** evidence that the GPU will return the same bits.
+* **Cache, scope and coherence modifiers** (`.CONSTANT`, `.STRONG`, `.SYS`, `.PRIVATE`) are
+  dropped. They do not change what a single kernel computes; they do affect cross-thread
+  visibility, so a kernel relying on them for inter-thread ordering is outside what validation
+  covers here.
+* **`BSSY`/`BSYNC` convergence barriers are dropped**, because divergence and reconvergence are
+  implicit in PTX and the consuming compiler re-derives them from the control-flow graph. That
+  is correct for the reducible control flow ptxas produces from structured CUDA, and would not
+  be for a kernel whose warp-level algorithm depends on a specific reconvergence point.
+* **`SHFL` is lifted with a full `0xffffffff` member mask**, since SASS carries no mask operand.
+* **Constant-bank slots the lifter interprets rather than reads.** `c[0x0][0x118]` (the global
+  memory descriptor) reads as zero, which is correct because descriptor-form addressing is
+  refused. `c[0x0][0x18]`/`0x1C` are taken to be the generic-address window base for shared
+  memory and lifted as `cvta.shared`; that meaning is undocumented and is an inference, backed
+  by NVIDIA's own PTX emitting `cvta.shared` for the same source and by the constant's only use
+  being a 64-bit add onto an address otherwise used with `STS`. `c[0x0][0x28]` is the stack
+  pointer and reads as the kernel's frame size, because ptxas allocates the frame by
+  *subtracting* its size from that slot; for a kernel with no frame it reads as zero.
+* **Loads and stores become generic-space `ld`/`st`** rather than `ld.global`, because the SASS
   address is a generic address after ptxas folded `cvta.to.global` away. Generic access is valid
   in any window, where `ld.global` would be undefined outside the global one.
+* **Signed overflow is undefined behaviour and nvcc exploits it.** `abs(a * a)` compiles to a
+  bare multiply with no `IABS`, and a product is shifted with `SHF.R.U32`. NVIDIA's PTX and
+  NVIDIA's own SASS can therefore give *different* answers for the same source, so the fuzzer
+  excludes elements whose value is reachable only through overflow from both the model and the
+  equivalence comparison. This is not a translation limitation; it is what the language says.
+
+### How the interpreter limits what can be checked
 
 `ptxinterp` has a lockstep mode that runs a whole block together, which is what lets `SHFL`,
 `VOTE`, shared memory and barriers be validated numerically. Under true lockstep a barrier is a
-no-op, because every thread is already at it. Divergence is not modelled: every active thread must
-take the same branch, and a predicated branch that only some threads take raises rather than
+no-op, because every thread is already at it. Divergence is not modelled: every active thread
+must take the same branch, and a predicated branch only some threads take raises rather than
 quietly computing with the wrong neighbours. That covers the warp-uniform control flow ptxas
-produces for shuffle reductions and tiled shared-memory kernels.
+produces for shuffle reductions and tiled shared-memory kernels, and it means **contention
+between threads is not tested at all** -- atomics and fences are correct by construction here
+and unverified under real concurrency.
 
 ## Licensing of what this uses
 
