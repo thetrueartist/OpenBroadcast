@@ -232,6 +232,12 @@ class AudioChain:
                 e.reset()
             self._active = active
 
+    def reload(self) -> None:
+        """Drop cached effect instances (e.g. after models were downloaded)."""
+        with self._lock:
+            self._effects = {}
+            self._active = []
+
     @property
     def active_ids(self) -> list[str]:
         return [e.effect_id for e in self._active]

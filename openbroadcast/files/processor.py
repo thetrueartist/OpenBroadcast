@@ -464,8 +464,25 @@ class FileProcessor:
         self._emit("files:progress", {"id": job.id, "progress": job.progress})
 
     # ---------------------------------------------------------- processing
+    @staticmethod
+    def _ensure_models(effects: list[str]) -> None:
+        from ..core import models
+        need = set()
+        for e in effects:
+            if e in ("noise_removal", "studio_voice"):
+                need |= {"dfn3_enc", "dfn3_erb_dec", "dfn3_df_dec"}
+            if e in ("background_blur", "background_replace", "background_remove", "virtual_key_light"):
+                need |= {"rvm", "modnet"}
+            if e in ("auto_frame", "eye_contact", "vignette", "virtual_key_light"):
+                need |= {"yunet"}
+            if e == "eye_contact":
+                need |= {"face_landmarks"}
+        for k in sorted(need):
+            models.ensure(k)
+
     def _process(self, job: Job) -> None:
         info = probe(job.sourcePath)
+        self._ensure_models(job.effects)
         audio_fx = {e: job.params[e] for e in job.effects if catalog.BY_ID[e].media == "audio"}
         video_fx = {e: job.params[e] for e in job.effects if catalog.BY_ID[e].media == "video"}
         with tempfile.TemporaryDirectory(prefix="obfile_") as tmp:

@@ -67,7 +67,7 @@ class FaceDetector:
     """YuNet (OpenCV DNN) at reduced resolution."""
 
     def __init__(self, input_width: int = 320, score_threshold: float = 0.7):
-        path = models.ensure("yunet")
+        path = models.ensure("yunet", allow_download=False)
         self.ok = path is not None
         self.input_width = input_width
         self._det = None
@@ -103,7 +103,7 @@ class FaceMesh:
     SIZE = 256
 
     def __init__(self):
-        path = models.ensure("face_landmarks")
+        path = models.ensure("face_landmarks", allow_download=False)
         self.ok = path is not None
         self._s = None
         if self.ok:
@@ -166,7 +166,7 @@ class Segmenter:
         self.mode = mode
         self._prev = None
         self._rec = None
-        if mode == "quality" and models.ensure("rvm"):
+        if mode == "quality" and models.ensure("rvm", allow_download=False):
             try:
                 self._s = create_session(str(models.model_path("rvm")), use_gpu=True)
                 self.backend = "rvm"
@@ -174,7 +174,7 @@ class Segmenter:
                 return
             except Exception as e:  # noqa: BLE001
                 log.warning("RVM failed (%s), trying MODNet", e)
-        if models.ensure("modnet"):
+        if models.ensure("modnet", allow_download=False):
             try:
                 self._s = create_session(str(models.model_path("modnet")), use_gpu=True)
                 self.backend = "modnet"
@@ -336,3 +336,14 @@ class VisionHub:
         if self._seg:
             self._seg.reset()
         self._face_cache = []
+
+    def reload(self) -> None:
+        """Forget models that failed to load so they are retried (after downloads)."""
+        with self._lock:
+            if self._det is not None and not self._det.ok:
+                self._det = None
+            if self._mesh is not None and not self._mesh.ok:
+                self._mesh = None
+            if self._seg is not None and (self._seg.backend == "none" or
+                                          (self._seg.mode == "quality" and self._seg.backend != "rvm")):
+                self._seg = None

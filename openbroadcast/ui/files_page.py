@@ -106,6 +106,8 @@ class FilesPage(QWidget):
         self.setObjectName("Page")
         self.engine = engine
         self.c = colors
+        if engine.files is None:
+            engine._start_files()
         self.fp: FileProcessor = engine.files
         self.inputs: list[str] = []
         self.rows: dict[str, tuple[QListWidgetItem, JobRow]] = {}

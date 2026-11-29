@@ -73,7 +73,34 @@ class Engine:
         self._start_files()
         if self.state.setting("gateway_enabled", True):
             self.start_gateway()
+        threading.Thread(target=self._fetch_models, name="model-fetch", daemon=True).start()
         self.emit("engine:started")
+
+    def _fetch_models(self) -> None:
+        missing = [k for k in models.DEFAULT_SET if not models.is_available(k)]
+        if not missing:
+            return
+        self.notify("Downloading AI models in the background…", "info", "MODELS_DOWNLOADING")
+        last = {"t": 0.0}
+
+        def prog(key, done, total):
+            if time.time() - last["t"] > 0.5:
+                last["t"] = time.time()
+                self.emit("models:progress", {"key": key, "done": done, "total": total})
+        ok = True
+        for k in missing:
+            ok &= models.ensure(k, progress=prog) is not None
+        # rebuild audio chains so neural models replace the DSP fallbacks
+        for route in (self.mic_route, self.speaker_route):
+            if route is not None:
+                route.chain.reload()
+        self._apply_audio_effects(catalog.MICROPHONE)
+        self._apply_audio_effects(catalog.SPEAKER)
+        if self.video is not None:
+            self.video.runner.hub.reload()
+        self.emit("models:ready", ok)
+        self.notify("AI models ready." if ok else "Some AI models could not be downloaded. Check your connection "
+                    "and open Settings › AI processing › Manage models.", "info" if ok else "warning", "MODELS_READY")
 
     def stop(self) -> None:
         for r in (self.mic_route, self.speaker_route):
@@ -98,8 +125,8 @@ class Engine:
                 ad.ensure_linux_virtual_devices()
             except Exception as e:  # noqa: BLE001
                 log.warning("virtual device setup failed: %s", e)
-        self.mic_route = AudioRoute("microphone", AudioChain(catalog.MICROPHONE))
-        self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER))
+        self.mic_route = AudioRoute("microphone", AudioChain(catalog.MICROPHONE, allow_download=False))
+        self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER, allow_download=False))
         self._apply_audio_effects(catalog.MICROPHONE)
         self._apply_audio_effects(catalog.SPEAKER)
         threading.Thread(target=self._restart_mic, daemon=True).start()

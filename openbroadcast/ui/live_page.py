@@ -220,7 +220,15 @@ class LivePage(QWidget):
         dl = QVBoxLayout(dev)
         dl.setContentsMargins(0, 0, 0, 0)
         dl.addWidget(label("Source", "Muted"))
-        dl.addWidget(self.cam_combo)
+        cam_row = QHBoxLayout()
+        cam_row.addWidget(self.cam_combo, 1)
+        refresh = QToolButton()
+        refresh.setIcon(icons.icon("retry", self.c["text2"], 16))
+        refresh.setToolTip("Refresh cameras / retry")
+        refresh.setAutoRaise(True)
+        refresh.clicked.connect(self._retry_camera)
+        cam_row.addWidget(refresh)
+        dl.addLayout(cam_row)
         dl.addWidget(label("Resolution", "Muted"))
         dl.addWidget(self.res_combo)
         panel.add(dev)
@@ -344,6 +352,11 @@ class LivePage(QWidget):
                 if self.res_combo.itemData(i)[:2] == (1280, 720):
                     self.res_combo.setCurrentIndex(i)
         self._building = False
+
+    def _retry_camera(self):
+        import threading
+        self._fill_cameras()
+        threading.Thread(target=self.engine._restart_camera, daemon=True).start()
 
     def _cam_selected(self, i):
         if self._building:
@@ -536,5 +549,23 @@ class LivePage(QWidget):
             self.info_chip.adjustSize()
             if cap.error and not cap.is_open:
                 self.preview.clear(cap.error)
+            # sustained frame drops -> suggest lighter settings (like the original's GPU load warning)
+            import time as _t
+            target = (cap.fps or 30) * (int(e.video.framegen.get("multiplier", 2)) if e.video.framegen else 1)
+            slow = cap.is_open and st["outFps"] > 0 and st["outFps"] < 0.6 * target
+            self._slow_ticks = (getattr(self, "_slow_ticks", 0) + 1) if slow else 0
+            if self._slow_ticks > 90 and _t.time() - getattr(self, "_last_perf_warn", 0) > 120:
+                self._last_perf_warn = _t.time()
+                self._slow_ticks = 0
+                worst = max(e.video.runner.timings.items(), key=lambda kv: kv[1], default=(None, 0))[0]
+                hint = f" The heaviest effect right now is {catalog.BY_ID[worst].label}." if worst in catalog.BY_ID else ""
+                e.notify("Possible quality loss: effects can't keep up with the camera. Consider disabling some "
+                         "effects, using Performance mode or a lower resolution." + hint, "warning", "PERF_WARNING")
+            sr = e.video.runner._effects.get("video_super_resolution")
+            if sr is not None and "video_super_resolution" in e.video.runner.enabled_ids and \
+                    getattr(sr, "passthrough", False) and not getattr(self, "_vsr_warned", False):
+                self._vsr_warned = True
+                e.notify("No higher resolution available: the camera already matches or exceeds the selected Video "
+                         "super resolution output.", "info", "VSR_PASSTHROUGH")
         from ..core import inference
         self.status_chip.setText(f"AI backend: {inference.describe_backend()}")
