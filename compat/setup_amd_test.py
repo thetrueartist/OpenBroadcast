@@ -100,6 +100,8 @@ def main() -> int:
     ap.add_argument("--dir", required=True)
     ap.add_argument("--run", action="store_true", help="run compat/run_matrix.py afterwards")
     ap.add_argument("--no-index", action="store_true", help="skip the TensorRT download / kernel index")
+    ap.add_argument("--no-patched", action="store_true",
+                    help="skip building ZLUDA with this project's patch (compat/build_zluda_windows.py)")
     a = ap.parse_args()
     root = Path(a.dir)
     dl = root / "downloads"
@@ -132,8 +134,16 @@ def main() -> int:
                     zf.extract(m, tdir)
         dlls = [str(p) for p in tdir.rglob("*.dll")]
         subprocess.run([py, str(HERE / "kernel_index.py"), "build", *dlls, "--out", str(index)], check=True)
-    print("ZLUDA")
+    print("ZLUDA (upstream release)")
     zl = zluda_latest(root / "zluda")
+    patched = None
+    if not a.no_patched:
+        print("ZLUDA (pinned commit + this project's patch)")
+        r = subprocess.run([py, str(HERE / "build_zluda_windows.py"), "--dir", str(root / "zluda-build")])
+        if r.returncode == 0:
+            patched = root / "zluda-build" / "zluda"
+        else:
+            print("patched build failed or tools missing; continuing with the upstream release only")
     if not os.environ.get("HIP_PATH"):
         print("\nWARNING: HIP_PATH is not set. ZLUDA needs a HIP SDK; for an RX 9070 XT use a recent "
               "therock-dist-windows-gfx120X nightly (see ZLUDA's docs/src/hip_sdk.md) and set HIP_PATH.")
@@ -143,9 +153,20 @@ def main() -> int:
            "--input", str(wav), "--out", str(root / "results")]
     if index.exists():
         cmd += ["--index", str(index)]
-    print("\nready. matrix command:\n  " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+    cmds = [cmd]
+    if patched:
+        pcmd = list(cmd)
+        pcmd[pcmd.index("--zluda") + 1] = str(patched)
+        pcmd[pcmd.index("--out") + 1] = str(root / "results-patched")
+        cmds.append(pcmd)
+    print("\nready. matrix command(s):")
+    for c in cmds:
+        print("  " + " ".join(f'"{x}"' if " " in x else x for x in c))
     if a.run:
-        return subprocess.run(cmd).returncode
+        rc = 0
+        for c in cmds:
+            rc = subprocess.run(c).returncode or rc
+        return rc
     return 0
 
 
