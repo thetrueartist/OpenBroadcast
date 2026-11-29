@@ -198,12 +198,39 @@ def open_stream(kind: str, dev: Optional[devmod.AudioDevice], callback, channels
                 os.environ[env_key] = old
 
 
+class DelayLine:
+    """Fixed sample delay that can be re-sized (resets on size change)."""
+
+    def __init__(self, n: int = 0):
+        self.n = -1
+        self.set(n)
+
+    def set(self, n: int) -> None:
+        if n != self.n:
+            self.n = n
+            self.buf = np.zeros(n, np.float32)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        if self.n == 0:
+            return x
+        cat = np.concatenate([self.buf, x])
+        self.buf = cat[len(x):]
+        return cat[:len(x)]
+
+
 class AudioRoute:
-    def __init__(self, name: str, chain: AudioChain):
+    def __init__(self, name: str, chain: AudioChain, stereo: bool = False):
         self.name = name
         self.chain = chain
+        self.stereo = stereo  # keep the stereo image: AI on mid, side follows the mid gain
         self.in_fifo = Fifo(SR * 2)
         self.out_fifo = Fifo(SR * 2)
+        self.side_in = Fifo(SR * 2)
+        self.side_out = Fifo(SR * 2)
+        self._side_delay = DelayLine()
+        self._mid_delay = DelayLine()
+        self._side_gain = 1.0
+        self.side_resampler = DriftResampler()
         self.resampler = DriftResampler()
         self.target_fill = HOP * 2  # adapts between 2 and 6 hops depending on device jitter
         self._underrun_mark = 0
@@ -231,8 +258,12 @@ class AudioRoute:
     def _in_cb(self, indata, frames, t, status):
         if status:
             self.errors.append(str(status))
-        mono = indata.mean(axis=1) if indata.ndim == 2 and indata.shape[1] > 1 else indata.reshape(-1)
+        two = indata.ndim == 2 and indata.shape[1] > 1
+        mono = indata.mean(axis=1) if two else indata.reshape(-1)
         self.in_fifo.write(mono.astype(np.float32, copy=False))
+        if self.stereo:
+            side = (0.5 * (indata[:, 0] - indata[:, 1])) if two else np.zeros(frames, np.float32)
+            self.side_in.write(side.astype(np.float32, copy=False))
 
     def _out_cb(self, outdata, frames, t, status):
         if status:
@@ -240,7 +271,31 @@ class AudioRoute:
         if len(self.out_fifo) < frames:
             self.underruns += 1
         x = self.out_fifo.read(frames)
-        outdata[:] = x[:, None]
+        if self.stereo and outdata.shape[1] >= 2:
+            sd_ = self.side_out.read(frames)
+            outdata[:, 0] = x + sd_
+            outdata[:, 1] = x - sd_
+            if outdata.shape[1] > 2:
+                outdata[:, 2:] = x[:, None]
+        else:
+            outdata[:] = x[:, None]
+
+    def _process_side(self, mid_in: np.ndarray, mid_out: np.ndarray, side: np.ndarray) -> np.ndarray:
+        """Delay the side channel like the chain and apply the chain's broadband gain to it."""
+        lat = self.chain.latency if not self.chain.bypass else 0
+        self._side_delay.set(lat)
+        self._mid_delay.set(lat)
+        side_d = self._side_delay(side)
+        mid_d = self._mid_delay(mid_in)
+        if lat == 0 and mid_out is mid_in:
+            g = 1.0
+        else:
+            e_in = float(np.mean(mid_d * mid_d)) + 1e-9
+            e_out = float(np.mean(mid_out * mid_out)) + 1e-9
+            g = min(1.0, (e_out / e_in) ** 0.5)
+        g0 = self._side_gain
+        self._side_gain = 0.6 * g0 + 0.4 * g
+        return side_d * np.linspace(g0, self._side_gain, len(side_d), dtype=np.float32)
 
     # ---------------------------------------------------------- processing
     def _loop(self):
@@ -254,10 +309,14 @@ class AudioRoute:
                 # keep real time while injecting test material
                 time.sleep(max(0.0, (len(self.out_fifo) - self.target_fill) / SR))
                 self.in_fifo.read(HOP)  # discard live input
+                side = np.zeros(HOP, np.float32)
+                if self.stereo:
+                    self.side_in.read(HOP)
             else:
                 if not self.in_fifo.wait_for(HOP, 0.1):
                     continue
                 block = self.in_fifo.read(HOP)
+                side = self.side_in.read(HOP) if self.stereo else None
             t0 = time.perf_counter()
             try:
                 out = self.chain.process(block)
@@ -276,6 +335,10 @@ class AudioRoute:
                     pass
             self._adapt_latency()
             self.resampler.update(len(self.out_fifo), self.target_fill)
+            if self.stereo:
+                side_out = self._process_side(block, out, side)
+                self.side_resampler.ratio = self.resampler.ratio
+                self.side_out.write(self.side_resampler(side_out))
             self.out_fifo.write(self.resampler(out))
             if self.monitor_fifo is not None:
                 self.monitor_fifo.write(out)
@@ -305,7 +368,13 @@ class AudioRoute:
         self._stop.clear()
         self.in_fifo.clear()
         self.out_fifo.clear()
+        self.side_in.clear()
+        self.side_out.clear()
         self.out_fifo.write(np.zeros(self.target_fill, np.float32))
+        if self.stereo:
+            self.side_out.write(np.zeros(self.target_fill, np.float32))
+            self.side_resampler = DriftResampler()
+            self.resampler = DriftResampler()
         try:
             in_ch = 1 if input_device is None else max(1, min(2, input_device.channels))
             self._in_stream = open_stream("input", input_device, self._in_cb, in_ch)
@@ -335,6 +404,8 @@ class AudioRoute:
         while not self._stop.is_set():
             time.sleep(HOP / SR)
             self.out_fifo.read(HOP)
+            if self.stereo:
+                self.side_out.read(HOP)
 
     def stop(self) -> None:
         self._stop.set()

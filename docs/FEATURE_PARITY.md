@@ -10,7 +10,7 @@ work on GeForce RTX hardware, so every effect here is a fresh implementation bui
 | **Microphone** noise removal (strength) | ✅ `noise_removal` | DeepFilterNet3, streaming ONNX, 48 kHz, 10 ms hop; strength = attenuation limit. Spectral MMSE-LSA fallback without models |
 | Room echo removal (strength) | ✅ `room_echo_removal` | Online WPE dereverberation + late-reverb suppression with blind RT60 tracking |
 | Studio voice (Default / Bright / Full / Warm) | ✅ `studio_voice` | Neural denoise → dereverb → leveller → voicing EQ per profile → de-esser → compressor → exciter → limiter |
-| **Speakers** noise removal / room echo removal | ✅ `speaker_noise_removal`, `speaker_echo_removal` | Same engines on the virtual-speaker → headphones route |
+| **Speakers** noise removal / room echo removal | ✅ `speaker_noise_removal`, `speaker_echo_removal` | Same engines on the virtual-speaker → headphones route; stereo image preserved (AI on mid, side follows its gain, latency-aligned) |
 | **Camera** background blur (strength, performance/quality) | ✅ `background_blur` | RVM (quality) or MODNet (performance) matte + guided-filter edges, background-only blur (no colour bleed) |
 | Background replacement (image **or video**) | ✅ `background_replace` | Images and looping videos, cover-fit, light wrap; 5 built-in backgrounds |
 | Background removal | ✅ `background_remove` | Alpha in preview; configurable fill colour for apps without alpha |

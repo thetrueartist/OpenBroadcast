@@ -130,7 +130,7 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 log.warning("virtual device setup failed: %s", e)
         self.mic_route = AudioRoute("microphone", AudioChain(catalog.MICROPHONE, allow_download=False))
-        self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER, allow_download=False))
+        self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER, allow_download=False), stereo=True)
         self._apply_audio_effects(catalog.MICROPHONE)
         self._apply_audio_effects(catalog.SPEAKER)
         threading.Thread(target=self._restart_mic, daemon=True).start()

@@ -41,3 +41,27 @@ def test_route_processes_injected_audio(monkeypatch):
     raw, proc = rec.stop()
     assert len(raw) >= 48000 and len(proc) == len(raw)
     assert route.in_level > -40
+
+
+def test_stereo_side_processing(monkeypatch):
+    monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
+    chain = AudioChain("speaker")
+    route = AudioRoute("speaker", chain, stereo=True)
+    # no effects: side passes through untouched, gain 1
+    side = np.random.default_rng(0).standard_normal(480).astype(np.float32)
+    mid = np.ones(480, np.float32)
+    assert np.allclose(route._process_side(mid, mid, side), side)
+    # an effect that removes most energy pulls the side channel down too, after its latency
+    chain.update({"speaker_echo_removal": {"strength": 1.0}})
+    lat = chain.latency
+    outs = [route._process_side(mid, mid * 0.1, side) for _ in range(lat // 480 + 20)]
+    assert np.abs(outs[-1]).mean() < 0.3 * np.abs(side).mean()
+
+
+def test_stereo_output_callback():
+    route = AudioRoute("speaker", AudioChain("speaker"), stereo=True)
+    route.out_fifo.write(np.full(480, 0.5, np.float32))
+    route.side_out.write(np.full(480, 0.25, np.float32))
+    out = np.zeros((480, 2), np.float32)
+    route._out_cb(out, 480, None, None)
+    assert np.allclose(out[:, 0], 0.75) and np.allclose(out[:, 1], 0.25)
