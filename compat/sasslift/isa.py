@@ -1250,9 +1250,29 @@ def _double_arith(b: PtxBuilder, i: Instr) -> None:
 def _dsetp(b: PtxBuilder, i: Instr) -> None:
     """Double-precision compare producing predicates.
 
-    The plain comparison forms are translated. `.MIN` and `.MAX` are not: ptxas uses them with a
-    second predicate output and a NaN-quieting LOP3 to build fmin/fmax, and the exact meaning of
-    that second output has not been established here, so guessing it is refused.
+    The plain comparison forms are a direct `setp`. `.MIN` and `.MAX` are how ptxas builds
+    `min.f64` and `max.f64`, and they are refused. What is established about them:
+
+    The instruction produces a *select* predicate rather than a comparison result, and FSEL and
+    SEL then pick the high and low words of the winner:
+
+        DSETP.MIN.AND P0, P1, R4, R8, PT
+        DSETP.MAX.AND P2, P3, R4, R8, PT
+        FSEL R7, R12, R5, P0        // high word of the minimum
+        SEL  R2, R10, R3, P0        // low word of the same
+
+    The obvious reading of the first output is "the first operand is the minimum", with the
+    first operand also winning when the second is NaN, since min.f64 returns the operand that
+    is not NaN. That was implemented and checked against NVIDIA's own min.f64 over an input
+    pool of NaN, both signed zeros, the infinities and subnormals, and it does NOT agree -- nor
+    does any of the 24 variants of it (lt/le/gt/ge x NaN-on-either-side-or-neither x inverted).
+    The failures are concentrated on the infinities and NaN, which points at the second
+    predicate output: ptxas pairs it with a NaN-quieting LOP3, so the result is not a plain
+    two-way select and the second output is load-bearing.
+
+    Establishing it would need more probing than guessing is worth, so it is refused. This is
+    the largest single non-MUFU cause of refusal in the fuzzing campaigns (17 of 107 in a
+    300-trial sample), and it affects double precision only.
     """
     cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge",
             "EQU": "equ", "NEU": "neu", "LTU": "ltu", "LEU": "leu", "GTU": "gtu",
@@ -1260,8 +1280,11 @@ def _dsetp(b: PtxBuilder, i: Instr) -> None:
     combines = {"AND": "and", "OR": "or", "XOR": "xor"}
     _check_mods(i, set(cmps) | set(combines) | {"MIN", "MAX"})
     if i.mod("MIN", "MAX"):
-        raise LiftError(f"{i.key}: the min/max form has a second predicate output whose "
-                        "meaning is not established, so it is not translated")
+        raise LiftError(
+            f"{i.key}: the min/max select form needs the meaning of its SECOND predicate "
+            "output, which drives a NaN-quieting path; a search over the obvious candidate "
+            "semantics for the first output did not reproduce NVIDIA's min.f64, so this is "
+            "refused rather than guessed. See the docstring for what was established")
     cmp = next((cmps[m] for m in i.mods if m in cmps), None)
     comb = next((combines[m] for m in i.mods if m in combines), None)
     if cmp is None or comb is None:
