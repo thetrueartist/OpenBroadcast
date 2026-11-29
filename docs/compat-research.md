@@ -1,219 +1,255 @@
 # Running the original NVIDIA Broadcast pipeline on AMD: compatibility research
 
-Status: phase 1 (static, non-invasive inspection) done. Phase 2 (runtime
-observation on a real AMD machine) not started.
+The question is narrow: can NVIDIA's own Broadcast binaries and Maxine models
+execute on an AMD GPU through translation layers or alternative runtimes,
+without retraining anything? OpenBroadcast (the rest of this repo) is a
+separate, independent app and is not the subject of this document.
 
-The question here is narrow: can NVIDIA's own Broadcast 2.3.0 binaries and
-models execute on an AMD GPU through translation layers, shims or alternative
-backends, without retraining anything? OpenBroadcast (the rest of this repo) is
-a separate, independent app and is not the subject of this document.
+No NVIDIA files are in this repository. Everyone reproducing this supplies
+their own legitimately obtained copies; the tools in `compat/` only read files
+and write reports.
 
-No NVIDIA files are in this repository and none will be. Everything below was
-measured on a copy of `NVIDIA_Broadcast_v2.3.0.71988672.exe` extracted locally
-with 7-Zip. Anyone reproducing this supplies their own copy.
+## Evidence levels
 
-## Method
+Every finding below is tagged with how it was established. These levels are
+kept separate on purpose: a static observation does not show that anything
+will run.
 
-Phase 1 only reads files. Nothing was executed, patched or decrypted.
+- **[S] static**: read directly from file contents (headers, import tables,
+  strings, embedded GPU code). Nothing was executed.
+- **[D] documented**: stated in NVIDIA's documentation or a cited third-party
+  source. Not checked by us.
+- **[V] verified**: observed by running code. **There are no [V] results yet.**
+  No NVIDIA or AMD GPU has been available to this research so far.
 
-- PE headers, import tables and version resources (`pefile`)
-- printable strings, to find dynamically resolved APIs, model names and error paths
-- CUDA fatbinary headers embedded in the core DLL, to see which GPU code formats ship
-- the installer's `.nvi` manifests, for install-time hardware checks
-- NVIDIA's public Maxine SDK documentation, for the model packaging scheme
+## Status
 
-`compat/inspect_install.py` repeats the file-level part of this on any folder
-(sizes, hashes, header magic, entropy, imports). It is read-only and reports
-metadata only.
-
-## What is in the installer, and what isn't
-
-The installer ships the UI, the core DLL and the virtual devices. It does
-**not** ship the Maxine effect SDKs or any model. Those are fetched after
-install by `NvBroadcastInstallerOTAUtility.exe` through the NGX over-the-air
-service in the NVIDIA driver (`nvngx.dll`, `NVSDK_NGX_OTA_UPDATES_*`), per GPU
-("Downloading models for GPU index").
-
-| Component | Shipped in installer | Where it comes from |
+| Phase | What | State |
 |---|---|---|
-| Electron UI (`app.asar`) | yes | installer |
-| `NvBroadcastCore.dll` 2.3.0 | yes | installer |
-| Audio driver `nvrtxvad64v.sys` + `nvrtxaudcap64v.dll` | yes | installer |
-| Virtual camera filter | yes | installer |
-| `NVAudioEffects.dll`, `NVVideoEffects.dll`, `NVCVImage.dll`, `nvARPose.dll` | no | NGX OTA download |
-| `*.trtpkg` models | no | NGX OTA download, per GPU |
-| `nvngx.dll`, `nvcuda.dll`, `nvcuvid.dll`, `nvEncodeAPI64.dll` | no | NVIDIA display driver |
+| 1 | Static inspection of the Broadcast 2.3.0 installer | done |
+| 2a | Static inspection of the TensorRT version the Maxine SDK pins | done |
+| 2b | Format analysis of the official Maxine audio model packages | tool ready (`compat/trtpkg_probe.py`); packages not yet obtained |
+| 2c | Reference run of one effect on NVIDIA hardware with NVIDIA's sample app | harness ready (`compat/afx_harness.py`); no NVIDIA GPU available |
+| 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | harness ready; needs the user's AMD machine |
 
-So a static copy of the installer cannot answer the model-format question. The
-model files only exist on machines where Broadcast once ran on an NVIDIA GPU.
+## 1. Broadcast 2.3.0 installer
 
-## Layer by layer
+From phase 1. All [S] unless marked.
 
-### 1. Install-time checks
+- The installer ships the Electron UI, `NvBroadcastCore.dll`, the virtual
+  audio driver and the virtual camera. It does **not** ship the Maxine SDK
+  DLLs or any model. `NvBroadcastInstallerOTAUtility.exe` fetches those per
+  GPU through the driver's NGX OTA service (`NVSDK_NGX_OTA_UPDATES_*`).
+- `NvMaxineModels.nvi` declares a critical supported-GPU check and a minimum
+  driver of 572.61; the OTA utility compares PCI IDs against `PCI\VEN_10DE`.
+- `NvBroadcastCore.dll` statically imports `nvcuvid.dll` (13 functions) and
+  `nvEncodeAPI64.dll` (2), which exist only with an NVIDIA driver, so Windows
+  will not load it on an AMD machine as-is. It resolves the CUDA driver API
+  through `cuGetProcAddress` and also calls `cuGetExportTable` (the
+  undocumented driver tables used by the static CUDA runtime). It loads NPP
+  dynamically and references five NPP functions (`nppiResize_8u_C1R/C3R/C4R_Ctx`,
+  `nppiTranspose_8u_C3R/C4R_Ctx`), and uses one NGX call,
+  `NVSDK_NGX_OTA_UPDATES_GetPath`.
+- Its own GPU code is five fatbinary containers, each with PTX and SASS for
+  sm_52. The PTX decodes to plain text.
+- It reaches every AI effect only through the public Maxine C APIs
+  (`NvAFX_*`, `NvVFX_*`, `NvAR_*`, `NvCV_*`). Audio effect selectors:
+  `denoiser`, `dereverb`, `dereverb_denoiser`, `studio_voice_low_latency`, plus
+  `studio_voice_mic_profiles_48k`. Models are passed as `.trtpkg` paths.
 
-`NvMaxineModels.nvi` declares `NvBroadcastMinDrvCheck`,
-`NvBroadcastSupportedGPUCheck` (marked critical) and a minimum driver of
-572.61. The OTA utility also compares PCI IDs against `PCI\VEN_10DE`
-(NVIDIA's vendor ID). The stock installer will refuse an AMD machine before any
-of the runtime questions come up. The extracted files can be placed by hand.
+Counting imported functions gives the size of an API surface, not the effort
+of reproducing it. NVDEC/NVENC stubs would also have to make the core take a
+non-NVDEC path, which is untested; NPP functions have exact rounding and
+stream semantics; the NGX OTA call has no public signature; and
+`cuGetExportTable` exposes private driver interfaces whose coverage in ZLUDA
+is a known weak point. None of these has been attempted.
 
-### 2. `NvBroadcastCore.dll` (the engine)
+## 2. The official Maxine Audio Effects SDK
 
-Static imports that only exist with an NVIDIA driver installed:
+All [D], from NVIDIA's AFX SDK documentation.
 
-| DLL | Functions imported | Purpose |
+- Windows x64 SDK: a core package (API, dependencies, download scripts) plus AI
+  features from NGC. TensorRT is bundled on x64; TensorRT-RTX is used on
+  Windows ARM64. Driver 572.61 or later.
+- `features\download_features.ps1 -GPU_Architecture <turing|ampere|ada|blackwell>
+  -NGC_Org nvidia -NGC_Team maxine -Effects denoiser-48k -Output_Directory .`
+  The docs state the downloading machine **does not need a GPU**. It needs an
+  NGC API key (personal NGC account). Every NGC Maxine endpoint returned 401
+  unauthenticated when tried from this research environment [V for the 401
+  only].
+- Linux SDK pins CUDA 12.8.1, TensorRT 10.9.0.34 and cuDNN 9.7.1, bundled under
+  `external/cuda`. Linux model folders are per SM version (`models/sm_89/`
+  etc.) and the Linux downloader takes datacenter GPU names (`a10` and `a40`
+  are sm_86, `l4` and `l40` are sm_89).
+- The official harness is the `effects_demo` sample, driven by a config file
+  (`effect`, `effect_version`, `input_sample_rate`, `output_sample_rate`,
+  `model`, `input_wav`, `output_wav`, `intensity_ratio`, `real_time`,
+  `enable_vad`). It ships with sample input WAVs.
+
+Broadcast's model is named `denoiser_48k.trtpkg`, the same name the SDK uses
+for BNR 1.0 at 48 kHz. Whether the files are byte-identical is unknown until
+both are hashed.
+
+## 3. TensorRT 10.9.0.34, the runtime under the models
+
+NVIDIA publishes this exact build on its PyPI index
+(`tensorrt_cu12_libs-10.9.0.34-…-win_amd64.whl`). It was downloaded to a
+scratch directory, not the repo, and read with `compat/fatbin_census.py`.
+All [S].
+
+| DLL | Fatbin containers | With PTX | SASS only | PTX entries that decode to plain text |
+|---|---:|---:|---:|---:|
+| `nvinfer_10.dll` (runtime, 441 MB) | 4,489 | 146 | 4,343 | 157 of 157 |
+| `nvinfer_builder_resource_10.dll` (2.0 GB) | 15,783 | 7,820 | 7,963 | 7,820 of 7,820 |
+| `nvinfer_plugin_10.dll` | 60 | 56 | 4 | 56 of 56 |
+
+All SASS entries are valid CUDA ELF objects. Payloads are LZ4-block or zstd
+compressed, as standard for fatbinaries.
+
+What the split looks like by architecture:
+
+- The SASS-only containers are mostly Hopper, Blackwell or Turing
+  specific (`sm_90`, `sm_100`, `sm_120`, `sm_75`). The builder library also has
+  424 SASS-only containers for Ada (`sm_89` + `sm_120`). In the builder
+  library, every container with Ampere `sm_86` SASS also carries `sm_86` PTX.
+  In the runtime DLL, 4 SASS-only containers include `sm_86`.
+- The runtime DLL's 157 PTX modules use no tensor-core or async-copy
+  instructions; they are generic kernels.
+- In the builder library's PTX, 4,325 modules use `mma` (tensor cores), 3,855
+  `ldmatrix`, 3,773 `cp.async`. The most common forms are `ldmatrix.m8n8.x4`,
+  `mma.sp` (structured sparsity), and `mma.m16n8k32`, `m16n8k8`, `m16n8k16` and
+  `m8n8k16`.
+- TensorRT generates some kernels at runtime: it references NVRTC and the PTX
+  JIT ("Convolution + generic activation fusion is disable due to incompatible
+  driver or nvrtc"). Code generated that way reaches the GPU as PTX through the
+  CUDA driver API, which is the layer ZLUDA replaces. This is an inference from
+  strings, not an observed call sequence.
+- TensorRT contains PTX deobfuscation support ("Deobfuscation key for specified
+  ptx input"). None of the PTX it ships is obfuscated. Whether engines can carry
+  obfuscated PTX is unknown.
+- Crypto word matches in this DLL ("aes", "gcm") are LLVM CPU-feature names,
+  not encryption code. Keyword searches are unreliable in binaries that embed a
+  compiler, so the probe treats them as weak evidence.
+
+What this does establish: TensorRT is not uniformly locked to NVIDIA SASS. For
+Ampere-class GPUs its kernels ship in PTX, a form ZLUDA consumes.
+
+What it does not establish:
+
+- That ZLUDA can run those PTX modules. A third-party test suite reports
+  `mma.m16n8k16` as bit-exact on ZLUDA v7-preview.3 on an RX 7900 XTX and
+  `wmma` as rejected [D]. Nothing here covers `mma.sp`, `m16n8k32` or the
+  combination TensorRT needs.
+- What a Maxine engine actually loads at run time. Most of these kernels live
+  in the *builder* library, which an application does not need for inference,
+  so an engine probably carries the kernels it uses. Whether it carries them as
+  SASS for one architecture, or also as PTX, decides the ZLUDA question. That
+  needs the model packages (section 4).
+- That ZLUDA's TensorRT support is adequate. ZLUDA does not list TensorRT as
+  supported [D], and on Windows its performance-library support (cuBLAS, cuDNN)
+  is Linux-only [D].
+
+## 4. The model packages: open questions and how they get answered
+
+These are hypotheses, not findings. `compat/trtpkg_probe.py` is built to
+separate them, and was validated on synthetic samples: random bytes, zlib,
+zstd and LZ4 streams, raw float tensors, and a blob containing real CUDA code.
+On those samples entropy alone was 7.98–7.997 for random, zlib and zstd alike,
+while chi-square against a uniform byte distribution was about 257, 731 and
+1,092 respectively. That is why entropy is not used on its own.
+
+| Hypothesis | What the probe would show |
+|---|---|
+| H1: a plain TensorRT engine with SASS for one architecture | readable structure, CUDA ELF objects for one sm_XX, no PTX; packages for Ampere and Ada differ in GPU code |
+| H2: an engine that also carries PTX | PTX text or PTX fatbin entries inside the package |
+| H3: a compressed wrapper around an engine | a known frame (zstd/LZ4/zlib) at a fixed offset that actually decompresses, chi-square well above 255 |
+| H4: an encrypted wrapper | almost every block statistically indistinguishable from random, no frame decompresses, nothing readable; corroborated only if the loading library imports or contains decryption code |
+
+H4 cannot be settled by statistics alone. Unknown compression codecs can look
+random too, which is why the probe also reports the loader's crypto API
+imports. Even an encrypted *outer* layer would not say whether the engine
+inside differs from H1 or H2.
+
+## 5. Inference runtime routes
+
+| Route | Depends on | State |
 |---|---|---|
-| `nvcuvid.dll` | 13 (`cuvidCreateDecoder`, `cuvidCreateVideoParser`, `cuvidMapVideoFrame64`, ...) | NVDEC, hardware decode of compressed webcam streams |
-| `nvEncodeAPI64.dll` | 2 (`NvEncodeAPICreateInstance`, `NvEncodeAPIGetMaxSupportedVersion`) | NVENC |
-| `d3d11.dll` | `D3D11CreateDevice` | vendor-neutral |
+| A. Official Windows SDK + its TensorRT under ZLUDA on Windows | H2 or library kernels with PTX; ZLUDA coverage of TensorRT's driver usage; cuBLAS/cuDNN if the engine uses them (ZLUDA: Linux only) | untested |
+| B. Official **Linux** SDK + TensorRT 10.9 under ZLUDA on ROCm | as A, but ZLUDA's cuBLAS/cuDNN support exists on Linux [D] | untested; looks like the stronger ZLUDA route; needs Linux on the AMD machine |
+| C. TensorRT-RTX (engines compiled on the device at run time) | whether Maxine ships TensorRT-RTX packages for x64 (docs: ARM64 only), and whether its JIT emits PTX through the driver | untested; NVIDIA publishes ONNX Runtime TensorRT-RTX builds, so the runtime itself is obtainable |
+| D. Convert the engine into a portable graph (ONNX, MIGraphX) | H1/H2 with cleartext weights; recovering a graph from fused, tactic-selected kernels | hardest route; no public tool goes from a TensorRT engine to ONNX |
+| E. Translate SASS to AMD machine code | a SASS-to-AMDGPU binary translator | no production tool exists; research-grade only |
+| F. Reimplement the Maxine API over other models | — | not the goal of this project; listed for completeness only |
 
-Windows refuses to load a DLL whose static imports are missing, so on an AMD
-machine the core fails before running a single instruction. Media Foundation
-(`MFReadWrite`) is also imported, which suggests a non-NVDEC capture path
-exists; whether the core falls back to it when NVDEC is unavailable needs a
-runtime test.
+None of these is ruled out by evidence yet. A and B become concrete as soon
+as one model package is inspected and one reference run exists.
 
-Dynamically loaded:
+## 6. Legal notes on specific steps
 
-- **CUDA driver API.** The CUDA runtime is statically linked; it resolves
-  `nvcuda.dll` entry points through `cuGetProcAddress` and also calls
-  `cuGetExportTable`, the undocumented driver export tables that static cudart
-  depends on.
-- **NPP**, `nppidei64_11/12.dll` and `nppig64_11/12.dll`. Only five functions
-  are referenced: `nppiResize_8u_C1R_Ctx`, `nppiResize_8u_C3R_Ctx`,
-  `nppiResize_8u_C4R_Ctx`, `nppiTranspose_8u_C3R_Ctx`,
-  `nppiTranspose_8u_C4R_Ctx`.
-- **NGX**, `nvngx.dll`. The core uses one call, `NVSDK_NGX_OTA_UPDATES_GetPath`,
-  to find where the OTA service put the SDK DLLs and models.
-- **The four Maxine SDK DLLs**, loaded from the OTA path.
+A technical document, not legal advice. Each step is assessed on its own.
 
-Embedded GPU code: five CUDA fatbinaries, each carrying **both PTX and SASS for
-sm_52**. Kernels are compositing and colour conversion
-(`compositeGPU_kernel`, `blendSingleLayerGPU_Multiply_kernel`,
-`premultipliedToStraightColor_kernel`, `YuvToRgbPlanarKernel`, ...). PTX is the
-form ZLUDA translates, so the core's own kernels are not a blocker in principle.
+- **Inspection and observation.** CDPA s50B permits decompilation by a lawful
+  user where necessary to obtain information needed for interoperability of an
+  independently created program. s50BA permits observing, studying and testing
+  a program's functioning while doing acts the user is entitled to do. s296A
+  voids contract terms that prohibit or restrict those acts. That covers the
+  inspection above and tracing NVIDIA's sample under ZLUDA, *subject to the
+  user being a lawful user*.
+- **Running NVIDIA software on non-NVIDIA hardware.** The Broadcast EULA (§1)
+  and the SDK licence limit use to NVIDIA GPUs. s296A does not void a scope
+  term like that, and it bears on whether the user is "entitled to do" the acts
+  s50BA relies on. That is the user's risk to weigh.
+- **Circumvention, if a package turns out to be encrypted.** Which provision
+  applies depends on what the encryption protects:
+  - **s296** covers technical devices applied to a **computer program**. It
+    targets dealing in circumvention means and publishing information intended
+    to enable circumvention, by someone knowing or having reason to believe
+    the result will be used to make infringing copies.
+  - **s296ZA** covers effective technological measures on copyright works
+    **other than** computer programs, and targets the act of circumvention
+    itself. s296ZD covers devices and services for such works.
+  - A TensorRT engine mixes compiled GPU code (a program) with weights and
+    graph data, which may be a non-program work, a database, or not protected
+    at all. Whether each regime applies to a given package would have to be
+    worked out for that package. Until then, no decryption is done and no
+    circumvention information is published here.
+- **Converting a model to another format (route D)** is a separate act from
+  interoperability decompilation. s50B covers obtaining interface information,
+  not making a working translated copy of the model, and s50C (copying or
+  adapting as necessary for lawful use) can be restricted by contract. Assess
+  it separately if route D becomes technically real.
 
-GPU selection: the core enumerates CUDA devices, logs `No Nvidia GPU found` /
-`No Nvidia RTX GPU found in active mode`, and filters for "tensor-core GPU"
-candidates before OTA validation. How that filter is computed (compute
-capability, device name, PCI ID) decides whether a translated device passes;
-that is a phase 2 measurement.
+## 7. Next steps, in order
 
-### 3. The Maxine SDK boundary
-
-This is the most useful finding. The core reaches every AI effect through
-NVIDIA's **public, documented Maxine C APIs** and nothing else:
-
-- Audio: `NvAFX_CreateEffect`, `NvAFX_SetString`, `NvAFX_SetU32`,
-  `NvAFX_SetFloat`, `NvAFX_SetBool`, `NvAFX_GetU32`, `NvAFX_GetString`,
-  `NvAFX_Load`, `NvAFX_Run`, `NvAFX_DestroyEffect`,
-  `NvAFX_GetCudaDeviceCount`, `NvAFX_GetCudaDeviceProp`, logger init/uninit
-- Video: `NvVFX_CreateEffect`, `NvVFX_SetString/U32/F32/Image/Object/CudaStream`,
-  `NvVFX_Load`, `NvVFX_Run`, `NvVFX_AllocateState`, `NvVFX_DeallocateState`,
-  `NvVFX_SetStateObjectHandleArray`, CUDA stream create/destroy
-- AR: `NvAR_Create`, `NvAR_Load`, `NvAR_Run`, `NvAR_Set*`, `NvAR_Destroy`
-- `NvCV_GetErrorStringFromCode` and the exported `NvCVImage` helpers
-
-Effect selectors seen: audio `denoiser`, `dereverb`, `dereverb_denoiser`,
-`studio_voice_low_latency` (plus a separate `studio_voice_mic_profiles_48k`
-model selected with `NVAFX_PARAM_MIC_PROFILE_ID`); video `GreenScreen`,
-`Upscale`, `Denoising`, `Transfer`, `Relighting`, `VideoFrameGeneration`;
-AR `FaceBoxDetection`, face tracking, `GazeRedirection`. Model paths go in
-through `NvAFX_SetString` (a `.trtpkg` file) and the VFX/AR `ModelDir`
-parameter.
-
-A clean, documented interface at this point means the engine can be separated
-from the inference runtime without touching NVIDIA code.
-
-### 4. Models
-
-Audio model names from the core and OTA utility: `denoiser_48k.trtpkg`,
-`dereverb_48k.trtpkg`, `dereverb_denoiser_48k.trtpkg`,
-`studio_voice_low_latency_48k.trtpkg`, `studio_voice_mic_profiles_48k.trtpkg`.
-
-NVIDIA's own SDK documentation says Maxine model files are built per GPU
-architecture (SM version), SDK version and sample rate, and that TensorRT is
-the bundled inference runtime on x64 (TensorRT-RTX only on ARM64). The Linux
-AFX 2.1 guide pins TensorRT 10.9. Developers on NVIDIA's forum have asked for
-ONNX versions because the shipped models break with other TensorRT versions.
-
-Taken together, the `.trtpkg` files are almost certainly TensorRT engines (or
-wrappers around them) compiled to SASS for one SM generation. That has not been
-verified: no `.trtpkg` was available for inspection. Whether they are plain
-engines, compressed or encrypted is the single most important open
-measurement, and `inspect_install.py` reports exactly that (header magic,
-entropy) without reading anything else.
-
-### 5. Virtual devices
-
-The audio driver imports only `HAL.dll`, `ntoskrnl.exe` and `portcls.sys`; the
-capture helper imports only standard Windows DLLs. Nothing in their import
-tables ties them to an NVIDIA GPU. Whether they check anything at runtime is
-untested.
-
-## What each translation route can and cannot do
-
-| Route | Layer it covers | Evidence | Verdict |
-|---|---|---|---|
-| ZLUDA as `nvcuda.dll` | core's own kernels, CUDA context/streams | kernels ship as PTX; ZLUDA translates PTX to AMD | plausible; `cuGetExportTable` coverage and the tensor-core GPU filter need a runtime test |
-| Stub `nvcuvid.dll` / `nvEncodeAPI64.dll` | lets the core load at all | 15 functions total | small; stubs return "unsupported". Depends on the core tolerating that |
-| NPP shim (HIP or CPU) | resize/transpose | 5 functions | small |
-| `nvngx.dll` shim exposing `NVSDK_NGX_OTA_UPDATES_GetPath` | point the core at the user's existing SDK + model folder | 1 function, undocumented signature | small, but the signature has to be observed, not guessed |
-| Original Maxine DLLs + original `.trtpkg` under ZLUDA | the actual AI effects | ZLUDA does not support TensorRT; TensorRT engines carry SASS, ZLUDA consumes PTX | **blocked**. No current project runs TensorRT engines on AMD |
-| Convert `.trtpkg` to ONNX / MIGraphX | the actual AI effects on AMD's runtimes | TensorRT's engine format is undocumented and stores fused, tactic-selected kernels; no public tool goes engine to ONNX | not feasible as known today; and see the encryption question below |
-| API-compatible `NVAudioEffects.dll` / `NVVideoEffects.dll` / `nvARPose.dll` backed by ONNX Runtime + DirectML | the AI effects, using non-NVIDIA models | interface is public and fully enumerated above | feasible; runs NVIDIA's app and engine on AMD, but not NVIDIA's models |
-
-### The blocker, stated plainly
-
-NVIDIA's AI effects reach the GPU through TensorRT, and the models are
-delivered as TensorRT engines compiled for specific NVIDIA architectures. No
-translation layer, ZLUDA included, executes TensorRT on AMD hardware, and
-there is no documented route from a TensorRT engine back to a portable graph.
-Everything else in the stack (UI, engine, own CUDA kernels, NPP, NVDEC/NVENC,
-NGX path lookup) looks translatable or stubbable with small, well-defined
-shims.
-
-The first realistic milestone is therefore: **NVIDIA's own UI and engine
-running on an AMD GPU**, with the effect libraries swapped at the documented
-Maxine API boundary. Running NVIDIA's own model weights on AMD would need the
-`.trtpkg` question answered first, and is likely not achievable.
-
-## Legal notes on specific steps
-
-This is a technical document, not legal advice. Under UK law, s50B (decompiling
-for interoperability), s50BA (observing, studying and testing a program while
-lawfully running it) and s296A (which voids licence terms that prohibit those)
-cover the inspection above. Two individual steps carry a separate risk:
-
-- **Decrypting model packages, if they turn out to be encrypted.** Circumventing
-  a technical protection measure is governed by s296/s296ZA, which s296A does
-  not override. If the inventory shows encryption, that step and any tooling for
-  it stay out of this project. Measuring entropy to detect encryption is fine.
-- **Running NVIDIA's software on non-NVIDIA hardware.** The EULA limits use to
-  NVIDIA GPUs (§1). That is a contract term, not a copyright exception question,
-  and the risk sits with the person running it. Nothing here redistributes
-  NVIDIA files, and shims are written from public API documentation and
-  observed behaviour.
-
-## Next steps
-
-1. Run `python compat/inspect_install.py --out broadcast-report` on a machine
-   that had Broadcast installed with an NVIDIA GPU (or point it at a backup of
-   `C:\ProgramData\NVIDIA\NGX` / the Broadcast install folder). Share the `.md`
-   and `.json`, not the files. This settles the `.trtpkg` format question.
-2. Phase 2 on the AMD machine: load `NvBroadcastCore.dll` from the user's own
-   install with ZLUDA plus the four small shims (NVDEC/NVENC stubs, NPP, NGX
-   path lookup) and log how far initialisation gets and where it stops.
-3. If phase 2 reaches the Maxine boundary, implement the `NvAFX_*` audio API
-   first (13 functions, simplest data path), backed by existing open models,
-   and test with NVIDIA's own UI.
+1. **Get one official model package** (needs a personal NGC account, free):
+   download `denoiser-48k` for `ampere` and `ada` with
+   `download_features.ps1`, then run
+   `python compat/trtpkg_probe.py <sdk>\features --loader <feature dll> --out trtpkg-report`
+   and `python compat/fatbin_census.py <feature dll> <bundled nvinfer dll>`.
+   Share the reports, not the files. This settles H1–H4.
+2. **Reference run on NVIDIA hardware**: build `effects_demo`, then
+   `python compat/afx_harness.py run --demo effects_demo.exe --model …\denoiser_48k.trtpkg --input <sample wav> --tag nvidia-ref`.
+   No NVIDIA GPU is available to this research. Options are a borrowed RTX
+   card, or a short-lived cloud VM with an sm_86 GPU (A10/A10G), using the
+   Linux SDK.
+3. **AMD run with tracing**: the same command with `--wrap` pointing at ZLUDA,
+   once plain and once with `zluda_trace`, then
+   `python compat/afx_harness.py trace-summary <log dir>`. Record the last CUDA
+   call before the failure, the failing status, and any PTX that ZLUDA
+   rejected.
+4. Only then decide between routes A–D.
 
 ## Sources
 
-- NVIDIA Maxine AFX SDK, Get Started on Linux (per-GPU model packages, TensorRT/CUDA versions): https://docs.nvidia.com/maxine/afx/latest/LinuxAFXSDK/GetStartedOnLinux.html
-- NVIDIA Maxine AFX SDK, Install: https://docs.nvidia.com/maxine/afx/latest/LinuxAFXSDK/InstallTheAFXSDK.html
-- NVIDIA Maxine VFX SDK, Get Started on Windows (bundled TensorRT on x64, TensorRT-RTX on ARM64, supported architectures): https://docs.nvidia.com/maxine/vfx/latest/WindowsVFXSDK/GetStartedonWindows.html
-- NVIDIA developer forum, request for ONNX models due to TensorRT version coupling: https://forums.developer.nvidia.com/t/nvidia-audio-effects-sdk-models/283099
-- Public Maxine API headers and samples: https://github.com/NVIDIA/MAXINE-AFX-SDK and https://github.com/nvidia/MAXINE-VFX-SDK
-- TensorRT engine portability (engines are specific to the GPU and TensorRT version they were built with): https://docs.nvidia.com/deeplearning/tensorrt/latest/architecture/how-trt-works.html
-- ZLUDA (PTX to AMD; TensorRT unsupported): https://github.com/vosen/ZLUDA
+- NVIDIA AFX SDK, Install on Windows (`download_features.ps1`, GPU architecture parameter, no GPU needed to download): https://docs.nvidia.com/maxine/afx/latest/WindowsAFXSDK/InstallTheAFXSDK.html
+- NVIDIA AFX SDK, Get Started on Windows (bundled TensorRT on x64, TensorRT-RTX on ARM64): https://docs.nvidia.com/maxine/afx/latest/WindowsAFXSDK/GetStartedOnWindows.html
+- NVIDIA AFX SDK, Run the Sample Application (`effects_demo` config format): https://docs.nvidia.com/maxine/afx/latest/WindowsAFXSDK/RunTheSampleApplication.html
+- NVIDIA AFX SDK, Linux Get Started and Install (CUDA 12.8.1, TensorRT 10.9.0.34, cuDNN 9.7.1, per-SM model folders): https://docs.nvidia.com/maxine/afx/latest/LinuxAFXSDK/GetStartedOnLinux.html and https://docs.nvidia.com/maxine/afx/latest/LinuxAFXSDK/InstallTheAFXSDK.html
+- NVIDIA VFX SDK, Get Started on Windows: https://docs.nvidia.com/maxine/vfx/latest/WindowsVFXSDK/GetStartedonWindows.html
+- NVIDIA forum, request for ONNX versions of Maxine models: https://forums.developer.nvidia.com/t/nvidia-audio-effects-sdk-models/283099
+- TensorRT-RTX engine compatibility (engines compiled for the device at run time): https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/inference-library/engine-compatibility.html
+- TensorRT 10.9.0.34 wheels: https://pypi.nvidia.com/tensorrt-cu12-libs/
+- ZLUDA troubleshooting (`zluda_trace`, `ZLUDA_LOG_DIR`, Windows performance libraries Linux-only): https://zluda.readthedocs.io/latest/troubleshooting.html and https://github.com/vosen/ZLUDA
+- Third-party ZLUDA `mma.sync` probe results (v7-preview.3, RX 7900 XTX): https://github.com/mathiasbourgoin/Sarek/pull/431
+- ZLUDA Q4 2025 progress report: https://phoronix.com/news/zluda-q4-2025-report
+- CDPA 1988 ss. 50B, 50BA, 50C, 296, 296A, 296ZA, 296ZD: https://www.legislation.gov.uk/ukpga/1988/48/contents

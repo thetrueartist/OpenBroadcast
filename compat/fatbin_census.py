@@ -1,0 +1,121 @@
+"""Count the CUDA GPU code embedded in a binary, by format and architecture.
+
+CUDA binaries embed "fatbinary" containers (magic 0xBA55ED50). Each container
+holds one or more entries: PTX (virtual ISA, JIT-compiled by the driver, and
+the form ZLUDA translates) or SASS/cubin (native machine code for one NVIDIA
+architecture). A container with no PTX entry can only run on the NVIDIA
+architectures it has SASS for.
+
+This reads headers only. It does not decompress, disassemble or extract code.
+
+    python compat/fatbin_census.py nvinfer_10.dll [--json out.json]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import mmap
+import struct
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+MAGIC = struct.pack("<I", 0xBA55ED50)
+KIND = {1: "PTX", 2: "SASS", 4: "NVVM-IR"}
+FLAG_COMPRESSED = 0x2000
+FLAG_COMPRESSED_ZSTD = 0x8000
+
+
+def parse_entries(buf, off: int, size: int):
+    """Yield (kind, arch, payload_size, flags) for each entry of one container."""
+    p, end = off + 16, off + 16 + size
+    while p + 64 <= end:
+        kind, _ver, hsize, psize = struct.unpack_from("<HHIQ", buf, p)
+        if kind not in KIND or not 64 <= hsize <= 256 or psize > size:
+            return
+        arch = struct.unpack_from("<I", buf, p + 28)[0]
+        flags = struct.unpack_from("<Q", buf, p + 40)[0]
+        yield kind, arch, psize, flags
+        p += hsize + psize
+
+
+def census(path: Path) -> dict:
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        n = len(buf)
+        entries = Counter()
+        entry_bytes = Counter()
+        containers = 0
+        ptx_containers = 0
+        sass_only_arch_sets = Counter()
+        compressed = Counter()
+        i = 0
+        while True:
+            i = buf.find(MAGIC, i)
+            if i < 0:
+                break
+            ver, hsz, fsz = struct.unpack_from("<HHQ", buf, i + 4)
+            if ver != 1 or hsz != 16 or not 0 < fsz < n - i:
+                i += 4
+                continue
+            ents = list(parse_entries(buf, i, fsz))
+            if not ents:
+                i += 4
+                continue
+            containers += 1
+            kinds_here = set()
+            sass_archs = set()
+            for kind, arch, psize, flags in ents:
+                k = KIND[kind]
+                kinds_here.add(k)
+                entries[(k, arch)] += 1
+                entry_bytes[(k, arch)] += psize
+                if flags & FLAG_COMPRESSED_ZSTD:
+                    compressed["zstd"] += 1
+                elif flags & FLAG_COMPRESSED:
+                    compressed["lz4-style"] += 1
+                else:
+                    compressed["none"] += 1
+                if k == "SASS":
+                    sass_archs.add(arch)
+            if "PTX" in kinds_here:
+                ptx_containers += 1
+            else:
+                sass_only_arch_sets[tuple(sorted(sass_archs))] += 1
+            i += 16 + fsz
+    by_arch = defaultdict(dict)
+    for (k, arch), c in sorted(entries.items()):
+        by_arch[k][f"sm_{arch}"] = {"entries": c, "bytes": entry_bytes[(k, arch)]}
+    return {
+        "file": str(path),
+        "containers": containers,
+        "containers_with_ptx": ptx_containers,
+        "containers_sass_only": containers - ptx_containers,
+        "entries_by_kind_and_arch": by_arch,
+        "sass_only_arch_sets": {",".join(f"sm_{a}" for a in k) or "none": v
+                                for k, v in sass_only_arch_sets.most_common(12)},
+        "payload_compression": dict(compressed),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="+")
+    ap.add_argument("--json", default="")
+    args = ap.parse_args()
+    results = [census(Path(f)) for f in args.files]
+    for r in results:
+        print(f"== {r['file']}")
+        print(f"   fatbin containers: {r['containers']}  with PTX: {r['containers_with_ptx']}  "
+              f"SASS only: {r['containers_sass_only']}")
+        for k, archs in r["entries_by_kind_and_arch"].items():
+            row = ", ".join(f"{a} x{v['entries']} ({v['bytes'] / 1e6:.1f} MB)" for a, v in archs.items())
+            print(f"   {k}: {row}")
+        print(f"   SASS-only containers by arch set: {r['sass_only_arch_sets']}")
+        print(f"   payload compression: {r['payload_compression']}")
+    if args.json:
+        Path(args.json).write_text(json.dumps(results, indent=1), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

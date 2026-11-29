@@ -67,7 +67,7 @@ def guess_format(head: bytes, ent: float) -> str:
     if b"ptrt" in head[:64]:
         return "contains TensorRT engine magic near start (wrapped engine?)"
     if ent > 7.9:
-        return "high-entropy blob (encrypted or compressed; no known header)"
+        return "high-entropy, no known header (entropy alone cannot tell compression from encryption; run trtpkg_probe.py)"
     if all(32 <= b < 127 or b in (9, 10, 13) for b in head[:64]):
         return "plain text"
     return "unknown binary"
