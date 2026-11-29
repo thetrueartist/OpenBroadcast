@@ -1,4 +1,4 @@
-# ZLUDA changes for NVIDIA's Maxine audio and TensorRT PTX
+# ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
 `0001-ptx-coverage-for-nvidia-maxine-and-tensorrt.patch` applies to
 [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026):
@@ -21,6 +21,9 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
 | `set` into packed-half registers (AST, implicit conversions) | `set`/`set.bool` destinations use relaxed checking, and same-size integer results may be stored into `.f16x2`/`.bf16x2` registers as a bit copy | NVIDIA's cuda_fp16 NaN-aware max/min: `{.reg .f16x2 sela; set.gtu.u32.f16x2 sela, a, b; and.b32 d, sela, a;}` |
 | `ldmatrix` (call naming, GPU library) | `.x1`, `.x1.trans` and `.x2.trans` (only `.x2`, `.x4`, `.x4.trans` existed; `.x1` returned `Todo`) | used by TensorRT's tensor-core kernels |
 | `%clock`, `%clock64` (passes, GPU library) | `%clock64` special register added; both implemented with the shader cycle counter (`sreg_clock` was referenced but never defined, so `%clock` failed at link) | TensorRT's `delayKernelEx` uses `%clock64`; an untranslatable module can break module registration |
+| private driver table `{D2688BF2-8371-E24F-9469-8177C8CCEC27}` (`dark_api`, `zluda/src/impl/driver.rs`) | new `dark_api` module `c4g` with slot 1 `c4g_create_context(CUcontext*, params, CUdevice)`, implemented as ordinary context creation; served by `cuGetExportTable` | NVAudioEffects creates its CUDA context only through this table; without it `NvAFX_CreateEffect` fails (found by the mock-driver run, `docs/compat-research.md` section 5a) |
+| NVAPI (`nvapi`) | `NvAPI_EnumPhysicalGPUs`, `NvAPI_GPU_GetBusId`, `NvAPI_GPU_GetBusSlotId`, `NvAPI_GPU_GetArchInfo` (v1/v2), `NvAPI_GPU_GetGPUInfo` (v1/v2), all describing the one CUDA device ZLUDA exposes: PCI bus/slot from its attributes, architecture from its compute capability, RT/tensor core counts from its multiprocessor count | NVAudioEffects accepts a device only if NVAPI lists a GPU with the same PCI bus/slot, architecture >= Turing and tensorCores > 0; it reads the GPU count uninitialised when enumeration fails, which crashed it |
+| `cuGetErrorName` (`zluda`) | implemented (35 codes, mirroring `cuGetErrorString`) | imported by NVAudioEffects; returned NOT_SUPPORTED |
 | cuBLASLt (`zluda_blaslt`, `zluda_common`) | implements `cublasLtMatmulAlgoInit`, `cublasLtMatmulAlgoConfigSetAttribute/GetAttribute`, `cublasLtMatmulAlgoCapGetAttribute`, `cublasLtMatmulAlgoCheck`, `cublasLtGetProperty`; `cublasLtGetVersion` no longer panics (`todo!()`); `cublasLtMatmul` accepts a NULL algorithm (documented cuBLASLt behaviour, previously `INVALID_VALUE`). Explicitly configured algorithms carry a marker and are resolved by hipBLASLt's heuristic for the concrete descriptors, cached until a descriptor changes | TensorRT 10.4 resolves these functions to restore cuBLASLt tactics stored in an engine |
 
 ## Rebuilt GPU library (`bc/`)
@@ -34,6 +37,13 @@ files before building. The bitcode includes AMD's ROCm Device Libraries (ocml), 
 University of Illinois/NCSA Open Source License, alongside ZLUDA's Apache-2.0/MIT code.
 
 ## What is verified, and how
+
+- **Driver and NVAPI changes** (`c4g` table, NVAPI functions, `cuGetErrorName`): ZLUDA's driver crate
+  builds with them (Linux); called on the CPU, ZLUDA's built `libnvcuda.so` returns the `c4g` table
+  (16-byte table, slot 1 set), still rejects unknown IDs, and names error codes. The `nvapi` crate
+  cross-builds for `x86_64-pc-windows-gnu`, and that `nvapi64.dll`, installed as NVAPI under Wine,
+  lets NVIDIA's unmodified NVAudioEffects pass its GPU check and load the denoiser against
+  `compat/mockcuda` ([M] in the research document: no GPU code ran).
 
 - **Parser coverage** (`ptx_census/`, ZLUDA's own `ptx_parser` over every PTX module NVIDIA ships):
 

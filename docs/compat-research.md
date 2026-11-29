@@ -18,9 +18,18 @@ not show that anything will run.
   strings, embedded GPU code). Nothing was executed.
 - **[D] documented**: stated in NVIDIA's documentation or a cited third-party
   source. Not checked by us.
-- **[V] verified**: observed by running something. So far this covers only
-  network and download behaviour. **No GPU code has been run.** No NVIDIA or
-  AMD GPU has been available to this research.
+- **[M] mock-driver run**: NVIDIA's unmodified runtime (NVAudioEffects, its
+  TensorRT, cuBLAS, cuFFT, NVIDIA's sample app and model package) executed under
+  Wine on a machine with no GPU, against `compat/mockcuda`, an instrumented
+  stand-in for the CUDA driver. NVIDIA's code runs for real up to the driver
+  boundary: its checks, its decryption, TensorRT's deserialisation, its
+  processing loop. GPU kernels are recorded, **not executed**, so this shows what
+  NVIDIA's stack asks of a driver, never that anything computes correctly or runs
+  on AMD.
+- **[V] verified**: observed by running something on real hardware or a real
+  library. Covers network and download behaviour, and calls into ZLUDA's own
+  driver library on the CPU. **No GPU code has been run.** No NVIDIA or AMD GPU
+  has been available to this research.
 
 ## Status
 
@@ -31,6 +40,7 @@ not show that anything will run.
 | 2b | Format analysis of real Maxine audio model packages | done for `denoiser_48k` (Ampere and Ada): **AES-256-CBC encrypted container** [S] |
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on the user's RX 9070 XT |
+| 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; **three blockers in ZLUDA found, two fixed**, the third is the engine's SASS-only kernels |
 | 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
@@ -216,15 +226,16 @@ document said ZLUDA's library support was Linux-only. That is out of date.)
 
 | # | Dependency | What NVIDIA's code uses | ZLUDA today | Category |
 |---|---|---|---|---|
-| 1 | Driver API, imported by NVAudioEffects | `cuInit`, `cuCtxDestroy_v2`, `cuCtxPush/PopCurrent_v2`, `cuCtxGetCurrent`, `cuMemsetD32_v2`, `cuDeviceGetName`, `cuGetErrorName`, `cuGetExportTable` | 8 of 9 implemented. `cuGetErrorName` is not (it returns NOT_SUPPORTED), probably only used when formatting an error | 2 (trivial) / 4 whether it matters |
-| 2 | Private driver tables (`cuGetExportTable`) | IDs found in NVAudioEffects, TensorRT, cuBLAS, cuBLASLt, cuFFT, NvBroadcastCore: CUDART_INTERFACE, TOOLS_TLS, TOOLS_RUNTIME_CALLBACK_HOOKS, CONTEXT_LOCAL_STORAGE_V0301, INTEGRITY_CHECK, CONTEXT_CHECKS | all served by `dark_api`. An unknown ID would return INVALID_VALUE | covered [S]; 4 for IDs not visible statically |
-| 3 | GPU architecture check in NVIDIA's loader | compute capability and name ("Unsupported GPU architecture found") | reports CC **8.5** by default (no NVIDIA part has 8.5), overridable with `ZLUDA_CC`/`ZLUDA_SM`; name gets a ` [ZLUDA]` suffix | 4: the matrix runs default, 8.6 (Ampere package), 8.9 (Ada package) |
+| 1 | Driver API, imported by NVAudioEffects | `cuInit`, `cuCtxDestroy_v2`, `cuCtxPush/PopCurrent_v2`, `cuCtxGetCurrent`, `cuMemsetD32_v2`, `cuDeviceGetName`, `cuGetErrorName`, `cuGetExportTable` | upstream: 8 of 9; `cuGetErrorName` returned NOT_SUPPORTED. **Implemented in the patch** (built, and called in ZLUDA's own library [V]) | 2, done |
+| 2 | Private driver tables (`cuGetExportTable`) | statically visible: CUDART_INTERFACE, TOOLS_TLS, TOOLS_RUNTIME_CALLBACK_HOOKS, CONTEXT_LOCAL_STORAGE_V0301, INTEGRITY_CHECK, CONTEXT_CHECKS. **Plus one the static scan missed:** `{D2688BF2-8371-E24F-9469-8177C8CCEC27}`, NVAudioEffects' only way of creating its CUDA context [M] | upstream: the six are served; the seventh returned INVALID_VALUE, so `NvAFX_CreateEffect` failed before any model was touched [M]. **Implemented in the patch** (section 5a) | 2, done |
+| 2b | NVAPI GPU check in NVAudioEffects | `NvAPI_EnumPhysicalGPUs`, `GPU_GetBusId`, `GPU_GetBusSlotId`, `GPU_GetArchInfo`, `GPU_GetGPUInfo`, `SYS_GetDriverAndBranchVersion` (section 5a) | ZLUDA redirects `nvapi64.dll` to its own, which lacked the first five: NVAudioEffects then read an uninitialised GPU count and crashed [M]. **Implemented in the patch** | 2, done |
+| 3 | GPU architecture check in NVIDIA's loader | compute capability and name ("Unsupported GPU architecture found") | reports CC **8.5** by default (no NVIDIA part has 8.5), overridable with `ZLUDA_CC`/`ZLUDA_SM`; name gets a ` [ZLUDA]` suffix. The Ampere package accepts CC 8.6 and rejects 8.9 and 12.0 in `GetSupportedDevices`; the Ada package accepts 8.9 [M] | 3: run with `ZLUDA_CC=8.6` (Ampere) or `8.9` (Ada); the matrix does both |
 | 4 | NVIDIA's own kernels in NVAudioEffects | 6 modules (gain, VAD, magnitude, dB, normalise, GCC) with PTX for sm_89 using at most `shfl`; a 7th SASS-only module that defines no kernel functions | PTX path; the SASS-only module is ignored, which costs nothing | 4 (static picture favourable) |
 | 5 | cuBLAS 12 | `cublasCreate_v2`, `cublasDestroy_v2`, `cublasSetStream_v2`, `cublasSgemm_v2` | all implemented (rocBLAS) | 4 |
 | 6 | cuFFT 11 | `cufftPlan1d`, `cufftPlanMany`, `cufftExecR2C`, `cufftExecC2R`, `cufftSetStream`, `cufftDestroy` | all implemented (hipFFT). Upstream issue #634 (`CUFFT_NOT_SUPPORTED`) concerns PyTorch, which uses `cufftXt*` functions that NVIDIA's loader does not import | 4 |
-| 7 | TensorRT 10.4 runtime | runs on ZLUDA's driver; loads `nvcuda` and cuBLASLt dynamically; references NVRTC for runtime kernels | runtime creation untested. Upstream lacks cuBLASLt `MatmulAlgoInit`, `AlgoConfigSet/GetAttribute`, `AlgoCheck`, `AlgoCapGetAttribute`, `GetProperty`; `GetVersion` panics; NULL algorithm rejected. **All implemented in this project's ZLUDA patch** (type-checked and unit-tested, not run on a GPU) | 2, done in the patch; 4 until run |
-| 8 | CUDA graphs | NVIDIA's loader can use graphs; `disable_cuda_graph` exists and Broadcast retries without them | ZLUDA implements stream capture, instantiate, launch, destroy, exec update, get nodes | 4: tested both ways |
-| 9 | The engine's GPU kernels | unknown: inside the encrypted package | ZLUDA's module loader **uses PTX only and ignores SASS** (`zluda/src/impl/module.rs`). A SASS-only module loads empty and kernel lookups fail | see below |
+| 7 | TensorRT 10.4 runtime | runs on ZLUDA's driver; loads `nvcuda` and cuBLASLt dynamically; references NVRTC for runtime kernels. Under the mock it deserialises NVIDIA's engine with no run-time compilation and no `cuLink*` call [M] | runtime creation on AMD untested. Upstream lacks cuBLASLt `MatmulAlgoInit`, `AlgoConfigSet/GetAttribute`, `AlgoCheck`, `AlgoCapGetAttribute`, `GetProperty`; `GetVersion` panics; NULL algorithm rejected. **All implemented in this project's ZLUDA patch** (type-checked and unit-tested, not run on a GPU) | 2, done in the patch; 4 until run |
+| 8 | CUDA graphs | NVIDIA's loader captures the whole inference step into a graph and replays it (2 captures, 620 graph launches for the 24.8 s Fan sample) [M]; `disable_cuda_graph` exists | ZLUDA implements stream capture, instantiate, launch, destroy, exec update, get nodes | 4: the matrix tests both ways |
+| 9 | The engine's GPU kernels | **measured [M]:** 23 TensorRT library kernels from fatbinaries that carry PTX, plus 36 Myelin-generated kernels that exist only as sm_86 SASS cubins inside the engine (section 5a) | ZLUDA's module loader **uses PTX only and ignores SASS** (`zluda/src/impl/module.rs`); a raw cubin fails to load | library kernels: covered; **Myelin kernels: 2 (SASS translation), not started**, see below |
 | 10 | Tensor-core PTX in TensorRT kernels | `mma` m16n8k16 / m16n8k8 / m16n8k32 / m8n8k16, `mma.sp`, `ldmatrix`, `cp.async` | parser and runtime implement `mma` m16n8k16 (f16, bf16 → f32), m16n8k32 (s8 → s32), `ldmatrix`, `cp.async`; the fp16 form uses a lane-shuffle fallback. **Not implemented:** m16n8k8, m8n8k16, `mma.sp`, `wmma` | 3 now, 2 in principle: the same emulation technique extends to the missing shapes, and sparse `mma.sp` can be expanded to dense |
 | 11 | HIP runtime on gfx1201 / Windows | — | upstream issue #646: access violation during initialisation on an RX 9070 with HIP SDK 7.1 and ZLUDA v6-preview.76 (candle/cuBLASLt app) | 4 for this stack; a risk, not a finding |
 | 12 | OpenSSL decryption, NVRTC | CPU only | unaffected | not a GPU dependency |
@@ -233,8 +244,9 @@ document said ZLUDA's library support was Linux-only. That is out of date.)
 
 ### Row 9, the engine's kernels, in detail
 
-Three outcomes are possible, and the run tells them apart without decrypting
-anything ourselves:
+The mock run (section 5a) settled this for the denoiser: the TensorRT library
+kernels are outcome (a), the Myelin kernels are outcome (c). The analysis it
+was planned with:
 
 - **(a) The engine carries PTX.** ZLUDA translates it. Row 10 then decides
   which instructions still need implementing.
@@ -253,6 +265,74 @@ anything ourselves:
 The Ampere package is the better first target. In TensorRT 10.4's builder
 library, all sm_86 SASS has PTX siblings, while 424 Ada containers are
 SASS-only.
+
+### 5a. What NVIDIA's stack actually requests: mock-driver run [M]
+
+`compat/mockcuda` is a CUDA driver (`nvcuda.dll`, C, MinGW) that needs no GPU:
+device memory is host memory, kernel launches are recorded and skipped, and
+every call and every module image handed to it is logged. Its private-table
+implementations follow ZLUDA's (the integrity hash is a port of ZLUDA's,
+checked against ZLUDA's test vectors and a full-hash cross-check with ZLUDA's
+Rust code). `compat/mockcuda/run_mock.py` runs NVIDIA's official
+`effects_demo.exe` with NVIDIA's unmodified 1.6.1.2 runtime and
+`denoiser_48k.trtpkg` under Wine and summarises the log.
+
+What it found, in the order NVIDIA's code hit it:
+
+1. **A private driver table ZLUDA lacks.** Before anything else,
+   NVAudioEffects calls `cuGetExportTable({D2688BF2-8371-E24F-9469-8177C8CCEC27})`
+   and creates its context only through slot 1. Its own error text names the
+   call `c4gEtbl_CreateContext`; the arguments are `(CUcontext *out, params,
+   CUdevice)`, `params` being 32 bytes (`u64` size 0x20, a `u32` that is 1 at
+   every call site, zeros), and it pops the new context if the call made it
+   current. Upstream ZLUDA answers INVALID_VALUE, so on the RX 9070 XT
+   `NvAFX_CreateEffect` would have failed at once. The section 5 static claim
+   that ZLUDA served every private table NVIDIA uses was wrong; this ID is only
+   seen at run time. The patch adds the table to `dark_api` and implements it in
+   ZLUDA's driver as ordinary context creation. Verified: ZLUDA's built driver
+   library returns it ([V], CPU call); NVIDIA's stack proceeds with it ([M]).
+   Whether the `u32` should change scheduling behaviour is untested (4).
+2. **An NVAPI GPU check.** NVAudioEffects then loads `nvapi64.dll` (with
+   `LOAD_LIBRARY_SEARCH_SYSTEM32`, no signature check) and accepts the CUDA
+   device only if NVAPI enumerates a GPU whose PCI bus and slot match it, with
+   `NV_GPU_ARCH_INFO.architecture >= TU100` and `NV_GPU_INFO_V2.tensorCores > 0`.
+   It ignores the status of `NvAPI_EnumPhysicalGPUs` and reads the GPU count
+   uninitialised. ZLUDA's launcher redirects `nvapi64.dll` by file name, so a
+   full System32 path reaches ZLUDA's NVAPI, which did not implement those five
+   functions: the count was garbage and the process crashed (reproduced under
+   Wine). The patch implements them, reporting the one CUDA device ZLUDA exposes:
+   bus and slot from its PCI attributes, the architecture matching its compute
+   capability, and core counts from its multiprocessor count. ZLUDA's patched
+   `nvapi64.dll`, cross-built for Windows, passes the check under Wine [M].
+3. **A model driver-version check** against `NvAPI_SYS_GetDriverAndBranchVersion`
+   ("Model does not support this driver version"). ZLUDA already reports
+   999.99; it passes [M].
+4. **The engine's kernels.** With 1 and 2 fixed, `NvAFX_Load` completes,
+   TensorRT deserialises the engine, and the sample processes the whole file
+   through CUDA graphs. What was loaded and launched for one inference step:
+
+   | Kernels | Launches | Loaded as | Target | PTX available |
+   |---|---:|---|---|---|
+   | 23 TensorRT library kernels (reformat, int8 and fp16 conversion, `xmma` gemm, gemv and implicit-gemm convolutions, `cuScale`) | 126 | 13 fatbinaries, every one with a PTX entry (sm_80 or sm_86) besides SASS for sm_70 to sm_90 | multi-arch | **yes**: in the loaded fatbinaries, and all 23 names are in TensorRT 10.4's public library with PTX (`kernel_index.py`) |
+   | 36 Myelin-generated fusions | 126 | 37 raw ELF cubins via `cuModuleLoadData` | **sm_86 SASS only** | **no**: no PTX inside, none byte-identical to a public module |
+
+   The Ada package is the same shape: 32 sm_89 Myelin cubins, 30 Myelin
+   kernels, the rest library kernels. Neither engine compiles anything at run
+   time: no NVRTC use, no `cuLink*` calls.
+
+   The Myelin kernels are short fused elementwise and reduction chains, 3.7 to 7
+   KB each, in 19 patterns such as `NegExpAddDiv` (a sigmoid),
+   `...SliSliMulSubMulAddAddTanMulAdd...` (gate slicing, tanh: recurrent-cell
+   arithmetic), `MulSum` and `ResMulSum` (small dot products), and
+   `RelMulAddTraResResResCon` (ReLU, transpose, reshape, concatenation).
+
+So the precise remaining blocker for NVIDIA's original denoiser through ZLUDA
+is **36 engine-specific kernels that exist only as Ampere SASS**. Category 2:
+it needs SASS-to-PTX (or SASS-to-AMDGPU) translation of the instruction subset
+those kernels use, applied at load time to what NVIDIA's own loader hands the
+driver, so the model, weights and kernels stay NVIDIA's. It has not been started.
+It requires disassembling those kernels, which needs your go-ahead (see the
+legal notes).
 
 ### ZLUDA's parser on NVIDIA's real PTX (measured)
 
@@ -353,6 +433,25 @@ A technical document, not legal advice. Each step is assessed on its own.
   Substituting NVIDIA's own public PTX for an identical kernel is the same kind
   of act as ZLUDA translating PTX: a compatibility layer handling code the
   program supplies during normal operation. It involves no decryption by us.
+- **The mock-driver run (section 5a)** runs NVIDIA's unchanged sample and
+  loader in their normal operation and records the calls they make: observation
+  and testing (s50BA). The module images it writes are what NVIDIA's own loader
+  passed to the driver; they stay on the machine that ran it and are not
+  committed or shared. The summary keeps formats, counts, target architectures
+  and kernel-name patterns only.
+- **Reporting GPU capabilities through NVAPI (row 2b)** is the same kind of act
+  as ZLUDA reporting a CUDA compute capability: a compatibility layer answering
+  the program's hardware queries for the device that will run it. The check it
+  answers is a hardware capability check, not a measure controlling access to
+  the model.
+- **Translating the engine's SASS-only kernels (section 5a, item 4)** would mean
+  decompiling NVIDIA program code that its loader hands to the driver, at load
+  time, so that an independently created program (ZLUDA) can run it. That is the
+  case s50B addresses (decompilation by a lawful user to obtain information
+  needed for interoperability), with its limits: only to the extent necessary,
+  and the information not used for other purposes or given to others. It needs
+  no decryption by us. Because it is decompilation of NVIDIA code, this project
+  does not start it without the user's explicit decision.
 - **Converting the engine into another format** would require decryption by us, so it
   sits on the wrong side of that line regardless of technical feasibility. It is also a
   separate act from interoperability decompilation (s50B covers obtaining
@@ -383,6 +482,29 @@ and the newest ZLUDA, then runs `run_matrix.py`. The matrix contains:
 It writes `C:\maxine\results\summary.md` (one row per run with the last failing
 step) and `C:\maxine\results.zip`. The zip contains no NVIDIA DLLs or models, and
 no GPU modules ZLUDA may have dumped (those are listed by name and size only).
+
+Expected on the RX 9070 XT, from section 5a: with the patched ZLUDA build,
+effect creation and NVIDIA's GPU check pass, and `NvAFX_Load` fails when
+TensorRT loads the first Myelin cubin, because ZLUDA has no PTX for it. With the
+upstream release it fails earlier, at `NvAFX_CreateEffect`. The run is still
+worth doing: it shows whether anything before that fails on real hardware (HIP
+initialisation, issue #646), and it runs the driver, cuBLAS, cuFFT and `mma`
+probes on the GPU.
+
+### Without a GPU: the mock-driver run (Linux)
+
+```
+sh compat/mockcuda/build.sh <dir>                                    # nvcuda.dll (MinGW-w64)
+cargo build --release -p nvapi --target x86_64-pc-windows-gnu       # in a ZLUDA checkout with the patch
+python compat/mockcuda/run_mock.py --runtime <afx_harness prepare dir> \
+    --demo <Maxine-AFX-SDK>/samples/effects_demo/effects_demo.exe \
+    --nvapi <ZLUDA>/target/x86_64-pc-windows-gnu/release/nvapi64.dll \
+    --index trt104_index.json.gz --out <work dir>
+```
+
+Needs `wine64` and `gcc-mingw-w64-x86-64`. It writes `summary.md` and
+`summary.json` (section 5a's tables). Without `--nvapi` the run reproduces the
+upstream failure in item 2.
 
 The NVIDIA reference run (2c) is `probes.py nvafx` or `afx_harness.py run` on any
 RTX 30/40 machine, without ZLUDA, and `afx_harness.py compare` against the AMD

@@ -1,3 +1,225 @@
+diff --git a/dark_api/src/lib.rs b/dark_api/src/lib.rs
+index b4d57a7..ad09443 100644
+--- a/dark_api/src/lib.rs
++++ b/dark_api/src/lib.rs
+@@ -352,6 +352,23 @@ dark_api! {
+     }
+ }
+ 
++// Requested by NVIDIA Audio Effects SDK 1.6 (NVAudioEffects.dll), which creates its CUDA context only
++// through slot 1 of this table; its own error message calls that slot "c4gEtbl_CreateContext". It is
++// called as (CUcontext *out, params, CUdevice), params being 32 bytes: u64 size (0x20), a u32 that is 1
++// at every call site in that DLL, zeros after. The caller pops the new context if the call made it
++// current, i.e. it expects cuCtxCreate semantics.
++dark_api! {
++    c4g;
++    "{D2688BF2-8371-E24F-9469-8177C8CCEC27}" => C4G_EXPORT_TABLE[2] {
++        [0] = SIZE_OF,
++        [1] = c4g_create_context(
++            pctx: *mut cuda_types::cuda::CUcontext,
++            params: *const std::ffi::c_void,
++            dev: cuda_types::cuda::CUdevice
++        ) -> cuda_types::cuda::CUresult
++    }
++}
++
+ // Purely for internal use by ZLUDA trace
+ dark_api! {
+     zluda_trace;
+diff --git a/nvapi/src/lib.rs b/nvapi/src/lib.rs
+index 7864f2b..b14e9d4 100644
+--- a/nvapi/src/lib.rs
++++ b/nvapi/src/lib.rs
+@@ -33,7 +33,7 @@ interface_to_name!(
+     // { NvAPI_OGL_ExpertModeGet, 0x22ed9516 },
+     // { NvAPI_OGL_ExpertModeDefaultsSet, 0xb47a657e },
+     // { NvAPI_OGL_ExpertModeDefaultsGet, 0xae921f12 },
+-    // { NvAPI_EnumPhysicalGPUs, 0xe5ac921f },
++    { NvAPI_EnumPhysicalGPUs, 0xe5ac921f },
+     // { NvAPI_EnumTCCPhysicalGPUs, 0xd9930b07 },
+     // { NvAPI_EnumLogicalGPUs, 0x48b3ea59 },
+     // { NvAPI_GetPhysicalGPUsFromDisplay, 0x34ef9506 },
+@@ -61,8 +61,8 @@ interface_to_name!(
+     // { NvAPI_GPU_GetPCIIdentifiers, 0x2ddfb66e },
+     // { NvAPI_GPU_GetGPUType, 0xc33baeb1 },
+     // { NvAPI_GPU_GetBusType, 0x1bb18724 },
+-    // { NvAPI_GPU_GetBusId, 0x1be0b8e5 },
+-    // { NvAPI_GPU_GetBusSlotId, 0x2a0a350f },
++    { NvAPI_GPU_GetBusId, 0x1be0b8e5 },
++    { NvAPI_GPU_GetBusSlotId, 0x2a0a350f },
+     // { NvAPI_GPU_GetIRQ, 0xe4715417 },
+     // { NvAPI_GPU_GetVbiosRevision, 0xacc3da0a },
+     // { NvAPI_GPU_GetVbiosOEMRevision, 0x2d43fb31 },
+@@ -75,7 +75,7 @@ interface_to_name!(
+     // { NvAPI_GPU_GetQuadroStatus, 0xe332fa47 },
+     // { NvAPI_GPU_GetBoardInfo, 0x22d54523 },
+     // { NvAPI_GPU_GetRamBusWidth, 0x7975c581 },
+-    // { NvAPI_GPU_GetArchInfo, 0xd8265d24 },
++    { NvAPI_GPU_GetArchInfo, 0xd8265d24 },
+     // { NvAPI_I2CRead, 0x2fde12c5 },
+     // { NvAPI_I2CWrite, 0xe812eb07 },
+     // { NvAPI_GPU_WorkstationFeatureSetup, 0x6c1f3fe4 },
+@@ -103,7 +103,7 @@ interface_to_name!(
+     // { NvAPI_GPU_GetLicensableFeatures, 0x3fc596aa },
+     // { NvAPI_GPU_GetEncoderStatistics, 0xf0a9aeeb },
+     // { NvAPI_GPU_GetEncoderSessionsInfo, 0xd8a72ce5 },
+-    // { NvAPI_GPU_GetGPUInfo, 0xafd1b02c },
++    { NvAPI_GPU_GetGPUInfo, 0xafd1b02c },
+     // { NvAPI_GPU_GetVRReadyData, 0x81d629c5 },
+     // { NvAPI_GPU_GetGspFeatures, 0x581c4391 },
+     // { NvAPI_GPU_GetUUID, 0xdc95673d },
+@@ -717,3 +717,151 @@ unsafe extern "C" fn NvAPI_Unknown_36e39e6b(compute_topo: *mut NV_COMPUTE_GPU_TO
+         unwrap_or::unwrap_some_or!(compute_topo, return _NvAPI_Status_NVAPI_INVALID_ARGUMENT);
+     NvAPI_GPU_CudaEnumComputeCapableGpus_v2(compute_topo)
+ }
++
++// GPU identification used by NVIDIA Audio Effects SDK 1.6 (NVAudioEffects.dll) to decide whether the
++// CUDA device it was given is a supported GPU: it enumerates physical GPUs, matches one to the CUDA
++// device by PCI bus and slot (cuDeviceGetAttribute PCI_BUS_ID / PCI_DEVICE_ID), then requires
++// NV_GPU_ARCH_INFO.architecture >= TU100 and NV_GPU_INFO_V2.tensorCores > 0. Every value below is
++// derived from the CUDA device ZLUDA itself exposes, so the two APIs agree on one GPU (handle 1).
++
++fn cuda_device_attribute(attribute: i32) -> Option<i32> {
++    type CuInit = unsafe extern "system" fn(u32) -> i32;
++    type CuDeviceGetAttribute = unsafe extern "system" fn(*mut i32, i32, i32) -> i32;
++    static CUDA: std::sync::OnceLock<Option<libloading::Library>> = std::sync::OnceLock::new();
++    let lib = CUDA
++        .get_or_init(|| unsafe { libloading::Library::new("nvcuda.dll") }.ok())
++        .as_ref()?;
++    unsafe {
++        let init = lib.get::<CuInit>(b"cuInit\0").ok()?;
++        let get_attribute = lib.get::<CuDeviceGetAttribute>(b"cuDeviceGetAttribute\0").ok()?;
++        init(0);
++        let mut value = 0;
++        (get_attribute(&mut value, attribute, 0) == 0).then_some(value)
++    }
++}
++
++const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
++const CU_DEVICE_ATTRIBUTE_PCI_BUS_ID: i32 = 33;
++const CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID: i32 = 34;
++const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
++const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
++
++// (architecture, implementation) matching a CUDA compute capability
++fn nvapi_architecture(major: i32, minor: i32) -> (u32, u32) {
++    match (major, minor) {
++        (7, 5) => (
++            _NV_GPU_ARCHITECTURE_ID_NV_GPU_ARCHITECTURE_TU100 as u32,
++            _NV_GPU_ARCH_IMPLEMENTATION_ID_NV_GPU_ARCH_IMPLEMENTATION_TU102 as u32,
++        ),
++        (8, 0) => (
++            _NV_GPU_ARCHITECTURE_ID_NV_GPU_ARCHITECTURE_GA100 as u32,
++            _NV_GPU_ARCH_IMPLEMENTATION_ID_NV_GPU_ARCH_IMPLEMENTATION_GA100 as u32,
++        ),
++        (8, 9) => (
++            _NV_GPU_ARCHITECTURE_ID_NV_GPU_ARCHITECTURE_AD100 as u32,
++            _NV_GPU_ARCH_IMPLEMENTATION_ID_NV_GPU_ARCH_IMPLEMENTATION_AD102 as u32,
++        ),
++        (major, _) if major >= 10 => (_NV_GPU_ARCHITECTURE_ID_NV_GPU_ARCHITECTURE_GB200 as u32, 0),
++        _ => (
++            _NV_GPU_ARCHITECTURE_ID_NV_GPU_ARCHITECTURE_GA100 as u32,
++            _NV_GPU_ARCH_IMPLEMENTATION_ID_NV_GPU_ARCH_IMPLEMENTATION_GA102 as u32,
++        ),
++    }
++}
++
++#[allow(non_snake_case)]
++unsafe extern "C" fn NvAPI_EnumPhysicalGPUs(
++    handles: *mut NvPhysicalGpuHandle,
++    count: *mut NvU32,
++) -> i32 {
++    if handles.is_null() || count.is_null() {
++        return _NvAPI_Status_NVAPI_INVALID_ARGUMENT;
++    }
++    *handles = 1 as _;
++    *count = 1;
++    0
++}
++
++unsafe fn write_device_attribute(
++    gpu: NvPhysicalGpuHandle,
++    out: *mut NvU32,
++    attribute: i32,
++) -> i32 {
++    if gpu != 1 as _ {
++        return _NvAPI_Status_NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
++    }
++    let out = unwrap_or::unwrap_some_or!(out.as_mut(), return _NvAPI_Status_NVAPI_INVALID_ARGUMENT);
++    match cuda_device_attribute(attribute) {
++        Some(value) => {
++            *out = value as u32;
++            0
++        }
++        None => _NvAPI_Status_NVAPI_ERROR,
++    }
++}
++
++#[allow(non_snake_case)]
++unsafe extern "C" fn NvAPI_GPU_GetBusId(gpu: NvPhysicalGpuHandle, bus_id: *mut NvU32) -> i32 {
++    write_device_attribute(gpu, bus_id, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID)
++}
++
++#[allow(non_snake_case)]
++unsafe extern "C" fn NvAPI_GPU_GetBusSlotId(gpu: NvPhysicalGpuHandle, slot_id: *mut NvU32) -> i32 {
++    write_device_attribute(gpu, slot_id, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID)
++}
++
++#[allow(non_snake_case)]
++unsafe extern "C" fn NvAPI_GPU_GetArchInfo(
++    gpu: NvPhysicalGpuHandle,
++    arch_info: *mut NV_GPU_ARCH_INFO,
++) -> i32 {
++    if gpu != 1 as _ {
++        return _NvAPI_Status_NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
++    }
++    // NV_GPU_ARCH_INFO_V1 and _V2 share one layout: version, architecture, implementation, revision
++    let words = arch_info.cast::<NvU32>();
++    if words.is_null() {
++        return _NvAPI_Status_NVAPI_INVALID_ARGUMENT;
++    }
++    if *words != make_nvapi_version::<NV_GPU_ARCH_INFO_V1>(1)
++        && *words != make_nvapi_version::<NV_GPU_ARCH_INFO_V2>(2)
++    {
++        return _NvAPI_Status_NVAPI_INCOMPATIBLE_STRUCT_VERSION;
++    }
++    let major = cuda_device_attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).unwrap_or(8);
++    let minor = cuda_device_attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR).unwrap_or(6);
++    let (architecture, implementation) = nvapi_architecture(major, minor);
++    *words.add(1) = architecture;
++    *words.add(2) = implementation;
++    *words.add(3) = _NV_GPU_CHIP_REVISION_NV_GPU_CHIP_REV_A01 as u32;
++    0
++}
++
++#[allow(non_snake_case)]
++unsafe extern "C" fn NvAPI_GPU_GetGPUInfo(gpu: NvPhysicalGpuHandle, info: *mut NV_GPU_INFO) -> i32 {
++    if gpu != 1 as _ {
++        return _NvAPI_Status_NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
++    }
++    let version = info.cast::<NvU32>();
++    if version.is_null() {
++        return _NvAPI_Status_NVAPI_INVALID_ARGUMENT;
++    }
++    let size = if *version == make_nvapi_version::<NV_GPU_INFO_V1>(1) {
++        std::mem::size_of::<NV_GPU_INFO_V1>()
++    } else if *version == make_nvapi_version::<NV_GPU_INFO_V2>(2) {
++        std::mem::size_of::<NV_GPU_INFO_V2>()
++    } else {
++        return _NvAPI_Status_NVAPI_INCOMPATIBLE_STRUCT_VERSION;
++    };
++    let v = *version;
++    std::ptr::write_bytes(info.cast::<u8>(), 0, size);
++    *version = v; // bIsExternalGpu = 0
++    if size == std::mem::size_of::<NV_GPU_INFO_V2>() {
++        // Ampere-style counts: one RT core and four tensor cores per multiprocessor
++        let sms = cuda_device_attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).unwrap_or(1).max(1) as u32;
++        let info = &mut *info;
++        info.rayTracingCores = sms;
++        info.tensorCores = 4 * sms;
++    }
++    0
++}
 diff --git a/ptx/lib/zluda_ptx_impl.cpp b/ptx/lib/zluda_ptx_impl.cpp
 index d209ac4..b24a898 100644
 --- a/ptx/lib/zluda_ptx_impl.cpp
@@ -648,6 +870,112 @@ index 16ec787..bd52eed 100644
      use crate::first_optional;
      use crate::module;
      use crate::multi_variable;
+diff --git a/zluda/src/impl/driver.rs b/zluda/src/impl/driver.rs
+index d4342e7..1ea72f7 100644
+--- a/zluda/src/impl/driver.rs
++++ b/zluda/src/impl/driver.rs
+@@ -595,6 +595,24 @@ impl ::dark_api::zluda32::CudaDarkApi for Zluda32DarkApi {
+ static ZLUDA32_EXPORT_TABLE: ::dark_api::zluda32::CudaDarkApiGlobalTable =
+     ::dark_api::zluda32::CudaDarkApiGlobalTable::new::<Zluda32DarkApi>();
+ 
++struct C4gDarkApi {}
++
++impl ::dark_api::c4g::CudaDarkApi for C4gDarkApi {
++    unsafe extern "system" fn c4g_create_context(
++        pctx: *mut cuda_types::cuda::CUcontext,
++        _params: *const std::ffi::c_void,
++        dev: cuda_types::cuda::CUdevice,
++    ) -> cuda_types::cuda::CUresult {
++        let Some(ctx) = pctx.as_mut() else {
++            return Err(CUerror::INVALID_VALUE);
++        };
++        context::create_v2(ctx, 0, dev)
++    }
++}
++
++static C4G_EXPORT_TABLE: ::dark_api::c4g::CudaDarkApiGlobalTable =
++    ::dark_api::c4g::CudaDarkApiGlobalTable::new::<C4gDarkApi>();
++
+ pub(crate) fn get_export_table(
+     pp_export_table: &mut *const ::core::ffi::c_void,
+     p_export_table_id: &CUuuid,
+@@ -602,6 +620,9 @@ pub(crate) fn get_export_table(
+     if let Some(table) = EXPORT_TABLE.get(p_export_table_id) {
+         *pp_export_table = table.start();
+         cuda_types::cuda::CUresult::SUCCESS
++    } else if let Some(table) = C4G_EXPORT_TABLE.get(p_export_table_id) {
++        *pp_export_table = table.start();
++        cuda_types::cuda::CUresult::SUCCESS
+     } else if let Some(table) = ZLUDA32_EXPORT_TABLE.get(p_export_table_id) {
+         *pp_export_table = table.start();
+         cuda_types::cuda::CUresult::SUCCESS
+@@ -802,6 +823,54 @@ pub(crate) unsafe fn get_error_string(
+     Ok(())
+ }
+ 
++
++/// Symbolic names (`CUDA_ERROR_...`), as the NVIDIA driver returns them. NVIDIA's audio loader
++/// imports this function to format its error messages.
++pub(crate) unsafe fn get_error_name(
++    error: cuda_types::cuda::CUresult,
++    error_name: &mut *const ::core::ffi::c_char,
++) -> CUresult {
++    *error_name = match error {
++        CUresult::SUCCESS => c"CUDA_SUCCESS".as_ptr(),
++        CUresult::ERROR_INVALID_VALUE => c"CUDA_ERROR_INVALID_VALUE".as_ptr(),
++        CUresult::ERROR_OUT_OF_MEMORY => c"CUDA_ERROR_OUT_OF_MEMORY".as_ptr(),
++        CUresult::ERROR_NOT_INITIALIZED => c"CUDA_ERROR_NOT_INITIALIZED".as_ptr(),
++        CUresult::ERROR_DEINITIALIZED => c"CUDA_ERROR_DEINITIALIZED".as_ptr(),
++        CUresult::ERROR_NO_DEVICE => c"CUDA_ERROR_NO_DEVICE".as_ptr(),
++        CUresult::ERROR_INVALID_DEVICE => c"CUDA_ERROR_INVALID_DEVICE".as_ptr(),
++        CUresult::ERROR_INVALID_IMAGE => c"CUDA_ERROR_INVALID_IMAGE".as_ptr(),
++        CUresult::ERROR_INVALID_CONTEXT => c"CUDA_ERROR_INVALID_CONTEXT".as_ptr(),
++        CUresult::ERROR_CONTEXT_ALREADY_CURRENT => c"CUDA_ERROR_CONTEXT_ALREADY_CURRENT".as_ptr(),
++        CUresult::ERROR_MAP_FAILED => c"CUDA_ERROR_MAP_FAILED".as_ptr(),
++        CUresult::ERROR_UNMAP_FAILED => c"CUDA_ERROR_UNMAP_FAILED".as_ptr(),
++        CUresult::ERROR_ARRAY_IS_MAPPED => c"CUDA_ERROR_ARRAY_IS_MAPPED".as_ptr(),
++        CUresult::ERROR_ALREADY_MAPPED => c"CUDA_ERROR_ALREADY_MAPPED".as_ptr(),
++        CUresult::ERROR_NO_BINARY_FOR_GPU => c"CUDA_ERROR_NO_BINARY_FOR_GPU".as_ptr(),
++        CUresult::ERROR_ALREADY_ACQUIRED => c"CUDA_ERROR_ALREADY_ACQUIRED".as_ptr(),
++        CUresult::ERROR_NOT_MAPPED => c"CUDA_ERROR_NOT_MAPPED".as_ptr(),
++        CUresult::ERROR_NOT_SUPPORTED => c"CUDA_ERROR_NOT_SUPPORTED".as_ptr(),
++        CUresult::ERROR_INVALID_SOURCE => c"CUDA_ERROR_INVALID_SOURCE".as_ptr(),
++        CUresult::ERROR_FILE_NOT_FOUND => c"CUDA_ERROR_FILE_NOT_FOUND".as_ptr(),
++        CUresult::ERROR_INVALID_HANDLE => c"CUDA_ERROR_INVALID_HANDLE".as_ptr(),
++        CUresult::ERROR_NOT_READY => c"CUDA_ERROR_NOT_READY".as_ptr(),
++        CUresult::ERROR_ILLEGAL_ADDRESS => c"CUDA_ERROR_ILLEGAL_ADDRESS".as_ptr(),
++        CUresult::ERROR_LAUNCH_OUT_OF_RESOURCES => c"CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES".as_ptr(),
++        CUresult::ERROR_LAUNCH_TIMEOUT => c"CUDA_ERROR_LAUNCH_TIMEOUT".as_ptr(),
++        CUresult::ERROR_LAUNCH_INCOMPATIBLE_TEXTURING => c"CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING".as_ptr(),
++        CUresult::ERROR_PEER_ACCESS_ALREADY_ENABLED => c"CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED".as_ptr(),
++        CUresult::ERROR_PEER_ACCESS_NOT_ENABLED => c"CUDA_ERROR_PEER_ACCESS_NOT_ENABLED".as_ptr(),
++        CUresult::ERROR_PRIMARY_CONTEXT_ACTIVE => c"CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE".as_ptr(),
++        CUresult::ERROR_CONTEXT_IS_DESTROYED => c"CUDA_ERROR_CONTEXT_IS_DESTROYED".as_ptr(),
++        CUresult::ERROR_ASSERT => c"CUDA_ERROR_ASSERT".as_ptr(),
++        CUresult::ERROR_TOO_MANY_PEERS => c"CUDA_ERROR_TOO_MANY_PEERS".as_ptr(),
++        CUresult::ERROR_HOST_MEMORY_ALREADY_REGISTERED => c"CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED".as_ptr(),
++        CUresult::ERROR_HOST_MEMORY_NOT_REGISTERED => c"CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED".as_ptr(),
++        CUresult::ERROR_UNKNOWN => c"CUDA_ERROR_UNKNOWN".as_ptr(),
++        _ => c"CUDA_ERROR_UNKNOWN".as_ptr(),
++    };
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use crate::r#impl::driver::AllocationInfo;
+diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
+index 666f926..52571b1 100644
+--- a/zluda/src/lib.rs
++++ b/zluda/src/lib.rs
+@@ -138,6 +138,7 @@ cuda_macros::cuda_function_declarations!(
+             cuFuncGetAttribute,
+             cuFuncSetAttribute,
+             cuFuncSetCacheConfig,
++            cuGetErrorName,
+             cuGetErrorString,
+             cuGetExportTable,
+             cuGetProcAddress_v2,
 diff --git a/zluda_blaslt/src/algo.rs b/zluda_blaslt/src/algo.rs
 new file mode 100644
 index 0000000..2f0f868
