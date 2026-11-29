@@ -63,3 +63,13 @@ def test_kelvin_luminance_normalised():
         lum = 0.2126 * bgr[2] + 0.7152 * bgr[1] + 0.0722 * bgr[0]
         assert abs(lum - 1.0) < 1e-3
     assert fx.kelvin_to_rgb(2900)[2] > fx.kelvin_to_rgb(7200)[2]  # warm has more red
+
+
+def test_vsr_live_without_gpu_falls_back(monkeypatch):
+    monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
+    from openbroadcast.core import inference
+    monkeypatch.setattr(inference, "gpu_provider", lambda: None)
+    sr = fx.SuperResolution(realtime=True)
+    sr.configure({"outputHeight": 360, "mode": "quality"})
+    out = sr.process(_frame(), None)
+    assert out.shape == (360, 640, 3) and not sr.using_ai

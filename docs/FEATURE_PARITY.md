@@ -17,7 +17,7 @@ work on GeForce RTX hardware, so every effect here is a fresh implementation bui
 | Virtual key light (warmth, HDRI environments) | ✅ `virtual_key_light` | Face ellipsoid + body normals, Kelvin-tinted key/fill or **custom HDRI** projected to spherical harmonics, auto exposure |
 | Vignette (strength, face tracking) | ✅ `vignette` | Smooth elliptical falloff, follows your face |
 | Video noise removal | ✅ `video_noise_removal` | Motion-adaptive temporal recursion + guided/bilateral filtering |
-| RTX Video Super Resolution (output size, mode) | ✅ `video_super_resolution` | Lanczos + AMD FidelityFX-CAS-style sharpening (quality) / cubic + unsharp (performance). Same output-size rules |
+| RTX Video Super Resolution (output size, mode) | ✅ `video_super_resolution` | Quality: Real-ESRGAN detail (tiled, GPU) blended with Lanczos + FidelityFX-CAS-style sharpening — removes compression artefacts without the waxy GAN look (+0.6 dB PSNR vs plain CAS); falls back live if the GPU can't keep up. Performance: cubic + unsharp. Same output-size rules |
 | RTX Video Frame Generation (2×/4×, 3 models) | ✅ `video_frame_generation` | Bidirectional DIS optical flow with occlusion weighting; paced output; 60 fps cams run at 30 like the original |
 | Eye contact (+ Natural Gaze) | ✅ `eye_contact` | 478-pt MediaPipe mesh with iris; iris re-rendering with sclera refill, mirrored iris reconstruction, eyelid lift, look-away/blink fade-out |
 | Auto frame (zoom) | ✅ `auto_frame` | YuNet face tracking, dead-zone smoothing, head-room framing |

@@ -22,8 +22,9 @@ log = get_logger("video.pipeline")
 class EffectRunner:
     """Applies the enabled camera effects (except frame generation) to frames."""
 
-    def __init__(self, hub: Optional[VisionHub] = None):
+    def __init__(self, hub: Optional[VisionHub] = None, realtime: bool = True):
         self.hub = hub or VisionHub()
+        self.realtime = realtime
         self._effects: dict[str, fx.VideoEffect] = {}
         self._enabled: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -38,6 +39,8 @@ class EffectRunner:
                 eff = self._effects.get(eid)
                 if eff is None:
                     eff = fx.create_effect(eid)
+                    if isinstance(eff, fx.SuperResolution):
+                        eff.realtime = self.realtime
                     self._effects[eid] = eff
                     eff.reset()
                 elif eid not in self._enabled:

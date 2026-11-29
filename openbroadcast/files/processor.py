@@ -478,6 +478,8 @@ class FileProcessor:
                 need |= {"yunet"}
             if e == "eye_contact":
                 need |= {"face_landmarks"}
+            if e == "video_super_resolution":
+                need |= {"realesr_x4v3"}
         for k in sorted(need):
             models.ensure(k)
 
@@ -524,7 +526,7 @@ class FileProcessor:
         from ..video.effects import FrameInterpolator
         from ..video.pipeline import EffectRunner
         w, h = info.width, info.height
-        runner = EffectRunner()
+        runner = EffectRunner(realtime=False)
         runner.update({k: v for k, v in fx.items()})
         ow, oh = runner.output_size(w, h)
         fg = fx.get("video_frame_generation")

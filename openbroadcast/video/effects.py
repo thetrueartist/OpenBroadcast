@@ -710,14 +710,74 @@ def vsr_output_size(w: int, h: int, out_w: int, out_h: int) -> Optional[tuple[in
     return out_w - out_w % 2, out_h - out_h % 2
 
 
-class SuperResolution(VideoEffect):
-    effect_id = "video_super_resolution"
+class AIUpscaler:
+    """Real-ESRGAN general-x4v3 (BSD-3) run in overlapping tiles, each tile
+    resized straight to the target scale so memory stays bounded."""
+
+    TILE = 256
+    PAD = 12
 
     def __init__(self):
+        self.session = None
+        self.ok = False
+        self.ms = 0.0
+        from ..core import models
+        p = models.ensure("realesr_x4v3", allow_download=False)
+        if p is not None:
+            try:
+                from ..core.inference import create_session
+                self.session = create_session(str(p), use_gpu=True)
+                self.inp = self.session.get_inputs()[0].name
+                self.ok = True
+            except Exception as e:  # noqa: BLE001
+                log.warning("AI upscaler unavailable: %s", e)
+
+    def _run(self, tile_bgr: np.ndarray) -> np.ndarray:
+        x = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2RGB).astype(np.float32).transpose(2, 0, 1)[None] * (1 / 255.0)
+        y = self.session.run(None, {self.inp: np.ascontiguousarray(x)})[0][0]
+        return cv2.cvtColor(np.clip(y.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+
+    def upscale(self, frame: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+        t0 = time.perf_counter()
+        h, w = frame.shape[:2]
+        ow, oh = size
+        sx, sy = ow / w, oh / h
+        out = np.empty((oh, ow, 3), np.uint8)
+        T, P = self.TILE, self.PAD
+        for y0 in range(0, h, T):
+            for x0 in range(0, w, T):
+                y1, x1 = min(y0 + T, h), min(x0 + T, w)
+                py0, px0 = max(0, y0 - P), max(0, x0 - P)
+                py1, px1 = min(h, y1 + P), min(w, x1 + P)
+                up = self._run(frame[py0:py1, px0:px1])
+                th, tw = int(round((py1 - py0) * sy)), int(round((px1 - px0) * sx))
+                up = cv2.resize(up, (tw, th), interpolation=cv2.INTER_AREA)
+                oy0, ox0 = int(round(y0 * sy)), int(round(x0 * sx))
+                oy1, ox1 = int(round(y1 * sy)), int(round(x1 * sx))
+                cy, cx = oy0 - int(round(py0 * sy)), ox0 - int(round(px0 * sx))
+                out[oy0:oy1, ox0:ox1] = up[cy:cy + (oy1 - oy0), cx:cx + (ox1 - ox0)]
+        self.ms = 0.7 * self.ms + 0.3 * (time.perf_counter() - t0) * 1000 if self.ms else (time.perf_counter() - t0) * 1000
+        return out
+
+
+class SuperResolution(VideoEffect):
+    """Quality: Real-ESRGAN detail blended with a Lanczos + CAS upscale (removes
+    compression artefacts and sharpens without the 'waxy' look of pure GAN
+    output). Performance, or when the GPU can't keep up live: Lanczos/cubic +
+    contrast-adaptive sharpening."""
+
+    effect_id = "video_super_resolution"
+    AI_WEIGHT = 0.45
+
+    def __init__(self, realtime: bool = True):
         self.out_w = 0
         self.out_h = 1440
         self.mode = "quality"
         self.passthrough = False
+        self.realtime = realtime
+        self._ai: Optional[AIUpscaler] = None
+        self.ai_disabled = False  # set when live AI upscaling is too slow
+        self.using_ai = False
 
     def configure(self, params: dict) -> None:
         self.out_w = int(params.get("outputWidth", 0) or 0)
@@ -726,6 +786,25 @@ class SuperResolution(VideoEffect):
 
     def output_size(self, w: int, h: int) -> Optional[tuple[int, int]]:
         return vsr_output_size(w, h, self.out_w, self.out_h)
+
+    budget_ms = 28.0
+    _slow = 0
+
+    def _ai_ready(self) -> Optional[AIUpscaler]:
+        if self.ai_disabled:
+            return None
+        if self.realtime:
+            from ..core.inference import gpu_provider
+            if gpu_provider() is None:  # far too slow on CPU for live video
+                self.ai_disabled = True
+                return None
+        if self._ai is None:
+            self._ai = AIUpscaler()
+        return self._ai if self._ai.ok else None
+
+    def reset(self) -> None:
+        if self._ai is not None and not self._ai.ok:
+            self._ai = None  # retry after models are downloaded
 
     def process(self, frame, ctx):
         h, w = frame.shape[:2]
@@ -737,8 +816,20 @@ class SuperResolution(VideoEffect):
         interp = cv2.INTER_LANCZOS4 if self.mode == "quality" else cv2.INTER_CUBIC
         up = cv2.resize(frame, size, interpolation=interp)
         if self.mode == "quality":
-            f = contrast_adaptive_sharpen(up.astype(np.float32), 0.6)
-            return np.clip(f, 0, 255).astype(np.uint8)
+            f = np.clip(contrast_adaptive_sharpen(up.astype(np.float32), 0.6), 0, 255).astype(np.uint8)
+            ai = self._ai_ready()
+            self.using_ai = ai is not None
+            if ai is None:
+                return f
+            detail = ai.upscale(frame, size)
+            if self.realtime and ai.ms > self.budget_ms:
+                self._slow += 1 if ai.ms < 3 * self.budget_ms else 3
+                if self._slow >= 3:
+                    self.ai_disabled = True
+                    log.info("AI upscaling takes %.0f ms/frame; falling back to CAS for live video", ai.ms)
+            else:
+                self._slow = 0
+            return cv2.addWeighted(detail, self.AI_WEIGHT, f, 1 - self.AI_WEIGHT, 0)
         # performance: light unsharp mask on the upscaled image
         blur = cv2.GaussianBlur(up, (0, 0), 1.0)
         return cv2.addWeighted(up, 1.35, blur, -0.35, 0)

@@ -58,6 +58,10 @@ MODELS: dict[str, ModelSpec] = {m.key: m for m in [
     ModelSpec("modnet", "seg/modnet.onnx", f"{HF}/Xenova/modnet/resolve/main/onnx/model.onnx",
               "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9", 25888640,
               "Apache-2.0 (MODNet, ZHKKKe)", "Portrait matting (background effects, performance mode)"),
+    ModelSpec("realesr_x4v3", "sr/realesr-general-x4v3.onnx",
+              f"{HF}/JoPmt/Real_Esrgan_x2_Onnx_Tflite_Tfjs/resolve/main/ano_test/realesr-general-x4v3.onnx",
+              "bf44aff5d58baa77945f3c090e790e4847d45ee84e28a391b90966e7e48a5b0a", 4871786,
+              "BSD-3-Clause (Real-ESRGAN general-x4v3, X. Wang et al.)", "AI video super resolution (quality mode)"),
     ModelSpec("rvm", "seg/rvm_mobilenetv3_fp32.onnx",
               "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx",
               "88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828", 14975696,
@@ -65,7 +69,7 @@ MODELS: dict[str, ModelSpec] = {m.key: m for m in [
               optional=True),
 ]}
 
-DEFAULT_SET = ["dfn3_enc", "dfn3_erb_dec", "dfn3_df_dec", "yunet", "face_landmarks", "modnet", "rvm"]
+DEFAULT_SET = ["dfn3_enc", "dfn3_erb_dec", "dfn3_df_dec", "yunet", "face_landmarks", "modnet", "realesr_x4v3", "rvm"]
 
 _lock = threading.Lock()
 
