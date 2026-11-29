@@ -204,11 +204,20 @@ class PtxBuilder:
         raise LiftError(f"constant bank read c[0x0][{off:#x}] outside the parameter block")
 
     def read_f32(self, op) -> str:
-        """A 32-bit value viewed as .f32, applying float negate/abs modifiers."""
+        """A 32-bit value viewed as .f32, applying float negate/abs modifiers.
+
+        An immediate in a float instruction is the VALUE, not a bit pattern. nvdisasm prints a
+        float immediate as a decimal when it has a fraction and as a hex integer when the float
+        happens to be integral, so `FADD R0, R2, -0x1` adds -1.0 and `FADD R0, R2, 0x64` adds
+        100.0. Reinterpreting those as bit patterns silently turns every integral float constant
+        into a subnormal or a NaN, which differential fuzzing found as
+        `truncf(ceilf(-1.0f + b))` returning NaN. Integer instructions that happen to operate on
+        float bits, such as `IADD3 R6, R9, 0xffffffe, RZ`, go through read_b32 and are unaffected.
+        """
         if isinstance(op, Imm) and op.is_float:
             return f32_literal(op.value)
         if isinstance(op, Imm):
-            return f32_literal(struct.unpack("<f", struct.pack("<I", op.value & 0xFFFFFFFF))[0])
+            return f32_literal(float(op.value))
         plain = _strip_float_mods(op)
         bits = self.read_b32(plain)
         f = self.tmp_f32()
@@ -231,6 +240,10 @@ class PtxBuilder:
 
     def read_f16x2(self, op) -> str:
         """A packed f16x2 operand with its swizzle and per-lane negation applied."""
+        if isinstance(op, Imm):
+            raise LiftError(
+                "immediate operand of a packed-half instruction: nvdisasm's printing of a "
+                "packed f16x2 immediate has not been established, so it is not translated")
         plain = _strip_float_mods(op)
         if isinstance(plain, Reg):
             plain = Reg(plain.num, plain.size, False, False, plain.invert, "")

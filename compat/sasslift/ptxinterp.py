@@ -30,7 +30,11 @@ class InterpError(NotImplementedError):
 
 
 def _f32_bits(x: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", x))[0]
+    try:
+        return struct.unpack("<I", struct.pack("<f", x))[0]
+    except OverflowError:
+        # a double beyond the float range rounds to an infinity of the same sign
+        return 0x7F800000 if x > 0 else 0xFF800000
 
 
 def _bits_f32(b: int) -> float:
@@ -46,17 +50,65 @@ def _bits_f64(b: int) -> float:
 
 
 def _f16_bits(x: float) -> int:
-    return struct.unpack("<H", struct.pack("<e", _clamp_f16(x)))[0]
+    try:
+        return struct.unpack("<H", struct.pack("<e", _clamp_f16(x)))[0]
+    except OverflowError:
+        return 0x7C00 if x > 0 else 0xFC00
 
 
 def _clamp_f16(x: float) -> float:
+    """Values past the half range become infinities, which is what round-to-nearest gives."""
     if math.isnan(x) or math.isinf(x):
         return x
-    return max(-65504.0, min(65504.0, x))
+    if x > 65519.0:          # the rounding boundary above which f16 gives +inf
+        return math.inf
+    if x < -65519.0:
+        return -math.inf
+    return x
 
 
 def _bits_f16(b: int) -> float:
     return struct.unpack("<e", struct.pack("<H", b & 0xFFFF))[0]
+
+
+def _fmin(x: float, y: float) -> float:
+    """PTX min: if one operand is NaN the result is the other; if both are, the result is NaN.
+    Python's own min/max are order-dependent for NaN, which is not what PTX specifies."""
+    if math.isnan(x):
+        return y
+    if math.isnan(y):
+        return x
+    if x == 0.0 and y == 0.0:  # -0.0 is less than +0.0
+        return -0.0 if (math.copysign(1, x) < 0 or math.copysign(1, y) < 0) else 0.0
+    return x if x < y else y
+
+
+def _fmax(x: float, y: float) -> float:
+    if math.isnan(x):
+        return y
+    if math.isnan(y):
+        return x
+    if x == 0.0 and y == 0.0:
+        return 0.0 if (math.copysign(1, x) > 0 or math.copysign(1, y) > 0) else -0.0
+    return x if x > y else y
+
+
+def _int_to_f32_bits(x: int, rounding: str) -> int:
+    """Integer to float32 under a directed rounding mode.
+
+    Python floats are binary64, which represents any 32-bit integer exactly, so the direction is
+    decided by comparing the nearest float32 back against the exact integer.
+    """
+    nearest = struct.unpack("<f", struct.pack("<f", float(x)))[0]
+    if nearest == x:
+        return _f32_bits(nearest)
+    if rounding == "rz":
+        rounding = "rm" if x >= 0 else "rp"
+    if rounding == "rp" and nearest < x:
+        return _f32_bits(math.nextafter(nearest, math.inf))
+    if rounding == "rm" and nearest > x:
+        return _f32_bits(math.nextafter(nearest, -math.inf))
+    return _f32_bits(nearest)
 
 
 def _signed(v: int, width: int) -> int:
@@ -561,9 +613,9 @@ class Interpreter:
             elif op == "fma":
                 v = xs[0] * xs[1] + xs[2]
             elif op == "min":
-                v = min(xs)
+                v = _fmin(xs[0], xs[1])
             elif op == "max":
-                v = max(xs)
+                v = _fmax(xs[0], xs[1])
             elif op == "abs":
                 v = abs(xs[0])
             else:
@@ -633,9 +685,9 @@ class Interpreter:
             elif op == "div":
                 v = xs[0] / xs[1] if xs[1] != 0 else math.copysign(math.inf, xs[0] or 1.0)
             elif op == "min":
-                v = min(xs)
+                v = _fmin(xs[0], xs[1])
             elif op == "max":
-                v = max(xs)
+                v = _fmax(xs[0], xs[1])
             elif op == "abs":
                 v = abs(xs[0])
             elif op == "neg":
@@ -772,7 +824,18 @@ class Interpreter:
         rounding = next((m for m in mods if m in ("rn", "rz", "rm", "rp", "rni", "rzi",
                                                   "rmi", "rpi")), None)
         if self._is_float(src_t) and self._is_float(dst_t):
-            self._wrf(a[0], self._rdf(a[1], src_t), dst_t)
+            x = self._rdf(a[1], src_t)
+            # The integral rounding modes round to a whole number while keeping the float type,
+            # which is how truncf, floorf, ceilf and rintf are expressed. Ignoring the mode here
+            # made both sides of the comparison agree on a value neither should produce.
+            if rounding in ("rni", "rzi", "rmi", "rpi") and math.isfinite(x):
+                rounded = float({"rni": lambda v: float(round(v)), "rzi": math.trunc,
+                                 "rmi": math.floor, "rpi": math.ceil}[rounding](x))
+                # Rounding to an integral value preserves the sign of zero: trunc(-0.125) is
+                # -0.0, not +0.0. Python's trunc/floor/ceil return ints and drop that sign,
+                # which made this interpreter disagree with a correct translation of -RZ.
+                x = math.copysign(0.0, x) if rounded == 0.0 else rounded
+            self._wrf(a[0], x, dst_t)
             return pc + 1
         if self._is_float(src_t):  # float -> integer
             x = self._rdf(a[1], src_t)
@@ -792,6 +855,9 @@ class Interpreter:
         if self._is_float(dst_t):  # integer -> float
             raw = self.read(a[1], sw)
             x = _signed(raw, sw) if src_t.startswith("s") else raw
+            if dst_t == "f32" and rounding in ("rp", "rm", "rz"):
+                self.write(a[0], _int_to_f32_bits(int(x), rounding), 32)
+                return pc + 1
             self._wrf(a[0], float(x), dst_t)
             return pc + 1
         raw = self.read(a[1], sw)

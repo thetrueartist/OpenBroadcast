@@ -198,20 +198,30 @@ def _imad(b: PtxBuilder, i: Instr) -> None:
         return
 
     if i.mod("HI"):
+        # The addend of IMAD.HI is a 64-BIT value held in the aligned register pair starting at
+        # the named register, added to the full 64-bit product before the high word is taken:
+        #   d = high32(a * b + {c+1, c})
+        # Treating it as a 32-bit addend of the high word instead makes the Newton refinement in
+        # ptxas's integer division collapse, which is how differential fuzzing found this: the
+        # refinement step "IMAD.HI.U32 R4, R7, R13, R6" relies on R7 being the high half of the
+        # pair R6:R7, so that R4 = R7 + high32(R7 * error).
         sfx = "u32" if unsigned else "s32"
-        hi = b.tmp_b32()
-        b.emit(f"mul.hi.{sfx} {hi}, {b.read_b32(a)}, {b.read_b32(m)};")
-        res = b.tmp_b32()
-        b.emit(f"add.s32 {res}, {hi}, {b.read_b32(c)};")
+        prod = b.tmp_b64()
+        b.emit(f"mul.wide.{sfx} {prod}, {b.read_b32(a)}, {b.read_b32(m)};")
+        acc = b.read_b64(c)
+        total = b.tmp_b64()
+        b.emit(f"add.s64 {total}, {prod}, {acc};")
         if carry_in is not None:
-            t = b.tmp_b32()
-            b.emit(f"selp.b32 {t}, 1, 0, {b.read_pred(carry_in)};")
-            t2 = b.tmp_b32()
-            b.emit(f"add.s32 {t2}, {res}, {t};")
-            res = t2
+            ci = b.tmp_b64()
+            b.emit(f"selp.u64 {ci}, 1, 0, {b.read_pred(carry_in)};")
+            t2 = b.tmp_b64()
+            b.emit(f"add.s64 {t2}, {total}, {ci};")
+            total = t2
+        lo, hi = b.tmp_b32(), b.tmp_b32()
+        b.emit(f"mov.b64 {{{lo}, {hi}}}, {total};")
         if carry_out is not None and carry_out.num != 7:
             raise LiftError("IMAD.HI with a carry-out predicate")
-        b.write_b32(dst, res)
+        b.write_b32(dst, hi)
         return
 
     # 32-bit low multiply-add; compute in 64 bits when a carry-out is requested
@@ -311,22 +321,30 @@ def _lop3(b: PtxBuilder, i: Instr) -> None:
     """Arbitrary three-input bitwise function selected by an 8-bit truth table."""
     _check_mods(i, {"LUT"})
     ops = list(i.operands)
-    dst = ops.pop(0)
+    # "LOP3.LUT [Pout,] Rd, a, b, c, lut [, Pin]": the predicate output, when present, precedes
+    # the destination, the same ordering SHFL and VOTE use.
     pred_out: Pred | None = None
     if ops and isinstance(ops[0], Pred):
         pred_out = ops.pop(0)
-    preds = [o for o in ops if isinstance(o, Pred)]
+    dst = ops.pop(0)
+    trailing = [o for o in ops if isinstance(o, Pred)]
     ops = [o for o in ops if not isinstance(o, Pred)]
     if len(ops) != 4:
         raise LiftError(f"LOP3 with {len(ops)} sources: {i}")
     a, bb, c, lut = ops
+    preds = trailing
     if not isinstance(lut, Imm):
         raise LiftError("LOP3 with a non-immediate truth table")
     srcs = [b.read_b32(o) for o in (a, bb, c)]
     t = _emit_lop3(b, int(lut.value) & 0xFF, srcs)
     if pred_out is not None and pred_out.num != 7:
+        # The secondary output is set when the RESULT IS NON-ZERO, not when it is zero. ptxas
+        # relies on this in integer division, where it computes the divisor with
+        # "LOP3.LUT P2, R8, R4, 0x1, RZ, 0xfc" and then takes the divide-by-zero path under
+        # "@!P2": P2 true means the divisor is non-zero. Getting the polarity backwards makes
+        # every division return ~divisor, which is how differential fuzzing found it.
         p = b.tmp_pred()
-        b.emit(f"setp.eq.b32 {p}, {t}, 0;")  # the secondary output is a zero test
+        b.emit(f"setp.ne.u32 {p}, {t}, 0;")
         b.write_pred(pred_out, p)
     if preds and any(p.num != 7 for p in preds):
         raise LiftError("LOP3 with a predicate source")
@@ -618,7 +636,12 @@ def _fadd(b: PtxBuilder, i: Instr) -> None:
     ops = _drop_trailing_preds(i)
     dst, a, c = ops[0], ops[1], ops[2]
     t = b.tmp_f32()
-    b.emit(f"add.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
+    # a + (-b) is a subtraction: one instruction rather than a negate and an add, and it does
+    # not create a negated NaN, whose sign IEEE 754 leaves unspecified.
+    if getattr(c, "neg", False) and not getattr(a, "neg", False):
+        b.emit(f"sub.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(_without_neg(c))};")
+    else:
+        b.emit(f"add.f32{_ftz(i)} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
     b.write_b32(dst, t)
 
 
@@ -653,6 +676,12 @@ def _fmnmx(b: PtxBuilder, i: Instr) -> None:
     if not isinstance(p, Pred):
         raise LiftError("FMNMX without a selector predicate")
     av, cv = b.read_f32(a), b.read_f32(c)
+    fixed = _constant_predicate(p)
+    if fixed is not None:
+        t = b.tmp_f32()
+        b.emit(f"{'min' if fixed else 'max'}.f32{_ftz(i)} {t}, {av}, {cv};")
+        b.write_b32(dst, t)
+        return
     mn, mx = b.tmp_f32(), b.tmp_f32()
     b.emit(f"min.f32{_ftz(i)} {mn}, {av}, {cv};")
     b.emit(f"max.f32{_ftz(i)} {mx}, {av}, {cv};")
@@ -672,11 +701,62 @@ def _imnmx(b: PtxBuilder, i: Instr) -> None:
         raise LiftError("IMNMX without a selector predicate")
     sfx = "u32" if i.mod("U32") else "s32"
     av, cv = b.read_b32(a), b.read_b32(c)
+    fixed = _constant_predicate(p)
+    if fixed is not None:
+        t = b.tmp_b32()
+        b.emit(f"{'min' if fixed else 'max'}.{sfx} {t}, {av}, {cv};")
+        b.write_b32(dst, t)
+        return
     mn, mx = b.tmp_b32(), b.tmp_b32()
     b.emit(f"min.{sfx} {mn}, {av}, {cv};")
     b.emit(f"max.{sfx} {mx}, {av}, {cv};")
     t = b.tmp_b32()
     b.emit(f"selp.b32 {t}, {mn}, {mx}, {b.read_pred(p)};")
+    b.write_b32(dst, t)
+
+
+@handler("IABS")
+def _iabs(b: PtxBuilder, i: Instr) -> None:
+    _check_mods(i, {"S32", "U32"})
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    t = b.tmp_b32()
+    b.emit(f"abs.s32 {t}, {b.read_b32(a)};")
+    b.write_b32(dst, t)
+
+
+@handler("FSEL")
+def _fsel(b: PtxBuilder, i: Instr) -> None:
+    """Float select.
+
+    The selection itself is a bit copy, but the operands must still be read as floats, because
+    an immediate in a float instruction is printed as a value rather than a bit pattern:
+    `FSEL R9, R4, 0x1, P0` selects 1.0f, not the subnormal 0x00000001. Reading it as an integer
+    is how differential fuzzing failed `(a != b) ? b : 1.0f`.
+    """
+    _check_mods(i, set())
+    ops = list(i.operands)
+    dst, a, c = ops[0], ops[1], ops[2]
+    p = next((o for o in ops[3:] if isinstance(o, Pred)), None)
+    if p is None:
+        raise LiftError("FSEL without a predicate selector")
+    t = b.tmp_f32()
+    b.emit(f"selp.f32 {t}, {b.read_f32(a)}, {b.read_f32(c)}, {b.read_pred(p)};")
+    b.write_b32(dst, t)
+
+
+@handler("FRND")
+def _frnd(b: PtxBuilder, i: Instr) -> None:
+    """Round a float to an integral float value, keeping the float type."""
+    modes = {"TRUNC": "rzi", "FLOOR": "rmi", "CEIL": "rpi", "ROUND": "rni", "RN": "rni"}
+    _check_mods(i, set(modes) | {"F32", "F64", "FTZ"})
+    if i.mod("F64"):
+        raise LiftError("FRND.F64 is not modelled")
+    mode = next((modes[m] for m in i.mods if m in modes), "rni")
+    ops = _drop_trailing_preds(i)
+    dst, a = ops[0], ops[1]
+    t = b.tmp_f32()
+    b.emit(f"cvt.{mode}.f32.f32{_ftz(i)} {t}, {b.read_f32(a)};")
     b.write_b32(dst, t)
 
 
@@ -771,6 +851,14 @@ def _half2_arith(b: PtxBuilder, i: Instr) -> None:
         b.emit(f"{ptx_op}.f32 {out}, {', '.join(vals)};")
         b.write_b32(dst, out)
         return
+    if (i.op == "HADD2" and getattr(srcs[1], "neg", False)
+            and not getattr(srcs[0], "neg", False)):
+        positive = _without_neg(srcs[1])
+        vals = [b.read_f16x2(srcs[0]), b.read_f16x2(positive)]
+        out = b.tmp_b32()
+        b.emit(f"sub.f16x2 {out}, {vals[0]}, {vals[1]};")
+        b.write_b32(dst, out)
+        return
     vals = [b.read_f16x2(s) for s in srcs]
     out = b.tmp_b32()
     b.emit(f"{ptx_op}.f16x2 {out}, {', '.join(vals)};")
@@ -787,6 +875,12 @@ def _hmnmx2(b: PtxBuilder, i: Instr) -> None:
     if p is None:
         raise LiftError("HMNMX2 without a selector predicate")
     av, cv = b.read_f16x2(a), b.read_f16x2(c)
+    fixed = _constant_predicate(p)
+    if fixed is not None:
+        out = b.tmp_b32()
+        b.emit(f"{'min' if fixed else 'max'}.f16x2 {out}, {av}, {cv};")
+        b.write_b32(dst, out)
+        return
     mn, mx = b.tmp_b32(), b.tmp_b32()
     b.emit(f"min.f16x2 {mn}, {av}, {cv};")
     b.emit(f"max.f16x2 {mx}, {av}, {cv};")
@@ -883,6 +977,28 @@ def _f2fp(b: PtxBuilder, i: Instr) -> None:
     b.write_b32(dst, out)
 
 
+def _without_neg(op):
+    """The same operand with its negation modifier removed."""
+    if isinstance(op, Reg):
+        return Reg(op.num, op.size, False, op.absolute, op.invert, op.sel)
+    if isinstance(op, Const):
+        return Const(op.bank, op.offset, op.size, False, op.absolute)
+    if isinstance(op, UReg):
+        return UReg(op.num, op.size, False)
+    return op
+
+
+def _constant_predicate(p: Pred) -> bool | None:
+    """True/False when the operand is PT or !PT, else None.
+
+    ptxas spells min and max as one combined instruction whose selector is a constant predicate,
+    so resolving it here emits one operation instead of both plus a select.
+    """
+    if p.num == 7:
+        return not p.negated
+    return None
+
+
 def _ftz(i: Instr) -> str:
     return ".ftz" if i.mod("FTZ") else ""
 
@@ -903,16 +1019,21 @@ def _i2f(b: PtxBuilder, i: Instr) -> None:
     if i.mod("F16"):
         raise LiftError("I2F to f16 is not modelled")
     src_t = "u32" if i.mod("U32") else "s32"
-    for m, t in (("U16", "u16"), ("S16", "s16"), ("U8", "u8"), ("S8", "s8")):
+    for m, sub in (("U16", "u16"), ("S16", "s16"), ("U8", "u8"), ("S8", "s8")):
         if i.mod(m):
-            src_t = t
+            src_t = sub
+    # The rounding mode is load-bearing. ptxas converts a divisor with I2F.U32.RP
+    # (toward +inf) so that the reciprocal estimate errs downward, which is what lets the
+    # algorithm's correction steps, which only ever increment, reach the exact quotient.
+    rounding = {"RP": "rp", "RM": "rm", "RZ": "rz"}
+    mode = next((rounding[m] for m in i.mods if m in rounding), "rn")
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
     av = b.read_b32(a)
     if src_t in ("u16", "s16", "u8", "s8"):
         raise LiftError(f"I2F from {src_t} (sub-word source selection) is not modelled")
     t = b.tmp_f32()
-    b.emit(f"cvt.rn.f32.{src_t} {t}, {av};")
+    b.emit(f"cvt.{mode}.f32.{src_t} {t}, {av};")
     b.write_b32(dst, t)
 
 
@@ -1146,6 +1267,9 @@ def _bra(b: PtxBuilder, i: Instr) -> None:
     targets = [o for o in i.operands if hasattr(o, "name") and str(type(o).__name__) == "Label"]
     if len(targets) != 1:
         raise LiftError(f"BRA with {len(targets)} label operands: {i}")
+    if not targets[0].name.startswith("."):
+        raise LiftError(f"BRA to the external symbol {targets[0].name!r}: multi-function "
+                        "cubins are not implemented")
     label = b.label_name(targets[0].name)
     if i.pred is not None and not i.pred.is_true:
         if i.pred.num == 7 and i.pred.negated:
@@ -1153,6 +1277,14 @@ def _bra(b: PtxBuilder, i: Instr) -> None:
         b.emit(f"@{b.read_pred(i.pred)} bra {label};")
     else:
         b.emit(f"bra {label};")
+
+
+@handler("CALL", "RET", "JMP", "JMX", "BRX", "RTT")
+def _call(b: PtxBuilder, i: Instr) -> None:
+    raise LiftError(
+        f"{i.key}: this kernel calls an internal subroutine, which ptxas emits for the "
+        "correctly-rounded float divide, sqrt and reciprocal slow paths. Multi-function cubins "
+        "(call/return, the local stack and the ABI) are not implemented")
 
 
 @handler("NOP")

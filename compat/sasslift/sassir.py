@@ -202,7 +202,7 @@ _PRED = re.compile(r"^(!)?(P\d|PT)$")
 _CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\](\|)?$")
 _HEXIMM = re.compile(r"^(-?)(0x[0-9a-f]+)$")
 _DECIMM = re.compile(r"^-?\d+$")
-_LABELREF = re.compile(r"^`\((\.[\w.]+)\)$")
+_LABELREF = re.compile(r"^`\(([\w$.]+)\)$")
 _BARRIER = re.compile(r"^B(\d+)$")
 _SREG = re.compile(r"^SR_[\w.]+$")
 _MEM_TERM = re.compile(
@@ -213,7 +213,8 @@ _FLOATIMM = re.compile(r"^[-+]?(?:\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+|INF|
 
 
 def _split_operands(text: str) -> list[str]:
-    """Split on commas that are not inside brackets."""
+    """Split on commas that are not inside brackets, then on the space that separates a
+    register from an adjacent branch target (as in "RET.REL.NODEC R6 `(label)")."""
     out, depth, cur = [], 0, ""
     for ch in text:
         if ch in "[(":
@@ -227,7 +228,14 @@ def _split_operands(text: str) -> list[str]:
             cur += ch
     if cur.strip():
         out.append(cur.strip())
-    return out
+    split: list[str] = []
+    for tok in out:
+        m = re.match(r"^(\S+)\s+(`\(.+\))$", tok.strip())
+        if m:
+            split.extend([m.group(1), m.group(2)])
+        else:
+            split.append(tok)
+    return split
 
 
 def parse_operand(tok: str) -> Operand:

@@ -524,3 +524,111 @@ def test_lockstep_mode_computes_a_ballot():
                                (1, 1, 1), (32, 1, 1))
     got = {int.from_bytes(mem.read(dst + 4 * i, 4), "little") for i in range(32)}
     assert got == {0x55555555}  # even lanes voted true
+
+
+# -- bugs found by differential fuzzing, kept as regressions ---------------------------------
+
+def test_imad_hi_addend_is_a_64bit_register_pair():
+    """IMAD.HI adds a 64-bit value from a register pair before taking the high word.
+
+    ptxas's integer division relies on it: in "IMAD.HI.U32 R4, R7, R13, R6" the addend is the
+    pair R6:R7, so the step computes R7 + high32(R7 * error). Reading a 32-bit addend instead
+    makes the refinement collapse to zero and every division return a wrong quotient.
+    """
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction(
+        "   /*0000*/ IMAD.HI.U32 R4, R7, R13, R6 ;"))
+    body = "\n".join(b.body)
+    assert "mul.wide.u32" in body
+    assert "{%r6, %r7}" in body       # the addend is read as the pair starting at R6
+    assert "add.s64" in body
+    assert "mul.hi" not in body
+
+
+def test_lop3_predicate_output_is_nonzero_not_zero():
+    """The secondary output of LOP3 is set when the result is non-zero."""
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction(
+        "   /*0000*/ LOP3.LUT P2, R8, R4, 0x1, RZ, 0xfc, !PT ;"))
+    body = "\n".join(b.body)
+    assert "setp.ne.u32" in body
+    assert "setp.eq" not in body
+
+
+def test_float_immediates_are_values_not_bit_patterns():
+    """nvdisasm prints a float immediate as a value: -0x1 in FADD is -1.0, not a subnormal."""
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ FADD R0, R2, -0x1 ;"))
+    body = "\n".join(b.body)
+    assert "0fBF800000" in body        # -1.0
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ FADD R0, R2, 0x64 ;"))
+    assert "0f42C80000" in "\n".join(b.body)   # 100.0
+
+
+def test_untyped_mov_immediate_stays_a_bit_pattern():
+    """MOV is untyped, so nvdisasm prints its immediate as raw bits and it must stay that way."""
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ MOV R7, 0x3f800000 ;"))
+    assert any("1065353216" in line or "0x3f800000" in line for line in b.body)
+
+
+def test_fsel_reads_its_immediate_as_a_float():
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ FSEL R9, R4, 0x1, P0 ;"))
+    body = "\n".join(b.body)
+    assert "selp.f32" in body and "0f3F800000" in body
+
+
+def test_i2f_honours_directed_rounding():
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ I2F.U32.RP R9, R8 ;"))
+    assert any("cvt.rp.f32.u32" in line for line in b.body)
+
+
+def test_interpreter_integral_rounding_keeps_the_sign_of_zero():
+    """trunc(-0.125) is -0.0; Python's math.trunc returns an int and loses that."""
+    prog = ptxinterp.parse_ptx("""
+.visible .entry k(.param .u64 k_param_0) {
+	.reg .f32 %f<4>;
+	.reg .b64 %rd<2>;
+	ld.param.u64 %rd1, [k_param_0];
+	mov.f32 %f1, 0fBE000000;
+	cvt.rzi.f32.f32 %f2, %f1;
+	st.f32 [%rd1], %f2;
+	ret;
+}
+""")
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4)
+    it = ptxinterp.Interpreter(prog, mem, {"k_param_0": base.to_bytes(8, "little")})
+    it.run_thread(ptxinterp.Thread((0, 0, 0), (0, 0, 0), (1, 1, 1), (1, 1, 1)))
+    assert int.from_bytes(mem.read(base, 4), "little") == 0x80000000
+
+
+def test_interpreter_min_max_follow_ptx_nan_rule():
+    """PTX min/max return the other operand when one is NaN; Python's min/max do not."""
+    nan = float("nan")
+    assert ptxinterp._fmin(nan, 1.0) == 1.0
+    assert ptxinterp._fmin(1.0, nan) == 1.0
+    assert ptxinterp._fmax(nan, 2.0) == 2.0
+    assert ptxinterp._fmax(2.0, nan) == 2.0
+    import math
+    assert math.isnan(ptxinterp._fmin(nan, nan))
+
+
+def test_f32_overflow_becomes_infinity_not_an_exception():
+    assert ptxinterp._f32_bits(1e300) == 0x7F800000
+    assert ptxinterp._f32_bits(-1e300) == 0xFF800000
+
+
+@pytest.mark.slow
+def test_saved_fuzz_regressions_all_pass():
+    import fuzz
+    tc = _toolchain_or_skip()
+    cases = fuzz.load_regressions()
+    if not cases:
+        pytest.skip("no saved regression corpus")
+    trials = fuzz.replay_regressions(tc, "sm_86", 64)
+    bad = [t for t in trials if t.status not in fuzz.OK_STATUSES | fuzz.TOLERATED]
+    assert not bad, [(t.seed, t.status, t.detail[:120]) for t in bad]

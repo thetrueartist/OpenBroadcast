@@ -39,6 +39,14 @@ DTYPE = {"float32": np.float32, "int32": np.int32, "uint32": np.uint32,
 
 
 def make_inputs(spec: testkernels.KernelSpec) -> dict[str, np.ndarray]:
+    supplied = spec.extra.get("inputs")
+    if supplied is not None:
+        out = dict(supplied)
+        for b in spec.buffers():
+            if b.out and b.name not in out:
+                per = spec.extra.get("elements_per_thread", 1)
+                out[b.name] = np.zeros(spec.n * per, dtype=DTYPE[b.dtype])
+        return out
     rng = np.random.default_rng(spec.seed)
     per_thread = spec.extra.get("elements_per_thread", 1)
     out = {}
@@ -97,16 +105,42 @@ def run_ptx(spec, ptx: str, inputs):
 
 
 def compare(a: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> tuple[bool, str]:
+    """Bit-exact comparison, except that any two NaNs of the same width count as equal.
+
+    IEEE 754 does not specify the sign or payload of a NaN result, and PTX follows it, so two
+    correct implementations may differ there. One real case: SASS spells `a - b` as an add with a
+    negated operand, and negating a NaN flips its sign bit, where the subtract in NVIDIA's own
+    PTX for the same source yields a positive quiet NaN. Comparing NaN bit patterns would reject
+    a correct translation, so NaN-ness is compared and the payload is not. Every non-NaN value is
+    still required to match bit for bit, signed zero included.
+    """
     for k in a:
         x, y = a[k], b[k]
         if x.dtype != y.dtype or x.shape != y.shape:
             return False, f"{k}: shape/dtype {x.shape}{x.dtype} vs {y.shape}{y.dtype}"
-        if x.tobytes() != y.tobytes():
-            diff = np.nonzero(x.view(np.uint8) != y.view(np.uint8))[0]
-            first = diff[0] // x.dtype.itemsize if len(diff) else 0
-            return False, (f"{k}: {len(np.nonzero(x != y)[0])}/{x.size} elements differ, "
-                           f"first at [{first}]: {x[first]!r} vs {y[first]!r}")
+        if x.tobytes() == y.tobytes():
+            continue
+        if x.dtype.kind == "f":
+            nx, ny = np.isnan(x), np.isnan(y)
+            if not np.array_equal(nx, ny):
+                where = int(np.nonzero(nx != ny)[0][0])
+                return False, (f"{k}: NaN-ness differs at [{where}]: "
+                               f"{x[where]!r} vs {y[where]!r}")
+            same = (x.view(_uint_of(x.dtype)) == y.view(_uint_of(y.dtype))) | nx
+            if same.all():
+                continue
+            where = int(np.nonzero(~same)[0][0])
+            return False, (f"{k}: {int((~same).sum())}/{x.size} elements differ, "
+                           f"first at [{where}]: {x[where]!r} vs {y[where]!r}")
+        diff = x != y
+        where = int(np.nonzero(diff)[0][0])
+        return False, (f"{k}: {int(diff.sum())}/{x.size} elements differ, "
+                       f"first at [{where}]: {x[where]!r} vs {y[where]!r}")
     return True, ""
+
+
+def _uint_of(dtype) -> type:
+    return {2: np.uint16, 4: np.uint32, 8: np.uint64}[dtype.itemsize]
 
 
 def _build(tc: Toolchain, spec, arch: str, contract: bool):
@@ -167,7 +201,10 @@ def _max_rel_error(a: dict, b: dict) -> float:
     return worst
 
 
-def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose: bool) -> dict:
+def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose: bool,
+                 quick: bool = False) -> dict:
+    """Validate one kernel. `quick` skips the second, contraction-enabled pass, which halves the
+    work and is what the fuzzer uses: the equivalence oracle lives in the first pass."""
     rec: dict = {"kernel": spec.name, "exercises": list(spec.exercises), "status": "", "detail": ""}
     try:
         nvidia_ptx, sass, cubin = _build(tc, spec, arch, contract=False)
@@ -239,6 +276,9 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
             rec["detail"] = model_why
             return rec
 
+    if quick:
+        rec["status"] = "ok"
+        return rec
     # Second pass: ptxas's default contraction, which is what real kernels are built with.
     try:
         _, sass_c, cubin_c = _build(tc, spec, arch, contract=True)
