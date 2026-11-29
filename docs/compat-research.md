@@ -77,6 +77,14 @@ All [D], from NVIDIA's AFX SDK documentation.
   NGC API key (personal NGC account). Every NGC Maxine endpoint returned 401
   unauthenticated when tried from this research environment [V for the 401
   only].
+- The SDK resources on NGC (`nvidia/maxine/maxine_windows_audio_effects_sdk`,
+  latest `3.0.0_woa`; `maxine_linux_audio_effects_sdk`, latest `3.0.0`) are
+  `isPublic: false`, `canGuestDownload: false`, with product entitlements
+  `nvidia-dev` and `nv-ai-enterprise`. With a fresh personal key the metadata
+  is readable, but listing versions returns `402 PAYMENT_REQUIRED` ("API Key
+  does not have correct permissions (or subscriptions)") [V]. Downloading needs
+  the account to hold one of those entitlements, i.e. NVIDIA Developer Program
+  membership or an AI Enterprise subscription/evaluation.
 - Linux SDK pins CUDA 12.8.1, TensorRT 10.9.0.34 and cuDNN 9.7.1, bundled under
   `external/cuda`. Linux model folders are per SM version (`models/sm_89/`
   etc.) and the Linux downloader takes datacenter GPU names (`a10` and `a40`
