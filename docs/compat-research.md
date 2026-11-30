@@ -41,7 +41,7 @@ not show that anything will run.
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on the user's RX 9070 XT |
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; **three blockers in ZLUDA found, two fixed**, the third is the engine's SASS-only kernels |
-| 4 | Standalone SASS-to-PTX lifter (independent capability, not applied to any NVIDIA engine) | done, section 5b: 13/13 self-authored kernels bit-exact against NVIDIA's own PTX, 13/13 compiling to `gfx1201` through unmodified ZLUDA |
+| 4 | Standalone SASS-to-PTX lifter (independent capability, not applied to any NVIDIA engine) | done, section 5b: 27/27 self-authored kernels bit-exact against NVIDIA's own PTX, 53/54 corpus kernels compiling to `gfx1201` through genuinely unmodified ZLUDA (the 54th needs `%clock64`, which this project's patch adds) |
 | 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
@@ -358,7 +358,7 @@ Measured, with no GPU involved:
 |---|---:|
 | self-authored kernels whose lifted PTX is bit-identical to NVIDIA's own PTX **and** to an independent NumPy model | **13 / 13** |
 | distinct SASS opcode-and-modifier forms those kernels cover | 53 |
-| lifted kernels that compile to AMD `gfx1201` (RDNA4) code objects through **unmodified** ZLUDA | **13 / 13** |
+| lifted corpus kernels that compile to AMD `gfx1201` (RDNA4) code objects through **unmodified** ZLUDA | **53 / 54** (the 54th, `warp_sync_clock`, needs `%clock64`, which stock ZLUDA references but never defines) |
 | SASS opcodes implemented | 64 |
 
 The code objects are genuine (ELF machine `0xe0`, OS/ABI `0x40` AMDHSA, target

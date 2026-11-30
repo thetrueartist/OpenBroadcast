@@ -142,7 +142,10 @@ Established without a GPU:
 
 * **27 hand-written kernels** lift to PTX that is bit-identical to NVIDIA's own PTX for the same source, and to
   an independent NumPy model. 9 of them also reproduce ptxas's exact instruction selection on reassembly.
-* **54/54 corpus kernels compile to gfx1201** (RDNA4) code objects through *unmodified* ZLUDA.
+* **53/54 corpus kernels compile to gfx1201** (RDNA4) code objects through genuinely *unmodified*
+  upstream ZLUDA. The one exception is `warp_sync_clock`, which uses `%clock64`: stock ZLUDA
+  references that special register but never defines it, so the module fails to link. This
+  project's ZLUDA patch fixes that, and all 54 compile with it.
 * A **4000-trial differential fuzzing campaign** over int, uint, float, half and double found 2 mismatches,
   both since fixed, and zero disagreements with the reference model.
 * **68 Ampere opcodes validated**, with every remaining one classified — alias-covered, refused by design, or

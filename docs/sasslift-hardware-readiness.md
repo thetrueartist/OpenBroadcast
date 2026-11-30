@@ -67,7 +67,10 @@ HIP identification.
 
 ## What to expect
 
-**If the lifter and ZLUDA are both correct: 54/54, zero wrong results, zero errors.**
+**If the lifter and ZLUDA are both correct: 54/54, zero wrong results, zero errors** — with this
+project's patched ZLUDA. On stock upstream ZLUDA expect **53/54**: `warp_sync_clock` uses
+`%clock64`, which stock references but never defines, so its module fails to link with
+`UnknownSymbol`. That one failure is expected and is not a lifter defect.
 
 The corpus is built so that a wrong result is informative. Expected values were produced by
 running *NVIDIA's own PTX* through this project's interpreter, and every exported kernel was
@@ -94,7 +97,7 @@ speed and mean nothing. Real figures will be microseconds.
 | --- | --- | --- |
 | The lifted PTX computes what the SASS computes | 26/26 hand-written kernels bit-identical to NVIDIA's own PTX for the same source, and to an independent NumPy model where one exists | strong, but it is the *interpreter's* reading of both |
 | …including on adversarial inputs | differential fuzzing, ~10,200 trials in all. 4000 gave **2 mismatches**, 3000 on the fixed code gave **1** (the known `abs(INT_MIN)` undefined-behaviour case), and a final 2500 on the *strengthened* fuzzer — comparing more elements per trial, and small magnitudes that were never reachable before — gave **zero mismatches, zero model disagreements and zero harness errors**. Input pools cover NaN, both infinities, subnormals, signed zeros, INT_MIN and overflow boundaries | strong for unsigned and float; see the caveat below for signed |
-| The lifted PTX is accepted by ZLUDA | all 26 compile to gfx1201 code objects through **unmodified** ZLUDA | strong, and it is a real compile, not a parse |
+| The lifted PTX is accepted by ZLUDA | **53 of 54** corpus kernels compile to gfx1201 code objects through genuinely **unmodified** upstream ZLUDA, and all 54 with this project's patch | strong, and it is a real compile, not a parse |
 | The lifted PTX *runs correctly* on an RX 9070 XT | **none** | this is what the run is for |
 | Translation is deterministic | byte-identical across repeated lifts, repeated parses and different orderings | strong |
 | Unsupported semantics fail loudly | 7 opcodes refuse by name; 11 malformed inputs each raise or refuse; an unhandled modifier is refused rather than dropped | strong |

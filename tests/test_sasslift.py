@@ -1599,3 +1599,41 @@ def test_integer_inputs_span_magnitudes():
     assert (v < 1000).mean() > 0.25, "too few small values"
     assert (v > 1 << 24).mean() > 0.05, "too few large values"
     assert pool.min() < -(1 << 30) and pool.max() > (1 << 30), "full range unreachable"
+
+
+def test_the_set_of_kernels_needing_a_zluda_patch_is_the_documented_one():
+    """Guard against the 'unmodified ZLUDA' claim going stale as kernels are added.
+
+    That claim was made when the corpus held 13 kernels and was true then. Kernels kept being
+    added, and one of them -- warp_sync_clock, using %clock64 -- needs a PTX feature stock
+    ZLUDA references but never defines, so the claim quietly became false. Verifying it
+    properly means building ZLUDA, which takes over half an hour and cannot be a unit test.
+
+    This is the cheap proxy: scan the corpus for the PTX features known to require the patch
+    and assert the set of kernels using them is exactly the documented one. Adding a kernel
+    that needs the patch then fails here, loudly, instead of silently invalidating the docs.
+    """
+    import json
+    import zipfile
+
+    #: PTX that a genuinely stock build of upstream ZLUDA (eb89ae3) cannot handle, each
+    #: measured rather than assumed, with the kernels expected to use it.
+    NEEDS_PATCH = {
+        r"%clock64": {"warp_sync_clock"},       # referenced but never defined -> UnknownSymbol
+    }
+    corpus = SL / "corpus.zip"
+    if not corpus.is_file():
+        pytest.skip("corpus.zip not built")
+    with zipfile.ZipFile(corpus) as z:
+        manifest = json.loads(z.read("corpus/manifest.json"))
+        for pattern, expected in NEEDS_PATCH.items():
+            found = set()
+            for entry in manifest["kernels"]:
+                if entry["status"] != "ok":
+                    continue
+                ptx = z.read(f"corpus/{entry['name']}/lifted.ptx").decode()
+                if re.search(re.escape(pattern), ptx):
+                    found.add(entry["name"])
+            assert found == expected, (
+                f"kernels using {pattern!r} changed: {found} vs documented {expected}. "
+                "Re-measure against a stock ZLUDA build and update the docs and this test.")

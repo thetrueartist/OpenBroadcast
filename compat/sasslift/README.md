@@ -187,7 +187,10 @@ Lifting exercises PTX that hand-written CUDA rarely reaches, which surfaced two 
 Both are worth fixing upstream. The lifter does not depend on either: it decomposes `lop3` into
 and/or/not from the truth table (all 256 tables are checked exhaustively in the test suite) and
 lowers the half compares to exact f32 lane comparisons. That is why `to_amd.py` reports 13/13
-against an **unmodified** ZLUDA rather than needing a patch.
+against an **unmodified** ZLUDA rather than needing a patch. Measured against a genuinely stock
+build of upstream `eb89ae3`: 53 of the 54 corpus kernels compile. The exception is
+`warp_sync_clock`, whose `%clock64` stock ZLUDA references but never defines; this project's
+patch supplies it and then all 54 compile.
 
 ## Implemented instructions
 
