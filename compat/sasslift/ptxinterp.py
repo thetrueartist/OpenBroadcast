@@ -399,10 +399,9 @@ class Interpreter:
             lin = t.tid[0] + t.ntid[0] * (t.tid[1] + t.ntid[1] * t.tid[2])
             return lin // 32
         if name in ("clock", "clock64", "globaltimer", "globaltimer_lo"):
-            # A real clock is not reproducible, and a differential test needs both sides to
-            # agree. So this is a monotonic counter: it advances on every read, which is the
-            # one property a kernel can legitimately rely on, and it advances identically for
-            # NVIDIA's PTX and for the lifted PTX because both perform the same reads.
+            # A real clock is not reproducible, so this is a counter that increases on every
+            # read. Kernels can only rely on the clock not going backwards, and NVIDIA's PTX and
+            # the lifted PTX make the same reads, so both see the same values.
             self.clock += 1
             return self.clock
         if name in ("clock_hi", "globaltimer_hi"):
@@ -469,9 +468,8 @@ class Interpreter:
         self.thread = thread
         self.regs = {}
         self.preds = {}
-        # A fresh local frame per thread, because that is what `.local` means. Reusing one
-        # would let a kernel read what the previous thread left behind, and NVIDIA's PTX and
-        # the lifted PTX would then agree for the wrong reason.
+        # `.local` is per thread, so each thread gets a fresh frame. Reusing one would let a
+        # thread read values left by the previous one.
         self.local_base = {name: self.mem.alloc(max(nbytes, 1))
                            for name, nbytes in self.p.local.items()}
         pc, steps = 0, 0
@@ -1254,10 +1252,9 @@ def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int,
                block: tuple[int, int, int]) -> None:
     """Execute every thread of the grid, one at a time, over a shared memory image.
 
-    Shared arrays are allocated per block, exactly as in lockstep mode. A kernel can use shared
-    memory without the threads cooperating -- each thread touching only its own slot -- and such
-    a kernel must run here rather than being forced into lockstep, which would refuse the
-    ordinary divergence of a guard branch.
+    Shared arrays are allocated per block, as in lockstep mode, so kernels that use shared
+    memory without threads cooperating (each thread using only its own slot) can run here.
+    Lockstep mode would reject the divergence of their guard branch.
     """
     prog = parse_ptx(ptx)
     missing = [p.name for p in prog.params if p.name not in params]

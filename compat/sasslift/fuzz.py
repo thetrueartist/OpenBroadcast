@@ -123,12 +123,10 @@ class Generator:
             op = self.pick(INT_SHIFT)
             lhs, rhs = self.gen(depth - 1), self.gen(depth - 1)
             if op == "<<" and self.dtype == "int" and lhs.kind == "const" and lhs.value < 0:
-                # Left-shifting a negative value is undefined for signed types before C++20,
-                # and a negative *constant* makes it undefined for every input, so the whole
-                # tree becomes untestable rather than merely partly so. Measured at 14% of
-                # signed trees before this. A negative value arriving through a variable is
-                # left alone: that is undefined per element, which the mask handles, and the
-                # remaining elements still test real behaviour.
+                # Left-shifting a negative value is undefined for signed types before C++20.
+                # With a negative constant it is undefined for every input, which made 14% of
+                # signed trees untestable. Negative values from variables are left alone: the
+                # undefined-behaviour mask handles those per element.
                 lhs = replace(lhs, value=-lhs.value)
             return Node("bin", op, [lhs, rhs])
         if r < 0.65:
@@ -191,10 +189,9 @@ def render(node: Node, dtype: str) -> str:
         return node.op
     if node.kind == "const":
         if dtype == "uint":
-            # An unsuffixed integer literal is `int`, so `min(~(20), x)` would resolve to
-            # min(int, int) and compare as signed even in an otherwise unsigned expression.
-            # The `u` suffix keeps every subexpression unsigned, which is what the model
-            # evaluates.  `(-56u)` parses as `-(56u)`: unsigned, and wrapping, as intended.
+            # Without a suffix a literal is `int`, and `min(~(20), x)` would then compare as
+            # signed. The `u` suffix keeps the whole expression unsigned, as the model
+            # assumes. `(-56u)` parses as `-(56u)`, which wraps as intended.
             return f"({node.value}u)"
         if dtype == "int":
             return f"({node.value})"
@@ -258,17 +255,14 @@ def eval_int(node: Node, env: dict[str, np.ndarray], signed: bool,
              undefined: list | None = None) -> np.ndarray:
     """Evaluate an integer expression tree with NumPy, independently of any NVIDIA tool.
 
-    Integer arithmetic is wrapping two's complement, which is what the hardware does -- but it
-    is NOT what C++ guarantees for *signed* types, where overflow is undefined behaviour. nvcc
-    exploits that, and visibly so: it deletes the `abs` around `a * a` because a product
-    "cannot" be negative, and shifts one with `shr.u32` rather than `shr.s32`. Those are legal
-    compilations of the source, so on elements where the model's wrapping answer is only
-    reachable through overflow there is no single correct result to compare against.
+    Arithmetic wraps as two's complement, as the hardware does. C++ leaves signed overflow
+    undefined, though, and nvcc takes advantage of it: it drops the `abs` around `a * a`
+    because a product is assumed non-negative, and shifts it with `shr.u32`. Where an element's
+    value depends on an overflow, there is no single correct result.
 
-    Passing a list as `undefined` collects a per-element boolean mask of exactly those
-    elements, propagated up the tree: once a subexpression overflows, everything derived from
-    it is unspecified too. The caller excludes them from the comparison instead of reporting a
-    mismatch. For unsigned types the mask is always empty, because wrapping is defined there.
+    If `undefined` is a list, a per-element boolean mask of those elements is appended to it.
+    The mask propagates upwards: anything computed from an overflowed value is undefined too.
+    For unsigned types the mask is all False.
     """
     mask = np.uint64(0xFFFFFFFF)
     lo, hi = -(2 ** 31), 2 ** 31 - 1
@@ -325,9 +319,8 @@ def eval_int(node: Node, env: dict[str, np.ndarray], signed: bool,
             if nd.op == ">>":
                 sh = y.astype(np.uint64) & np.uint64(31)
                 if signed:
-                    # Arithmetic for a non-negative value and a logical shift agree, so the
-                    # only disagreement is on negative values -- which, if they arose from an
-                    # overflow, are already flagged by `ub`.
+                    # Arithmetic and logical shifts only differ on negative values, and a
+                    # negative value that came from an overflow is already flagged in `ub`.
                     return wrap(x >> sh.astype(np.int64)), ub
                 return wrap((x.astype(np.uint64) & mask) >> sh), ub
             if nd.op in ("/", "%"):
@@ -357,9 +350,8 @@ def eval_int(node: Node, env: dict[str, np.ndarray], signed: bool,
             x, y, t, f = vals
             cmp = {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y, "==": x == y,
                    "!=": x != y}[nd.op]
-            # Only the branch actually taken contributes its undefined behaviour; the other
-            # side is not evaluated at run time.  Both children's masks are in `ub` already,
-            # so narrow it back down to the taken side.
+            # Only the branch that is taken can make the result undefined, so use that
+            # branch's mask rather than both.
             tu, fu = kids[2][1], kids[3][1]
             own = kids[0][1] | kids[1][1]
             return wrap(np.where(cmp, t, f)), own | np.where(cmp, tu, fu)
@@ -392,16 +384,11 @@ def make_pool_inputs(rng: np.random.Generator, dtype: str, count: int,
         if np_dt.kind == "f":
             base = rng.uniform(-8, 8, count).astype(np_dt)
         else:
-            # Varied magnitudes rather than uniform over the whole range. Drawing uniformly
-            # from all of int32 has two costs: small values essentially never appear, so the
-            # low-magnitude arithmetic real kernels do is never tested; and the product of two
-            # such values overflows almost always, which is undefined for signed types, so the
-            # undefined-behaviour mask then excludes the element and the trial compares
-            # nothing. Measured: 30% of elements comparable before this, which made the
-            # integer fuzzing far weaker than its trial count suggested.
-            #
-            # Choosing the bit width first keeps the full range reachable while making most
-            # elements small enough to compute defined results.
+            # Pick a bit width first, then a value of that width. Drawing uniformly from all
+            # of int32 almost never produces small values, and the product of two such values
+            # nearly always overflows, which leaves most signed elements undefined (only 30%
+            # were comparable that way). This keeps the full range reachable while most values
+            # stay small.
             width = rng.integers(0, 32, count)
             mag = (rng.random(count) * (2.0 ** width)).astype(np.int64)
             if np_dt.kind == "i":
@@ -457,34 +444,24 @@ def run_trial(tc: Toolchain, seed: int, dtype: str, arch: str, depth: int, n: in
         env = {"a": inputs["xa"], "b": inputs["xb"], "c": inputs["xc"]}
         ub: list = []
         try:
-            # The value is only trusted without a divide; the undefined-behaviour mask is
-            # worth having either way, so it is computed for every integer tree.
+            # The model value is only used for trees without division, but the
+            # undefined-behaviour mask is needed for all integer trees.
             value = eval_int(tree, env, signed=(dtype == "int"), undefined=ub)
             if not has_div(tree):
                 model = value.astype(NPDTYPE[dtype])
         except Exception:  # noqa: BLE001
             model, ub = None, []
         if ub and ub[0].any():
-            # Elements whose value is reachable only through C++ undefined behaviour have no
-            # single correct answer, so they are excluded from BOTH comparisons.
-            #
-            # The model comparison is the obvious one. The equivalence comparison needs it too,
-            # because NVIDIA's PTX and NVIDIA's own SASS are themselves two legal compilations
-            # that diverge there: for `abs(b) % (a | 1)` with b = INT_MIN, the PTX keeps
-            # `abs.s32` + `rem.s32` and computes a negative remainder from the actual value,
-            # while ptxas applies IABS and then omits the dividend's sign fix-up because the
-            # result of IABS "cannot" be negative -- so the SASS returns the positive one. A
-            # lift that faithfully reproduces the SASS must not be called wrong for that.
+            # Elements that depend on undefined behaviour are left out of both the model and
+            # the equivalence comparison. NVIDIA's PTX and SASS can disagree on them: for
+            # `abs(b) % (a | 1)` with b = INT_MIN, the PTX computes a negative remainder, while
+            # the SASS skips the sign fix-up after IABS (whose result is assumed non-negative)
+            # and returns a positive one.
             defined = {"out": ~ub[0]}
             if not defined["out"].any():
-                # Every element is undefined, so there is nothing left to compare and the
-                # trial proves nothing either way. An expression can reach this honestly: a
-                # subtree like `(-64) << b` shifts a negative value whatever the inputs are,
-                # which is undefined for signed types, and the whole tree inherits it.
-                #
-                # Discarding the mask here and comparing anyway -- which is what this used to
-                # do -- is the one wrong answer, because it reports a faithful lift of a
-                # program with no defined behaviour as a mismatch.
+                # Every element is undefined (e.g. the tree contains a negative value shifted
+                # left for every input), so there is nothing to compare. Skip the trial
+                # instead of reporting a mismatch.
                 spec = spec_for(f"fz{seed}", dtype, tree, inputs, n, None)
                 return (Trial(seed=seed, dtype=dtype, source=spec.source,
                               status="all_inputs_undefined",
@@ -551,12 +528,10 @@ def minimise(tc: Toolchain, seed: int, dtype: str, arch: str, tree: Node,
 def save_regression(trial: Trial, minimal_expr: str,
                     undefined: np.ndarray | None = None,
                     inputs: dict[str, np.ndarray] | None = None) -> Path:
-    """Write a failing case to disk so it is replayed on every later run.
+    """Write a failing case to disk so that later runs replay it.
 
-    `undefined`, when given, is the per-element mask of elements whose value depends on C++
-    undefined behaviour. It is stored as a list of indices because the replay rebuilds the
-    kernel from `minimal_expression` rather than from the expression tree, so it cannot
-    recompute the mask itself -- and without it a UB element looks like a lifter bug.
+    `undefined` is the per-element undefined-behaviour mask. It is stored as indices because
+    the replay rebuilds the kernel from `minimal_expression` and cannot recompute it.
     """
     REGRESSIONS.mkdir(exist_ok=True)
     path = REGRESSIONS / f"{trial.status}_{trial.dtype}_{trial.seed}.json"
@@ -569,10 +544,8 @@ def save_regression(trial: Trial, minimal_expr: str,
     if undefined is not None and undefined.any():
         body["undefined_indices"] = [int(i) for i in np.nonzero(undefined)[0]]
     if inputs is not None:
-        # The inputs are stored, not regenerated from the seed on replay. A regression has to
-        # be self-contained: tuning the input pool -- which this project has done, to stop
-        # drawing uniformly from all of int32 -- otherwise silently changes what every saved
-        # case tests, and invalidates the undefined_indices recorded beside it.
+        # Store the inputs rather than regenerating them from the seed, so that changes to
+        # the input generator do not change what a saved case tests.
         body["inputs"] = {k: [int(x) if v.dtype.kind in "iu" else float(x) for x in v]
                           for k, v in inputs.items()}
         body["input_dtypes"] = {k: str(v.dtype) for k, v in inputs.items()}
@@ -675,9 +648,8 @@ def main() -> int:
         try:
             trial, tree, spec = run_trial(tc, seed, dtype, a.arch, a.depth, a.n, a.edge_fraction)
         except Exception as e:  # noqa: BLE001
-            # Recorded with its seed and message, and printed even under --quiet. A bare count
-            # of swallowed exceptions is exactly where a real crash would hide: these have to
-            # be readable from the summary, not just tallied.
+            # Keep the seed and message, and print them even with --quiet, so that harness
+            # errors can be investigated rather than just counted.
             counts["harness_error"] = counts.get("harness_error", 0) + 1
             harness_errors.append({"seed": seed, "dtype": dtype,
                                    "error": f"{type(e).__name__}: {e}"[:300]})
@@ -694,9 +666,8 @@ def main() -> int:
             if not a.no_minimise:
                 minimal_tree, minimal = minimise(tc, seed, dtype, a.arch, tree, inputs, a.n,
                                                  trial.status)
-            # The replay rebuilds from `minimal`, so record the undefined-behaviour mask of
-            # that tree rather than the original one: shrinking can remove the very operation
-            # that made an element undefined.
+            # The replay uses `minimal`, so record the mask for that tree: shrinking can remove
+            # the operation that made an element undefined.
             undefined = None
             if dtype in ("int", "uint"):
                 ub: list = []

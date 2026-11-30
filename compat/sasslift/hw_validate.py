@@ -67,11 +67,9 @@ SMOKE_PTX = """
 
 # -- dependency and environment checks -------------------------------------------------------
 
-#: Scalar dtypes the corpus manifest may declare for a kernel argument. Held as names, not
-#: NumPy types, because numpy is imported lazily here so that a missing numpy is reported by
-#: check_dependencies rather than crashing on import. A dtype outside this set is reported as
-#: unsupported rather than guessed at: passing an argument as the wrong type produces wrong
-#: numbers that look exactly like a translation bug.
+#: Scalar dtypes the corpus manifest may use for kernel arguments. Stored as names because
+#: numpy is imported lazily, so that check_dependencies can report it missing. Other dtypes are
+#: reported as unsupported, since passing an argument as the wrong type gives wrong results.
 SCALAR_DTYPES = frozenset({"int32", "uint32", "int64", "uint64", "float32", "float64"})
 
 
@@ -174,9 +172,8 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
     buffers = {k[len("in_"):]: data[k] for k in data.files if k.startswith("in_")}
     expected = {k[len("expected_"):]: data[k] for k in data.files if k.startswith("expected_")}
     outputs = [b for b, meta in entry["buffers"].items() if meta["out"]]
-    # Each scalar is built in the dtype the manifest names. Collapsing everything that is not
-    # int32 to float32 silently changed the value of any wider or unsigned argument, which the
-    # kernel then read as different bits than the reference values were computed from.
+    # Build each scalar in the dtype the manifest gives. (Converting everything other than
+    # int32 to float32 used to change the value of large or unsigned arguments.)
     bad = [s["dtype"] for s in entry["scalars"] if s["dtype"] not in SCALAR_DTYPES]
     if bad:
         return {"name": name, "status": "unsupported_scalar_dtype",
@@ -206,15 +203,10 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
         rec["module_load_seconds_second"] = second.module_load_seconds
         import validate as validate_mod
         got = {k: res.outputs[k] for k in expected}
-        # MUFU is the hardware's approximation unit, and its exact bit pattern is a property of
-        # the device. A FLOAT output derived from one therefore cannot be held to the NVIDIA
-        # reference bit for bit on an AMD GPU: ptxas builds sqrtf by refining MUFU.RSQ, and the
-        # refinement is only correctly rounded for an estimate with NVIDIA's accuracy. Those
-        # buffers are compared to a few ulp instead, and the report says which and why.
-        #
-        # An INTEGER output stays exact. Integer division also refines a MUFU.RCP estimate, but
-        # it finishes with an exact comparison and correction, so any estimate within tolerance
-        # gives the same quotient. Loosening those would hide real failures.
+        # MUFU results differ between GPU vendors, so float outputs of kernels that contain
+        # MUFU are compared with a tolerance of a few ulp, and the report lists them. Integer
+        # outputs are always compared exactly: integer division uses a MUFU.RCP estimate but
+        # corrects the quotient exactly.
         sensitive = entry.get("device_specific") or []
         loosened = []
         if sensitive:
@@ -233,8 +225,8 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
                 rel = np.where(finite, np.abs(mine - want) / scale, 0.0)
                 worst = float(rel.max()) if rel.size else 0.0
                 agree = bool(np.all(finite | nan_both | (want == mine)))
-                # 2^-20 is roughly 8 ulp of float32: comfortably past a few ulp of refinement
-                # error, far tighter than a genuinely wrong answer.
+                # 2^-20 is about 8 ulp of float32: above the few ulp a different MUFU estimate
+                # can cause, and far below a wrong result.
                 within = agree and worst <= 2.0 ** -20
                 rec.setdefault("tolerance_checked", {})[key] = {
                     "max_relative_error": worst, "within_tolerance": within,

@@ -1,18 +1,15 @@
 """Shrink the generated PTX without changing what it computes.
 
-The lifter models SASS's untyped register file by giving every SASS register one `.b32` PTX
-register and reading it through a typed temporary. That is what makes the translation
-straightforward and checkable, and it costs about four PTX lines per SASS instruction, mostly
-`mov` bitcasts between a temporary and the register it belongs to:
+The lifter gives every SASS register one `.b32` PTX register and reads it through a typed
+temporary. That keeps the translation simple and checkable, but costs about four PTX lines per
+SASS instruction, mostly `mov` bitcasts between a temporary and its register:
 
     add.f16x2 %t6, %r2, %r5;
     mov.b32 %r0, %t6;            // %t6 is used nowhere else
 
-This pass removes that redundancy. It is deliberately small, and every rule is a local rewrite
-whose safety argument fits in a sentence, because the whole value of this project rests on the
-translation being right and a clever optimiser here would put that at risk for no gain: the PTX
-is handed to ptxas or ZLUDA, which will coalesce virtual-register copies on their own. What
-shrinking buys is translation time, module size and legible output, not faster kernels.
+This pass removes some of that redundancy using two small local rules. It makes the PTX shorter
+and easier to read; it does not make kernels faster, because ptxas and ZLUDA remove these copies
+themselves.
 
 Two rules:
 
@@ -21,9 +18,9 @@ Two rules:
              instruction writes the register directly. Safe because PTX reads every source
              before writing the destination, so even `mul %r0, %r0, %r2` is well defined.
 
-  drop-dead  A pure instruction whose destination temporary is never read: removed. Restricted
-             to a whitelist of side-effect-free opcodes, so a load, store, atomic, barrier or
-             anything else that does more than compute a value is never touched.
+  drop-dead  A pure instruction whose destination temporary is never read is removed. Only
+             opcodes on a side-effect-free list qualify, so loads, stores, atomics and
+             barriers are never removed.
 
 Both run to a fixpoint, since forwarding can expose new dead code.
 

@@ -259,11 +259,9 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
         rec["detail"] = f"{type(e).__name__}: {e}"[:400]
         return rec
 
-    # A spec may declare that not every element has a single correct answer. The integer
-    # fuzzer uses this for elements whose value is reachable only through C++ undefined
-    # behaviour, because NVIDIA's PTX and NVIDIA's own SASS are then themselves two legal and
-    # differing compilations of the same source -- see fuzz.run_trial for the worked example.
-    # Comparing a faithful lift against either one on those elements proves nothing.
+    # A spec can mark elements that have no single correct answer. The integer fuzzer does
+    # this for values that depend on C++ undefined behaviour, where NVIDIA's PTX and SASS may
+    # legitimately differ (see fuzz.run_trial), so those elements are not compared.
     eq_where = spec.extra.get("equivalence_defined") or {}
     if eq_where:
         rec["equivalence_elements_undefined"] = sum(int((~m).sum()) for m in eq_where.values())
@@ -281,11 +279,9 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
     if spec.oracle is not None:
         model = spec.oracle({b.name: inputs[b.name] for b in spec.buffers()}, scalars, spec.n)
         got = {k: lift_out[k][:len(v)] for k, v in model.items()}
-        # A model may declare that it does not define every element. The integer fuzzer uses
-        # this for elements whose reference value is reachable only through C++ signed
-        # overflow: that is undefined behaviour, nvcc is entitled to assume it cannot happen
-        # (and does -- deleting `abs` around a product, shifting one logically), so there is
-        # no single correct answer to compare against on those elements.
+        # The model may leave elements undefined, for values that depend on signed overflow.
+        # nvcc assumes overflow does not happen (for example it drops `abs` around a product),
+        # so those elements have no single correct answer and are not compared.
         where = spec.extra.get("model_defined") or {}
         if where:
             skipped = sum(int((~m).sum()) for m in where.values())

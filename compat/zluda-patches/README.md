@@ -58,7 +58,7 @@ University of Illinois/NCSA Open Source License, alongside ZLUDA's Apache-2.0/MI
   gather reproduces A·B+C exactly for all four new shapes and both existing ones.
 - **cuBLASLt algorithm handling** (`blaslt_algo_test/`): the marker/configuration encoding is unit
   tested standalone (3 tests); `zluda_blaslt` type-checks with the changes on Linux. Its Windows-only
-  version lookup is not compiled here (no Windows Rust target in this environment).
+  version lookup has not been compiled yet.
 - **Offline compilation to RDNA4 with the rebuilt library** (`zoc --arch=gfx1201`): NVAudioEffects
   6/6 modules; TensorRT runtime 155/155; TensorRT builder sample 118/120 (the 2 left need run-time
   linking of `.extern .func`); all 10 `mma` test kernels; `ldmatrix` x1/x2.trans; TensorRT's
@@ -69,7 +69,7 @@ University of Illinois/NCSA Open Source License, alongside ZLUDA's Apache-2.0/MI
   compile; the last one (`delayKernelEx`) and the 7 new `mma` forms translate and fail only at link,
   on functions that live in the GPU library still to be rebuilt.
 - **Not verified:** nothing has executed on an AMD GPU. ZLUDA's own test suite needs a ROCm GPU stack
-  to start and was not run here. `compat/probes.py mma` is the hardware test:
+  to start and has not been run. `compat/probes.py mma` is the hardware test:
   one kernel per form, checked against NumPy, runnable on NVIDIA (ground truth) and on AMD under ZLUDA.
 
 - **Translation of TensorRT builder kernels** (120-module random sample of those that parse):

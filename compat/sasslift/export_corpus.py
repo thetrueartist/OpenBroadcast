@@ -45,11 +45,10 @@ FORMAT_VERSION = 3
 #: manifest.json at a known location whatever the exporting directory was called.
 ARCHIVE_ROOT = "corpus"
 
-#: Scalar kernel arguments are recorded with the dtype the kernel declares and a value in that
-#: dtype's own JSON form -- an integer for an integer dtype, a float only for a float one.
-#: Version 2 stored every value through float(), which is lossless in JSON but became lossy the
-#: moment the harness rebuilt it: a uint32 like 0x9E3779B9 needs 32 significand bits and
-#: float32 has 24, so the kernel received a different number than the reference did.
+#: Scalar arguments are stored with their declared dtype and a value of the matching JSON type
+#: (int for integer dtypes, float for float dtypes). Format version 2 stored every value as a
+#: float, and the harness rebuilt non-int32 values as float32, which changed large uint32 values
+#: such as 0x9E3779B9.
 SCALAR_NUMPY = {"int32": np.int32, "uint32": np.uint32, "int64": np.int64,
                 "uint64": np.uint64, "float32": np.float32, "float64": np.float64}
 
@@ -118,11 +117,8 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
         sass_instructions=len(kern.instrs),
         opcodes=sorted(kern.opcode_histogram()),
         notes=res.notes,
-        # MUFU forms the kernel contains. MUFU is the hardware's approximation unit, so a
-        # float output derived from one cannot be held to a bit-exact comparison against
-        # NVIDIA reference values on another vendor's GPU: see lift.hardware_sensitive_ops.
-        # An INTEGER output is still exact -- integer division refines a MUFU estimate but
-        # ends in an exact correction -- so the harness only loosens float buffers.
+        # MUFU forms in the kernel (see lift.hardware_sensitive_ops). The harness compares
+        # float outputs of these kernels with a tolerance; integer outputs stay exact.
         device_specific=res.device_specific,
     )
     return entry

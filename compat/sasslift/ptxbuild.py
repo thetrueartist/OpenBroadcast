@@ -37,27 +37,22 @@ BANK0_SPECIAL = {
     0x0C: "%nctaid.x", 0x10: "%nctaid.y", 0x14: "%nctaid.z",
 }
 
-#: Bank 0 offsets 0x18 and 0x1C hold the base of the generic address window for shared memory:
-#: the 64-bit value ptxas adds to a shared byte offset to turn it into a generic pointer, which
-#: is what `cvta.shared.u64` does at the PTX level.
+#: Bank 0 offsets 0x18 and 0x1C are taken to hold the base of the generic address window for
+#: shared memory: the 64-bit value ptxas adds to a shared offset to make a generic pointer,
+#: which is what `cvta.shared.u64` does in PTX.
 #:
-#: That meaning is not documented, so it is an inference -- but a well-evidenced one. For a
-#: kernel whose pointer's space cannot be resolved statically, NVIDIA's own PTX for the same
-#: source emits `cvta.shared.u64`, and the only use of this constant anywhere in the resulting
-#: SASS is a 64-bit add onto an address that is otherwise used with STS/LDS. The inference is
-#: then checked the same way everything else here is: the lifted kernel has to produce
-#: bit-identical results to NVIDIA's own PTX on real data, or it is wrong and gets refused.
+#: This is not documented. For a pointer whose space is only known at run time, NVIDIA's PTX
+#: for the same source uses `cvta.shared.u64`, and the SASS only uses this constant as a 64-bit
+#: add onto a shared address. The test kernels that depend on it give bit-identical results.
 #:
-#: The lift expresses it without needing the driver's runtime value, because the generic
-#: address of the shared array is exactly that base: `cvta.shared.u64` of the declared shared
-#: symbol, split into its low and high words.
+#: The lift uses `cvta.shared.u64` of the kernel's shared array, split into low and high words,
+#: so no runtime value from the driver is needed.
 SHARED_WINDOW_BASE = {0x18: "lo", 0x1C: "hi"}
-# Slots whose value no lifted kernel needs: the local stack pointer initialiser and the global
-# memory descriptor ptxas materialises into UR4. Reading them yields zero, which is correct for
-# kernels that use no local memory and no descriptor-form addressing (both are rejected in lift).
-#: The stack pointer slot. Read as zero for a kernel with no local frame (see BANK0_ZERO),
-#: and as the frame size for one that has a frame -- see _read_const32.
+#: The stack pointer slot. Reads as the frame size for a kernel with a local frame (see
+#: _read_const32) and as zero otherwise.
 STACK_POINTER = 0x28
+#: Slots read as zero: the stack pointer for kernels without a local frame, and the global
+#: memory descriptor ptxas loads into UR4 (descriptor-form addressing is refused).
 BANK0_ZERO = {0x28, 0x118, 0x11C}
 
 SREG_MAP = {
@@ -264,17 +259,13 @@ class PtxBuilder:
         if off in SHARED_WINDOW_BASE:
             return self._shared_window_half(SHARED_WINDOW_BASE[off])
         if off == STACK_POINTER and self.local_symbol:
-            # c[0x0][0x28] is the stack pointer the driver hands the kernel, and the stack
-            # grows DOWNWARD: ptxas emits
+            # c[0x0][0x28] is the stack pointer, and the stack grows downward. ptxas emits
             #     IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]
             #     IADD3 R1, R1, -<frame size>, RZ
-            # so every later local address is R1 plus a positive offset. Reading this slot as
-            # the frame size makes R1 come out as 0 after that subtraction, which turns every
-            # R1-derived address into a byte offset into the frame -- exactly what
-            # local_address() then adds to the `.local` array's own address.
-            #
-            # Reading it as zero (which is what BANK0_ZERO does for kernels with no frame)
-            # would make R1 negative, and the zero-extended offsets would land nowhere.
+            # and then addresses locals as R1 plus a positive offset. Reading the slot as the
+            # frame size makes R1 zero after the subtraction, so R1-based addresses become
+            # offsets into the frame, which local_address() adds to the `.local` array.
+            # Reading it as zero would make R1 negative.
             return str(self.local_bytes)
         if off in BANK0_ZERO:
             return "0"
@@ -549,10 +540,10 @@ class PtxBuilder:
         """A local-memory operand.
 
         SASS reaches a thread's local frame with LDL and STL relative to R1, the stack pointer,
-        which ptxas initialises from c[0x0][0x28]. That constant reads as zero here (see
-        BANK0_ZERO), so an address computed from R1 is a byte offset into the frame, and adding
-        it to the address of the kernel's own `.local` array gives the same location. PTX's
-        `.local` state space is per-thread, exactly as SASS's local window is.
+        which ptxas sets from c[0x0][0x28] minus the frame size. That constant reads as the frame
+        size here (see _read_const32), so R1 starts at zero and an address computed from it is a
+        byte offset into the frame. Adding it to the kernel's `.local` array gives the same
+        location. PTX's `.local` space is per thread, like SASS's local window.
         """
         if self.local_symbol is None:
             raise LiftError("local-memory access in a kernel that declares no local frame; the "

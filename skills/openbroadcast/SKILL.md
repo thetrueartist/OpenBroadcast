@@ -1,6 +1,6 @@
 ---
 name: openbroadcast
-description: Control OpenBroadcast (AI camera/microphone/speaker effects for AMD GPUs) through its local MCP gateway — toggle and tune effects, switch devices and resolutions, and batch-process media files.
+description: Control OpenBroadcast (AI camera/microphone/speaker effects for AMD GPUs) through its local MCP gateway: toggle and tune effects, switch devices and resolutions, and batch-process media files.
 ---
 
 # OpenBroadcast agent skill

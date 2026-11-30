@@ -180,10 +180,9 @@ EIFMT_NVAL, EIFMT_BVAL, EIFMT_HVAL, EIFMT_SVAL = 1, 2, 3, 4
 EIATTR_PARAM_CBANK = 0x0A
 EIATTR_CBANK_PARAM_SIZE = 0x19
 EIATTR_KPARAM_INFO = 0x17
-#: Size in bytes of a kernel's per-thread local memory frame -- what NVIDIA's PTX declares as
-#: `__local_depot<n>`. It lives in the cubin's GLOBAL .nv.info, not the per-kernel one, as an
-#: 8-byte payload of (symbol table index, frame size), so the index has to be resolved against
-#: .symtab to find out which kernel it belongs to.
+#: Size in bytes of a kernel's per-thread local memory frame (`__local_depot<n>` in NVIDIA's
+#: PTX). It is stored in the cubin's global .nv.info, not the per-kernel section, as an 8-byte
+#: payload of (symbol table index, frame size); the index is resolved against .symtab.
 EIATTR_FRAME_SIZE = 0x11
 
 

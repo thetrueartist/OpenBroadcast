@@ -103,11 +103,10 @@ def _s2r(b: PtxBuilder, i: Instr) -> None:
 
 
 def _sreg_half(b: PtxBuilder, src) -> str | None:
-    """Read one 32-bit half of a special register PTX only exposes as 64 bits.
+    """Read one 32-bit half of a special register that PTX only exposes as 64 bits.
 
-    clock64() is the reason this exists: SASS reads SR_CLOCKLO and SR_CLOCKHI separately, while
-    PTX has only %clock64. Taking both halves from one read also keeps them consistent, which
-    reading a changing counter twice would not.
+    Used for clock64(): SASS reads SR_CLOCKLO and SR_CLOCKHI separately, while PTX only has
+    %clock64. Each half is taken from its own %clock64 read, as in the SASS.
     """
     from ptxbuild import SREG_HALVES
     entry = SREG_HALVES.get(getattr(src, "name", ""))
@@ -1250,29 +1249,20 @@ def _double_arith(b: PtxBuilder, i: Instr) -> None:
 def _dsetp(b: PtxBuilder, i: Instr) -> None:
     """Double-precision compare producing predicates.
 
-    The plain comparison forms are a direct `setp`. `.MIN` and `.MAX` are how ptxas builds
-    `min.f64` and `max.f64`, and they are refused. What is established about them:
-
-    The instruction produces a *select* predicate rather than a comparison result, and FSEL and
-    SEL then pick the high and low words of the winner:
+    The plain comparison forms map directly to `setp`. `.MIN` and `.MAX`, which ptxas uses for
+    `min.f64` and `max.f64`, are refused. They produce a select predicate, and FSEL and SEL then
+    pick the high and low words of the result:
 
         DSETP.MIN.AND P0, P1, R4, R8, PT
-        DSETP.MAX.AND P2, P3, R4, R8, PT
         FSEL R7, R12, R5, P0        // high word of the minimum
-        SEL  R2, R10, R3, P0        // low word of the same
+        SEL  R2, R10, R3, P0        // low word
 
-    The obvious reading of the first output is "the first operand is the minimum", with the
-    first operand also winning when the second is NaN, since min.f64 returns the operand that
-    is not NaN. That was implemented and checked against NVIDIA's own min.f64 over an input
-    pool of NaN, both signed zeros, the infinities and subnormals, and it does NOT agree -- nor
-    does any of the 24 variants of it (lt/le/gt/ge x NaN-on-either-side-or-neither x inverted).
-    The failures are concentrated on the infinities and NaN, which points at the second
-    predicate output: ptxas pairs it with a NaN-quieting LOP3, so the result is not a plain
-    two-way select and the second output is load-bearing.
-
-    Establishing it would need more probing than guessing is worth, so it is refused. This is
-    the largest single non-MUFU cause of refusal in the fuzzing campaigns (17 of 107 in a
-    300-trial sample), and it affects double precision only.
+    Reading P0 as "the first operand is the minimum, or the second is NaN" does not match
+    NVIDIA's `min.f64`, and neither do 24 variants of that rule (lt/le/gt/ge, NaN test on
+    either side or neither, inverted). The mismatches are on infinities and NaN, which suggests
+    the second predicate output (used with a NaN-handling LOP3) affects the result. Until that
+    is understood the form is refused. It is the most common refusal after the MUFU-based
+    sequences (17 of 107 in a 300-trial fuzz sample), all in double precision.
     """
     cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge",
             "EQU": "equ", "NEU": "neu", "LTU": "ltu", "LEU": "leu", "GTU": "gtu",
@@ -1281,10 +1271,9 @@ def _dsetp(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, set(cmps) | set(combines) | {"MIN", "MAX"})
     if i.mod("MIN", "MAX"):
         raise LiftError(
-            f"{i.key}: the min/max select form needs the meaning of its SECOND predicate "
-            "output, which drives a NaN-quieting path; a search over the obvious candidate "
-            "semantics for the first output did not reproduce NVIDIA's min.f64, so this is "
-            "refused rather than guessed. See the docstring for what was established")
+            f"{i.key}: the min/max form depends on its second predicate output, whose meaning "
+            "is not known; no candidate reading of the first output matched NVIDIA's min.f64. "
+            "Not translated")
     cmp = next((cmps[m] for m in i.mods if m in cmps), None)
     comb = next((combines[m] for m in i.mods if m in combines), None)
     if cmp is None or comb is None:
@@ -1327,9 +1316,9 @@ def _i2f(b: PtxBuilder, i: Instr) -> None:
     for m, sub in (("U16", "u16"), ("S16", "s16"), ("U8", "u8"), ("S8", "s8")):
         if i.mod(m):
             src_t = sub
-    # The rounding mode is load-bearing. ptxas converts a divisor with I2F.U32.RP
-    # (toward +inf) so that the reciprocal estimate errs downward, which is what lets the
-    # algorithm's correction steps, which only ever increment, reach the exact quotient.
+    # The rounding mode matters. ptxas converts a divisor with I2F.U32.RP (toward +inf) so
+    # that the reciprocal estimate is never too large; the correction steps that follow only
+    # ever increment, so they then reach the exact quotient.
     rounding = {"RP": "rp", "RM": "rm", "RZ": "rz"}
     mode = next((rounding[m] for m in i.mods if m in rounding), "rn")
     ops = _drop_trailing_preds(i)
@@ -1830,7 +1819,7 @@ def _reconverge(b: PtxBuilder, i: Instr) -> None:
     warps. PTX has no equivalent: divergence and reconvergence are implicit in its control flow,
     and the consuming compiler (ZLUDA's LLVM AMDGPU backend here) re-derives them from the CFG.
     Dropping them is therefore correct for reducible control flow, which is what ptxas produces
-    from structured CUDA. It would NOT be correct for a kernel whose warp-level algorithm depends
+    from structured CUDA. It would not be correct for a kernel whose warp-level algorithm depends
     on a specific reconvergence point, so the drop is recorded.
     """
     b.notes.append(f"{i.op}: convergence barrier dropped (reconvergence is implicit in PTX)")

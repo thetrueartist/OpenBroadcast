@@ -95,17 +95,12 @@ def _emit_params(b: PtxBuilder, kernel: str, layout: ParamLayout) -> list[str]:
 
 # -- hardware-dependent refinement detection ------------------------------------------------
 
-#: Float *arithmetic* that ptxas emits with a *directed* rounding mode only inside a
-#: correctly-rounded divide / sqrt / reciprocal expansion. Round-to-nearest is the default
-#: everywhere else, so an explicit .RM/.RP/.RZ here is the signature of such a sequence.
+#: Float arithmetic that ptxas only emits with a directed rounding mode (.RM/.RP/.RZ) inside
+#: the correctly-rounded divide, sqrt and reciprocal sequences.
 #:
-#: Deliberately excludes the integer-boundary conversions I2F and F2I. Integer division also
-#: starts from a MUFU.RCP estimate (via I2F.RP), but it then refines with integer arithmetic
-#: and finishes with an exact comparison and conditional correction, so the quotient does not
-#: depend on the estimate's exact bits -- any estimate within tolerance yields the same answer.
-#: Float bracketing has no such exact check: FFMA.RM and FFMA.RP decide the last mantissa bit
-#: from the estimate itself. Integer division's correctness here is also backed by the
-#: differential fuzzer, which validates it against NVIDIA's PTX and the NumPy model.
+#: I2F and F2I are not included. Integer division also starts from a MUFU.RCP estimate, but
+#: it corrects the quotient exactly with integer arithmetic, so the result does not depend on
+#: the estimate's bits. The fuzzer checks integer division against NVIDIA's PTX and NumPy.
 _DIRECTED_FP = {"FFMA", "FADD", "FMUL", "F2F", "DADD", "DFMA", "DMUL"}
 _DIRECTED_MODS = ("RM", "RP", "RZ")
 
@@ -113,11 +108,10 @@ _DIRECTED_MODS = ("RM", "RP", "RZ")
 def _def_use(instr) -> tuple[int | None, list[int]]:
     """(destination register, source registers) for one instruction.
 
-    Operand 0 is the destination for every opcode this matters for. It must NOT also count
-    as a source: otherwise an instruction that merely *writes* a register tainted elsewhere
-    in the kernel looks like it reads one, and the taint spreads backwards through
-    register reuse. That is what made integer division, whose I2F.RP writes the register a
-    later MUFU.RCP happens to reuse, look hardware-dependent.
+    The destination is not counted as a source. Otherwise an instruction that only writes a
+    register would look like it reads it, and taint would spread backwards through register
+    reuse (this wrongly flagged integer division, where I2F.RP writes a register that a later
+    MUFU.RCP reuses).
     """
     ops = list(instr.operands)
     # LOP3, SHFL and VOTE put their predicate output first, with the register destination
@@ -135,25 +129,19 @@ def _def_use(instr) -> tuple[int | None, list[int]]:
 
 
 def hardware_dependent_refinement(kernel: Kernel) -> str:
-    """Detect a bit-exact refinement of a MUFU approximation, which cannot be lifted soundly.
+    """Find a correctly-rounded sequence built on a MUFU estimate, which cannot be lifted.
 
-    MUFU is the hardware's approximation unit. Its PTX counterparts (`rcp.approx.f32` and
-    friends) are *defined* to be approximate, so lifting MUFU to them is the right mapping and
-    the last bits legitimately differ between devices.
+    MUFU maps to PTX `.approx` instructions, which are approximate by definition, so lifting
+    MUFU on its own is fine. But ptxas builds `div.rn.f32`, `sqrt.rn.f32` and `__frcp_rn` by
+    refining a MUFU estimate and then using directed-rounding FFMAs to choose the last bit.
+    That only works for an estimate within NVIDIA's error bound; with another GPU's estimate
+    the result can be wrong, not just rounded differently.
 
-    ptxas also builds the correctly-rounded operations (`div.rn.f32`, `sqrt.rn.f32`,
-    `__frcp_rn`) on top of MUFU, by refining the estimate and then bracketing the result with
-    directed-rounding FFMAs to decide the final mantissa bit. That algorithm is only correct
-    for an estimate whose error is within NVIDIA's documented bound: hand it a different
-    device's approximation and it does not simply round differently, it returns a wrong answer.
+    The check is a register taint analysis: every MUFU destination is tainted, taint spreads to
+    anything computed from a tainted register, and the loop runs to a fixpoint. Branches are
+    ignored, so the analysis can over-report (refusing a kernel) but not under-report.
 
-    So a MUFU result reaching a directed-rounding float instruction makes the whole sequence
-    hardware-dependent. This is a register taint analysis: seed the destinations of every MUFU,
-    propagate through any instruction that reads a tainted register, and iterate to a fixpoint.
-    Branches are ignored, which over-approximates the taint set -- the safe direction, since a
-    false positive refuses a kernel and a false negative would ship unverified numerics.
-
-    Returns a human-readable reason, or "" if the kernel is clear.
+    Returns the reason as text, or "" if the kernel has no such sequence.
     """
 
     tainted: set[int] = set()
@@ -177,34 +165,23 @@ def hardware_dependent_refinement(kernel: Kernel) -> str:
             continue
         if any(r in tainted for r in _def_use(instr)[1]):
             return (f"{instr.key} at 0x{instr.addr:x} rounds a value derived from MUFU with a "
-                    "directed rounding mode. That is ptxas's correctly-rounded divide / sqrt / "
-                    "reciprocal expansion, whose result depends on the exact bit pattern of "
-                    "MUFU's approximation tables -- a property of the hardware that cannot be "
-                    "modelled here. Refusing rather than emitting unverified numerics.")
+                    "directed rounding mode: this is ptxas's correctly-rounded divide, sqrt or "
+                    "reciprocal sequence, whose result depends on the GPU's exact MUFU "
+                    "approximation. Not translated.")
     return ""
 
 
 def hardware_sensitive_ops(kernel: Kernel) -> list[str]:
-    """The MUFU forms in a kernel, whose results are a property of the device.
+    """The MUFU forms in a kernel. Their results depend on the GPU.
 
-    MUFU is the hardware's approximation unit, and `sqrtf` is the case that matters. ptxas
-    implements it as MUFU.RSQ followed by a Newton refinement built from plain
-    round-to-nearest FFMAs -- no directed rounding, so `hardware_dependent_refinement` does
-    not and should not refuse it. But the refinement converges to the correctly-rounded root
-    *from an estimate with NVIDIA's accuracy*, so on another vendor's GPU the answer is right
-    to within a few ulp rather than bit-identical.
+    For example `sqrtf` compiles to MUFU.RSQ plus an ordinary FFMA refinement, so there is
+    nothing for `hardware_dependent_refinement` to refuse, but on a GPU with a different
+    approximation the result can be a few ulp off. The differential test cannot see this,
+    because the interpreter computes both `sqrt.rn.f32` and `rsqrt.approx.f32` exactly.
 
-    That distinction is invisible to this project's own differential test, which runs both
-    NVIDIA's PTX and the lifted PTX in one interpreter where `sqrt.rn.f32` and
-    `rsqrt.approx.f32` are both computed exactly. Agreement there is real evidence that the
-    translation is faithful, but it is NOT evidence that the GPU will return the same bits.
-
-    So the lift proceeds and the kernel is marked. Deciding what that means for a comparison
-    is left to the caller, because the caller knows something better than any analysis here:
-    the output's type. Integer division also starts from MUFU.RCP, yet its quotient is exact,
-    because the refinement ends in an exact integer comparison and correction -- and an
-    integer output is exact whatever estimate it came from. So the corpus compares integer
-    outputs exactly even for a marked kernel, and allows a tolerance only on float outputs.
+    Kernels containing MUFU are marked in the corpus, and the hardware harness compares their
+    float outputs with a tolerance. Integer outputs are still compared exactly: integer division
+    also uses MUFU.RCP but corrects the quotient exactly.
     """
     return sorted({i.key for i in kernel.instrs if i.op == "MUFU"})
 
@@ -234,9 +211,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     try:
         chunks = _emit_params(b, kernel.name, layout)
     except LiftError as e:
-        # Every LiftError must come back as a refusal on the result, not as an exception: a
-        # caller lifting a whole corpus has to be able to record one kernel's refusal and
-        # carry on, which is exactly what export_corpus.py and fuzz.py do.
+        # Report every LiftError on the result rather than raising, so callers that lift many
+        # kernels (export_corpus.py, fuzz.py) can record the refusal and continue.
         res.error = str(e)
         return res
     split = chunks.index("PARAMS_END")
@@ -398,7 +374,7 @@ def main() -> int:
     ap.add_argument("--peephole", action="store_true",
                     help="shrink the PTX with compat/sasslift/peephole.py (about 7%% fewer "
                          "lines; measured to make no difference to ZLUDA's compile time, so "
-                         "it is off by default -- see peephole.py --measure)")
+                         "it is off by default; see peephole.py --measure)")
     a = ap.parse_args()
     tc = Toolchain()
     if a.cu:

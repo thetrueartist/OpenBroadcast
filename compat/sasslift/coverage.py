@@ -5,24 +5,22 @@
     python compat/sasslift/coverage.py --sweep                # re-derive the decodable ISA
     python compat/sasslift/coverage.py --check                # fail if coverage regressed
 
-The matrix is derived, never hand-maintained, so it cannot drift from the implementation:
+Nothing in the matrix is written by hand:
 
-  * the *implemented* column comes from reading `isa.py` with `ast`: the opcodes each handler
-    registers, the modifier set it passes to `_check_mods`, and whether its body is nothing but
-    a `raise LiftError`, which marks a deliberate refusal;
-  * the *exercised* column comes from opcode histograms recorded by real validation runs
-    (`validate.py --json`, `fuzz.py --json`), so an opcode counts as exercised only if a kernel
-    containing it was actually lifted and its outputs compared;
-  * the *reference* column is the Ampere instruction set, from two independent sources that are
-    both cited and neither of which is treated as complete.
+  * implementation details come from reading `isa.py` with `ast`: the opcodes each handler
+    registers, the modifiers it passes to `_check_mods`, and whether its body only raises
+    `LiftError` (a refusal);
+  * exercised counts come from opcode histograms recorded by `validate.py --json` and
+    `fuzz.py --json`, counting only kernels whose outputs were compared and passed;
+  * the reference instruction set comes from the two sources described at REFERENCE_ISA.
 
-Three states are kept deliberately distinct, because conflating them is how a lifter comes to
-look more capable than it is:
+States:
 
-  implemented + exercised   translated, and some kernel's numbers were checked
-  implemented, not exercised  a handler exists but no test reaches it: unproven
-  refused                   recognised and deliberately declined, with a stated reason
-  absent                    no handler; lifting a kernel containing it fails explicitly
+  validated   a handler exists and a test kernel containing the instruction passed
+  alias       uniform-datapath opcode sharing a handler with a validated vector opcode
+  untested    a handler exists but no test kernel produces the instruction
+  refused     the handler rejects the instruction on purpose
+  absent      no handler; a kernel containing it is rejected
 """
 from __future__ import annotations
 
@@ -49,12 +47,10 @@ DATA = HERE / "data"
 #: Instruction Set" (compute capability 8.0, 8.6 and 8.9),
 #: https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html
 #:
-#: Transcribed from that page. The fetch of it was partly summarised rather than verbatim, so
-#: this list is corroborated against a second, independent source that this project controls:
-#: data/sm86_decoded_opcodes.json, produced by sweeping nvdisasm's own decoder (--sweep). Each
-#: source is incomplete on its own -- the sweep cannot reach opcodes whose decode depends on
-#: other fields -- so the matrix reports which source vouches for each mnemonic rather than
-#: presenting either as the whole ISA.
+#: Transcribed from that page, not verbatim throughout, so it is cross-checked against
+#: data/sm86_decoded_opcodes.json, made by sweeping nvdisasm's decoder (--sweep). Neither source
+#: is complete (the sweep misses opcodes that depend on other fields), so the matrix shows which
+#: source lists each mnemonic.
 REFERENCE_ISA: dict[str, list[str]] = {
     "Floating point": [
         "FADD", "FADD32I", "FCHK", "FFMA", "FFMA32I", "FMNMX", "FMUL", "FMUL32I", "FSEL",
@@ -112,7 +108,7 @@ WHY_ABSENT: dict[str, str] = {
     "TXQ": "texture unit, as TEX",
     "SUATOM": "surface memory, as TEX", "SULD": "surface memory, as TEX",
     "SURED": "surface memory, as TEX", "SUST": "surface memory, as TEX",
-    "FCHK": "refused deliberately: see isa.py's FCHK handler",
+    "FCHK": "refused; see the FCHK handler in isa.py",
     "QSPC": "generic-pointer space query; not emitted by any kernel here",
     "CCTL": "cache control; a hint with no observable numerical effect, and no PTX form that "
             "ZLUDA honours",
@@ -135,25 +131,18 @@ WHY_ABSENT: dict[str, str] = {
 }
 
 
-#: Why no test reaches an opcode that *does* have a handler. An entry here is a finding, not a
-#: to-do: each was investigated with independently authored CUDA kernels and the public
-#: toolchain, and ptxas turned out not to emit the instruction for any source that could be
-#: written, or the instruction needs execution semantics the interpreter deliberately refuses
-#: to model. Leaving these as a bare "untested" would imply the work simply has not been done.
+#: Why no test kernel reaches an opcode that has a handler. Each was checked by writing CUDA
+#: kernels meant to produce it and inspecting what ptxas emitted.
 WHY_UNTESTED: dict[str, str] = {
-    "WARPSYNC": "only emitted for a convergence mask that DIFFERS across the warp -- a mask "
-                "that is warp-uniform, even one passed as a kernel argument so it cannot be "
-                "folded, is elided. Validating it therefore needs partial-warp convergence, "
-                "which ptxinterp refuses to model rather than guess at",
-    "HSETP2": "ptxas emits the value form HSET2 for every half2 comparison reachable from CUDA "
-              "C++, the __hb*2 predicate intrinsics and __hisnan2 included; the predicate form "
-              "was not produced by any source tried",
-    "F2IP": "the packing float-to-integer convert; short2 and char4 conversions compile to F2I "
-            "followed by PRMT instead",
-    "S2UR": "ptxas kept every special register in the vector register file in all kernels here; "
-            "the uniform-datapath move was not selected",
-    "YIELD": "a scheduling hint with no numerical effect. __nanosleep compiles to NANOSLEEP, "
-             "and no source tried produced YIELD",
+    "WARPSYNC": "only emitted when the convergence mask differs across the warp; a uniform mask, "
+                "even one passed as a kernel argument, is optimised away. Testing it needs "
+                "partial-warp convergence, which ptxinterp does not model",
+    "HSETP2": "ptxas emits HSET2 instead for every half2 comparison tried, including the __hb*2 "
+              "intrinsics and __hisnan2",
+    "F2IP": "short2 and char4 conversions compile to F2I followed by PRMT instead",
+    "S2UR": "ptxas kept special registers in vector registers in every test kernel",
+    "YIELD": "a scheduling hint with no effect on results; no test source produced it "
+             "(__nanosleep compiles to NANOSLEEP)",
 }
 
 
@@ -257,10 +246,9 @@ def exercised(paths: list[Path]) -> dict[str, int]:
 def sweep_decodable(arch: str = "SM86", bits: int = 12) -> dict[str, list[int]]:
     """Enumerate the mnemonics nvdisasm decodes, by sweeping the primary opcode field.
 
-    This is the independent corroboration of the published instruction table: it asks NVIDIA's
-    own disassembler what it recognises, rather than trusting a transcription. It is a lower
-    bound -- an opcode whose decode depends on other fields will not appear with every other
-    bit zero -- so a mnemonic missing here is not evidence that the architecture lacks it.
+    Used to cross-check the published instruction table against NVIDIA's own disassembler.
+    The result is a lower bound: an opcode whose decoding depends on other fields does not
+    appear when every other bit is zero.
     """
     from toolchain import Toolchain
     nd = Toolchain(fetch_missing=False).nvdisasm
@@ -295,8 +283,8 @@ def build(exercised_paths: list[Path]) -> dict:
     if (DATA / "sm86_decoded_opcodes.json").is_file():
         decoded = json.loads((DATA / "sm86_decoded_opcodes.json").read_text())["mnemonics"]
 
-    # At least one uniform-datapath instruction must have been exercised before alias coverage
-    # can be claimed for the rest: that is what shows uniform operand decoding works at all.
+    # Alias coverage is only claimed once some uniform-datapath instruction has been exercised,
+    # since that is what shows uniform operands are decoded correctly.
     uniform_proof = sorted(k for k in seen if k.startswith("U") and k != "ULDC.64")
     uniform_decoding_proven = bool(uniform_proof)
 
@@ -317,15 +305,11 @@ def build(exercised_paths: list[Path]) -> dict:
             elif hits:
                 state = "validated"
             elif op in aliases and touched(aliases[op]) and uniform_decoding_proven:
-                # A uniform-datapath opcode shares its handler with the vector form, and the
-                # only thing that differs is which register file the operands name -- which the
-                # operand readers handle for both. ptxas decides on its own when to use the
-                # uniform path, and no source-level arrangement reliably forces it: a kernel
-                # whose arithmetic is entirely warp-uniform still came out in vector registers.
-                # So these are reported as alias coverage: the semantics are validated through
-                # the vector form, and uniform operand decoding is validated by the U* forms
-                # that ptxas did emit. That is weaker than direct validation and stronger than
-                # nothing, and conflating it with either would be wrong.
+                # A uniform-datapath opcode shares its handler with the vector opcode; only the
+                # register file differs, and the operand readers handle both. ptxas did not use
+                # the uniform path in any test kernel, even fully warp-uniform ones, so these
+                # are covered through the vector opcode, with uniform operand decoding covered
+                # by the uniform forms that did appear.
                 state = "alias"
             else:
                 state = "untested"
@@ -359,48 +343,34 @@ def render(m: dict) -> str:
     out: list[str] = []
     w = out.append
     w("# SASS-to-PTX instruction coverage\n")
-    w("Generated by `compat/sasslift/coverage.py` -- do not edit by hand. Every column is")
-    w("derived: the implementation facts by reading `isa.py` with `ast`, the exercised counts")
-    w("from opcode histograms recorded by real validation and fuzzing runs, the reference")
-    w("instruction set from the two sources cited below.\n")
+    w("Generated by `compat/sasslift/coverage.py`; do not edit by hand. Implementation details")
+    w("come from reading `isa.py`, exercised counts from opcode histograms recorded by")
+    w("validation and fuzzing runs, and the instruction list from the two sources below.\n")
     w("## Summary\n")
-    w(f"Of {total} Ampere/Ada mnemonics in the reference instruction set:\n")
-    w(f"* **{counts['validated']} validated** -- a handler exists, and a kernel containing the")
-    w("  instruction was lifted and its outputs compared against NVIDIA's own compiler output.")
-    w(f"* **{counts['untested']} implemented but untested** -- a handler exists and no test")
-    w("  reaches it. These are *not* evidence of anything; they are code waiting for a kernel.")
-    w(f"* **{counts['alias']} alias-covered** -- a uniform-datapath opcode sharing its handler")
-    w("  with a validated vector form. ptxas decides on its own when to use the uniform register")
-    w("  file, and no source-level arrangement reliably forces it: a kernel whose arithmetic is")
-    w("  entirely warp-uniform still came out in vector registers. The semantics are validated")
-    w("  through the vector form and uniform operand decoding through the U* forms ptxas did")
-    w(f"  emit ({', '.join('`' + x + '`' for x in m['uniform_proof'])}). Weaker than direct")
-    w("  validation, stronger than nothing.")
-    w(f"* **{counts['refused']} refused** -- recognised and deliberately declined, because the")
-    w("  semantics cannot be established without hardware. The reason is in the handler.")
-    w(f"* **{counts['absent']} absent** -- no handler. Lifting a kernel containing one fails")
-    w("  explicitly with the opcode named; nothing is silently approximated.\n")
-    w("Each `untested` entry carries the reason no test reaches it. Those are findings rather")
-    w("than to-do items: each was investigated with independently authored CUDA kernels and the")
-    w("public toolchain, and either ptxas does not emit the instruction for any source that")
-    w("could be written, or validating it would need execution semantics the interpreter")
-    w("refuses to model rather than guess at.\n")
-    w("`validated` is the only column that carries evidence. The distinction between it and")
-    w("`untested` is the point of this table: an instruction set table showing 'implemented'")
-    w("for both would overstate what has been checked.\n")
-    w("## Reference instruction set: provenance\n")
-    w("Two independent sources, neither treated as complete:\n")
+    w(f"Of the {total} Ampere/Ada mnemonics in the reference list:\n")
+    w(f"* {counts['validated']} validated: a kernel containing the instruction was lifted and its")
+    w("  outputs compared with NVIDIA's compiler output.")
+    w(f"* {counts['alias']} alias: uniform-datapath opcodes that share a handler with a validated")
+    w("  vector opcode. ptxas decides when to use uniform registers and did not do so in any")
+    w("  test kernel, even fully warp-uniform ones. Uniform operand decoding is covered by the")
+    w(f"  uniform forms that did appear ({', '.join('`' + x + '`' for x in m['uniform_proof'])}).")
+    w(f"* {counts['untested']} untested: a handler exists, but no test kernel produces the")
+    w("  instruction. The table gives the reason for each.")
+    w(f"* {counts['refused']} refused: the handler rejects the instruction on purpose and gives")
+    w("  the reason.")
+    w(f"* {counts['absent']} absent: no handler. A kernel containing one is rejected with the")
+    w("  opcode named.\n")
+    w("Only `validated` means the instruction has been checked against NVIDIA's output.\n")
+    w("## Reference instruction set\n")
     w("1. NVIDIA, *CUDA Binary Utilities*, section \"4.2. NVIDIA Ampere GPU and Ada")
-    w("   Instruction Set\" (compute capability 8.0, 8.6, 8.9).")
-    w("   <https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html>. The page was")
-    w("   fetched and transcribed; part of the section came back summarised rather than")
-    w("   verbatim, so it is corroborated by source 2 rather than trusted alone.")
-    w("2. `data/sm86_decoded_opcodes.json` -- this project's own enumeration, produced by")
-    w("   sweeping the primary opcode field over all 4096 values and recording what the pinned")
-    w("   `nvdisasm` prints (`coverage.py --sweep`). It asks NVIDIA's disassembler directly, so")
-    w("   it cannot be a transcription error, but it is a **lower bound**: an opcode whose")
-    w("   decode depends on other instruction fields does not appear with every other bit zero.\n")
-    w("The `dec` column marks mnemonics vouched for by source 2.\n")
+    w("   Instruction Set\" (compute capability 8.0, 8.6, 8.9),")
+    w("   <https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html>. Transcribed from the")
+    w("   page, not verbatim throughout, so it is cross-checked against source 2.")
+    w("2. `data/sm86_decoded_opcodes.json`: every mnemonic the pinned `nvdisasm` prints when the")
+    w("   primary opcode field is swept over all 4096 values (`coverage.py --sweep`). This is a")
+    w("   lower bound, because opcodes that depend on other instruction fields do not decode with")
+    w("   every other bit zero.\n")
+    w("The `dec` column marks mnemonics found by source 2.\n")
     for category, rows in m["rows"].items():
         done = sum(1 for r in rows if r["state"] == "validated")
         w(f"## {category}  ({done}/{len(rows)} validated)\n")
@@ -415,21 +385,18 @@ def render(m: dict) -> str:
               f"{'y' if r['decoded_by_nvdisasm'] else ''} | {detail} |")
         w("")
     if m["extra_implemented"]:
-        w("## Handled, but not listed in the reference categories\n")
-        w("Mostly uniform-datapath spellings and forms nvdisasm prints that the published")
-        w("table groups differently.\n")
+        w("## Handled but not in the reference list\n")
+        w("Mostly uniform-datapath spellings, and forms the published table groups differently.\n")
         w(", ".join(f"`{o}`" for o in m["extra_implemented"]) + "\n")
     if m["extra_decoded"]:
         w("## Decoded by nvdisasm but not in the published table\n")
-        w("Found by the opcode sweep. These are graphics-pipeline and driver-internal")
-        w("instructions that CUDA C++ cannot emit, which is why the published CUDA table")
-        w("omits them.\n")
+        w("Found by the opcode sweep: graphics-pipeline and driver-internal instructions that CUDA")
+        w("C++ does not produce.\n")
         w(", ".join(f"`{o}`" for o in m["extra_decoded"]) + "\n")
     w("## Exercised instruction forms, with modifiers\n")
-    w(f"{len(m['exercised_forms'])} distinct opcode-plus-modifier forms were lifted and")
-    w("checked across the validation suite and the fuzzing campaigns. Modifiers are where the")
-    w("real work is -- `IMAD.HI` and `IMAD.WIDE` are different instructions wearing one name --")
-    w("so this is the more honest measure of coverage than the opcode count above.\n")
+    w(f"{len(m['exercised_forms'])} distinct opcode-and-modifier forms were lifted and checked in")
+    w("validation and fuzzing. Modifiers often change behaviour completely (`IMAD.HI` and")
+    w("`IMAD.WIDE` are different operations), so this is a more useful count than opcodes alone.\n")
     w("```")
     line = ""
     for form in m["exercised_forms"]:

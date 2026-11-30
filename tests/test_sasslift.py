@@ -1040,7 +1040,7 @@ def test_peephole_never_rewrites_a_sass_register_as_if_it_were_a_temporary():
 
 
 def test_peephole_leaves_every_corpus_kernel_bit_identical():
-    """The whole point: 7% smaller PTX must compute exactly the same numbers."""
+    """The peephole pass must not change any corpus kernel's results."""
     import json
     import zipfile
 
@@ -1157,7 +1157,7 @@ def test_translation_is_deterministic():
     "\x00\x01\x02 binary garbage \xff",                   # not text
 ])
 def test_malformed_sass_fails_cleanly(text):
-    """Bad input must raise a known error or refuse, never crash or silently emit PTX.
+    """Bad input must raise a known error or be refused, never crash or produce PTX unnoticed.
 
     The failure mode that matters is the quiet one: a parser that misreads an operand and
     produces PTX that computes something else. Anything this rejects is safe; anything it
@@ -1214,7 +1214,7 @@ def test_a_missing_parameter_layout_is_refused_by_name():
 
 
 def test_an_unhandled_modifier_is_refused_rather_than_ignored():
-    """Dropping a modifier silently is the dangerous failure: .RZ changes the result."""
+    """An unknown modifier must be refused, not ignored: a modifier such as .RZ changes the result."""
     import isa
     import sassir
     from ptxbuild import LiftError
@@ -1243,12 +1243,11 @@ def test_every_pinned_tool_has_a_sha256():
 
 
 def test_corpus_scalars_round_trip_in_their_declared_dtype():
-    """A kernel argument must reach the GPU as the type and value the reference used.
+    """Kernel arguments must reach the GPU with the type and value the reference used.
 
-    The corpus used to store every scalar through float(), and the harness rebuilt anything
-    that was not int32 as float32. A uint32 like 0x9E3779B9 needs 32 significand bits and
-    float32 has 24, so the kernel received a different number than the expected outputs were
-    computed from -- which shows up as a wrong result and looks exactly like a lifter bug.
+    The corpus used to store every scalar as a float, and the harness rebuilt non-int32 values
+    as float32, which cannot hold a uint32 like 0x9E3779B9 exactly. The kernel then saw a
+    different value from the one the expected outputs were computed with.
     """
     import json
     import zipfile
@@ -1459,12 +1458,11 @@ def test_corpus_export_is_byte_reproducible():
 
 
 def test_srz_the_special_zero_register_parses():
-    """SRZ has no underscore, unlike every other special register, and was unparseable.
+    """SRZ, the zero register, has no underscore and was rejected by the parser.
 
-    ptxas uses `CS2R.64 Rd, SRZ` to zero a register pair in double-precision kernels. The
-    parser's SR_<name> pattern rejected it, which made those kernels fail to parse at all --
-    and the fuzzer counted that as a harness error rather than reporting it, so 32 of 4000
-    double-precision trials were silently never tested.
+    ptxas uses `CS2R.64 Rd, SRZ` to zero a register pair in double-precision kernels, so those
+    kernels failed to parse. The fuzzer counted this as a harness error, and 32 of 4000
+    trials were never actually tested.
     """
     import sassir
     sass = """
@@ -1494,13 +1492,12 @@ def test_a_fuzz_harness_error_is_reported_not_just_counted():
 # -- wholly undefined generated programs ----------------------------------------------------
 
 def test_a_wholly_undefined_tree_is_skipped_not_compared():
-    """If every element is undefined there is nothing to compare, and comparing is wrong.
+    """A trial where every element is undefined is skipped instead of compared.
 
-    A subtree that shifts a value which is negative for every input is undefined for signed
-    types before C++20, and the whole tree inherits it. The fuzzer used to discard the mask in
-    that case and compare everything, which reported a faithful lift of a program with no
-    defined behaviour as a mismatch. The seed is searched for rather than pinned, so a change
-    to the generator cannot quietly turn this test into a no-op.
+    Shifting a value that is negative for every input is undefined for signed types before
+    C++20, and the whole tree inherits that. The fuzzer used to compare such trials anyway and
+    report a mismatch. The seed is searched for rather than fixed, so that changes to the
+    generator cannot leave this test with nothing to check.
     """
     import numpy as np
 
@@ -1551,13 +1548,12 @@ def test_the_generator_does_not_left_shift_a_negative_constant():
 
 
 def test_undefined_behaviour_masking_leaves_enough_to_test():
-    """The mask must not be so broad that the integer fuzzing stops proving anything.
+    """Enough elements must remain after undefined ones are masked out.
 
-    Unsigned arithmetic wraps by definition, so every element must stay comparable. Signed
-    arithmetic genuinely loses some: a depth-4 tree with several multiplies will overflow
-    somewhere for many inputs, and those elements have no single correct answer. The floor
-    here is a regression guard -- it was 30% when the input pool drew uniformly from all of
-    int32, which made products overflow almost always.
+    Unsigned arithmetic wraps by definition, so every element stays comparable. For signed
+    arithmetic, a depth-4 tree with several multiplies overflows for many inputs, and those
+    elements are excluded. The floor guards against regressions: the share was 30% when the
+    input pool drew uniformly from all of int32.
     """
     import numpy as np
 
@@ -1602,22 +1598,18 @@ def test_integer_inputs_span_magnitudes():
 
 
 def test_the_set_of_kernels_needing_a_zluda_patch_is_the_documented_one():
-    """Guard against the 'unmodified ZLUDA' claim going stale as kernels are added.
+    """Keep the documented list of kernels that need the ZLUDA patch up to date.
 
-    That claim was made when the corpus held 13 kernels and was true then. Kernels kept being
-    added, and one of them -- warp_sync_clock, using %clock64 -- needs a PTX feature stock
-    ZLUDA references but never defines, so the claim quietly became false. Verifying it
-    properly means building ZLUDA, which takes over half an hour and cannot be a unit test.
-
-    This is the cheap proxy: scan the corpus for the PTX features known to require the patch
-    and assert the set of kernels using them is exactly the documented one. Adding a kernel
-    that needs the patch then fails here, loudly, instead of silently invalidating the docs.
+    The docs say 53 of 54 corpus kernels compile with upstream ZLUDA; `warp_sync_clock` needs
+    `%clock64`, which upstream does not define. Checking this directly requires building
+    ZLUDA, which takes over half an hour. Instead, this scans the corpus for PTX features known
+    to need the patch, so a new kernel that needs it makes this test fail.
     """
     import json
     import zipfile
 
-    #: PTX that a genuinely stock build of upstream ZLUDA (eb89ae3) cannot handle, each
-    #: measured rather than assumed, with the kernels expected to use it.
+    #: PTX that upstream ZLUDA (eb89ae3) cannot handle, measured with a stock build, and the
+    #: kernels expected to use it.
     NEEDS_PATCH = {
         r"%clock64": {"warp_sync_clock"},       # referenced but never defined -> UnknownSymbol
     }
