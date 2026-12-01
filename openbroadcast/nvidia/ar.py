@@ -238,3 +238,52 @@ class MaxineAR:
         for f in self._f.values():
             f.close()
         self._f = {}
+
+
+# -- command line: the harness's runs through OpenBroadcast's binding, for the hardware test -------
+def main(argv: Optional[list] = None) -> int:
+    import argparse
+    import json
+    from .vfx import _read_ppm, _write_pnm
+    ap = argparse.ArgumentParser(description="Run one AR feature on an image through OpenBroadcast's binding.")
+    ap.add_argument("--runtime", required=True)
+    ap.add_argument("--feature", required=True, choices=["FaceBoxDetection", "GazeRedirection"])
+    ap.add_argument("--input", required=True, help="binary PPM")
+    ap.add_argument("--out", required=True, help="JSON (boxes) or PPM (gaze-redirected frame)")
+    ap.add_argument("--frames", type=int, default=5)
+    ap.add_argument("--compare", default="", help="ar_harness's *_outputs.json or *_output.ppm")
+    a = ap.parse_args(argv)
+    rec: dict = {"engine": ENGINE, "feature": a.feature}
+    try:
+        frame = _read_ppm(Path(a.input))
+        ar = MaxineAR(Path(a.runtime))
+        for _ in range(max(1, a.frames)):
+            out = ar.face_boxes(frame) if a.feature == "FaceBoxDetection" else ar.eye_contact(frame)
+        ar.close()
+        if a.feature == "FaceBoxDetection":
+            Path(a.out).write_text(json.dumps({"boxes": [list(b) for b in out]}))
+            rec.update(status="ok", boxes=len(out))
+            if a.compare and Path(a.compare).exists():
+                ref = json.loads(Path(a.compare).read_text()).get("boxes", [])
+                same_n = len(ref) == len(out)
+                diff = max((abs(x - y) for r, o in zip(ref, out) for x, y in zip(r, o)), default=0.0)
+                rec["compare"] = {"reference": a.compare, "same_count": same_n, "max_abs_diff": diff,
+                                  "identical": same_n and diff < 0.01}
+        else:
+            _write_pnm(Path(a.out), out)
+            rec.update(status="ok")
+            if a.compare and Path(a.compare).exists():
+                ref = _read_ppm(Path(a.compare))
+                same = ref.shape == out.shape
+                d = np.abs(ref.astype(np.int16) - out.astype(np.int16)) if same else None
+                rec["compare"] = {"reference": a.compare, "same_shape": same,
+                                  "max_abs_diff": int(d.max()) if d is not None else None,
+                                  "identical": bool(d is not None and not d.any())}
+    except Exception as e:  # noqa: BLE001
+        rec.update(status="failed", error=f"{type(e).__name__}: {e}")
+    print(json.dumps(rec))
+    return 0 if rec["status"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

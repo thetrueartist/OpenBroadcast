@@ -335,6 +335,8 @@ def compare(out_dir: Path, ref_dir: Path) -> dict:
 APP_CHECKS = [("greenscreen_m0", "GreenScreen", ["--mode", "0", "--frames", "5"]),
               ("bgblur", "BackgroundBlur", ["--strength", "0.5", "--frames", "5"]),
               ("denoise_s1", "Denoising", ["--strength", "1", "--frames", "5"])]
+#: AR features OpenBroadcast's binding repeats: (configuration, feature, output kind)
+AR_APP_CHECKS = [("facebox", "FaceBoxDetection", "json"), ("gaze", "GazeRedirection", "ppm")]
 
 
 def report(record: dict) -> str:
@@ -421,6 +423,16 @@ def main() -> int:
             cmd = prefix + [sys.executable, "-m", "openbroadcast.nvidia.vfx", "--runtime", str(rts["vfx"]),
                             "--effect", effect, "--input", str(picture), "--out", str(outputs / f"{name}_app.{ext}"),
                             "--compare", str(outputs / f"{name}_output.{ext}")] + args
+            print(f"  app engine: {name}", flush=True)
+            r = run_one(cmd, dict(env, PYTHONPATH=str(HERE.parent)), root / "logs", f"app_{name}", a.timeout)
+            log_ = (root / "logs" / f"app_{name}.stdout.txt").read_text(encoding="utf-8", errors="replace")
+            rec_ = next((json.loads(ln) for ln in reversed(log_.splitlines()) if ln.startswith("{")), {})
+            record["app_engine"].append({"name": name, "exit_code": r["exit_code"], **rec_})
+        for name, feature, ext in AR_APP_CHECKS:
+            ref = outputs / (f"{name}_outputs.json" if ext == "json" else f"{name}_output.ppm")
+            cmd = prefix + [sys.executable, "-m", "openbroadcast.nvidia.ar", "--runtime", str(rts["ar"]),
+                            "--feature", feature, "--input", str(picture), "--out", str(outputs / f"{name}_app.{ext}"),
+                            "--frames", "5", "--compare", str(ref)]
             print(f"  app engine: {name}", flush=True)
             r = run_one(cmd, dict(env, PYTHONPATH=str(HERE.parent)), root / "logs", f"app_{name}", a.timeout)
             log_ = (root / "logs" / f"app_{name}.stdout.txt").read_text(encoding="utf-8", errors="replace")

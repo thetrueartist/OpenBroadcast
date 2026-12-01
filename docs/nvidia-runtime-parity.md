@@ -101,8 +101,9 @@ low-light enhancement, frame generation), stay OpenBroadcast's; the camera statu
 `engine: nvidia-maxine` while NVIDIA's models are in use. With an AR runtime folder as well
 (`openbroadcast/nvidia/ar.py`), auto frame follows NVIDIA's FaceBoxDetection boxes (the framing and
 smoothing stay OpenBroadcast's) and eye contact is NVIDIA's GazeRedirection output frame; the camera
-status reports `arEngine`. The AR binding is tested against a stand-in library only; the hardware
-test does not yet run it.
+status reports `arEngine`. Like the others, the AR binding is tested against a stand-in library
+here, and part C of the hardware test runs it on the same photo as the AR harness (face boxes and the
+gaze-redirected frame) and compares the results.
 
 The hardware test checks both bindings against NVIDIA's own code path on the same runtime: part B
 runs the audio binding under ZLUDA and compares its output with the NvAFX probe's, and part C runs

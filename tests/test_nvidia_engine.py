@@ -401,3 +401,25 @@ def test_ar_engine_feeds_auto_frame_and_eye_contact(ar_runtime):
     hub.set_maxine_ar(None)
     hub.context(f)
     assert ar._f == {}
+
+
+def test_ar_command_line_compares_with_a_reference(ar_runtime, tmp_path):
+    import json
+    import sys
+    from openbroadcast.nvidia.vfx import _read_ppm, _write_pnm
+    f = _frame(30, 40, 8)
+    src = tmp_path / "in.ppm"
+    _write_pnm(src, f)
+    root = Path(__file__).resolve().parents[1]
+    base = [sys.executable, "-m", "openbroadcast.nvidia.ar", "--runtime", str(ar_runtime), "--input", str(src)]
+    (tmp_path / "ref.json").write_text(json.dumps({"boxes": [[4.0, 3.0, 12.0, 16.0]]}))
+    r = subprocess.run(base + ["--feature", "FaceBoxDetection", "--out", str(tmp_path / "b.json"),
+                               "--compare", str(tmp_path / "ref.json")], capture_output=True, text=True, cwd=root)
+    rec = json.loads(r.stdout.strip().splitlines()[-1])
+    assert rec["status"] == "ok" and rec["compare"]["identical"] is True, r.stdout + r.stderr
+    _write_pnm(tmp_path / "ref.ppm", f[:, :, ::-1].copy())
+    r = subprocess.run(base + ["--feature", "GazeRedirection", "--out", str(tmp_path / "g.ppm"),
+                               "--compare", str(tmp_path / "ref.ppm")], capture_output=True, text=True, cwd=root)
+    rec = json.loads(r.stdout.strip().splitlines()[-1])
+    assert rec["status"] == "ok" and rec["compare"]["identical"] is True, r.stdout + r.stderr
+    np.testing.assert_array_equal(_read_ppm(tmp_path / "g.ppm"), f[:, :, ::-1])
