@@ -7,7 +7,7 @@ It runs, in order, and records everything under --dir:
   1. environment: Python, NumPy, SciPy, 7-Zip, the GPU and driver, HIP_PATH and the HIP SDK
   2. ZLUDA built at the pinned commit with this project's patches 0001 and 0002 (or --zluda)
   3. a self-test of the load-time translator (pinned nvdisasm + a cubin written for this project)
-  4. part A, the translator on the GPU: the 57-kernel corpus through ZLUDA, compared with
+  4. part A, the translator on the GPU: the 61-kernel corpus through ZLUDA, compared with
      expected outputs (compat/sasslift/windows_hw_test.py)
   5. part B, NVIDIA's original pipeline: NVIDIA's Audio Effects 1.6.1.2 runtime and its own
      denoiser_48k model, loaded by NVIDIA's own loader, run through ZLUDA with load-time

@@ -308,6 +308,20 @@ def _copy_source(instr) -> int | None:
     return None
 
 
+def _negating_copy(instr) -> tuple[int, bool] | None:
+    """`FADD Rd, [-]Rs, -RZ`: (Rs, negated). Adding -0 returns its other operand exactly, signed
+    zeros included, so this is a copy (of Rs or of -Rs). Adding +0 is not: it turns -0 into +0."""
+    if instr.op != "FADD" or instr.mods or (instr.pred is not None and not instr.pred.is_true):
+        return None
+    ops = list(instr.operands)
+    if len(ops) != 3 or not all(isinstance(o, Reg) for o in ops):
+        return None
+    src, zero = ops[1], ops[2]
+    if zero.num != RZ_NUM or not zero.neg or zero.absolute or src.absolute or src.num == RZ_NUM:
+        return None
+    return src.num, src.neg
+
+
 def _division_operands(kernel: Kernel, call: int, inputs: list[int], label: str) -> list[int]:
     """Order a division slow path's two input registers as [numerator, denominator].
 
@@ -320,10 +334,14 @@ def _division_operands(kernel: Kernel, call: int, inputs: list[int], label: str)
     if fchk_at is None:
         raise LiftError(f"{label}: no FCHK before the call, so numerator and denominator cannot "
                         "be told apart")
-    regs = [o.num for o in kernel.instrs[fchk_at].operands if isinstance(o, Reg)]
-    if len(regs) != 2:
+    ops = [o for o in kernel.instrs[fchk_at].operands if isinstance(o, Reg)]
+    regs = [o.num for o in ops]
+    if len(ops) != 2 or any(o.absolute for o in ops):
         raise LiftError(f"FCHK form not modelled: {kernel.instrs[fchk_at]}")
-    holds = {regs[0]: "num", regs[1]: "den"}
+    # (role, sign): the register holds sign * the value FCHK checked for that role. FCHK may
+    # check a negated operand (`FCHK P0, -R0, R7` for `-a / b`), which ptxas then materialises
+    # for the call with `FADD R3, -R0, -RZ`, an exact negated copy.
+    holds = {o.num: (role, -1 if o.neg else 1) for o, role in zip(ops, ("num", "den"))}
     for instr in kernel.instrs[fchk_at + 1:call]:
         if instr.op == "BRA":
             continue
@@ -331,10 +349,18 @@ def _division_operands(kernel: Kernel, call: int, inputs: list[int], label: str)
         if dst is None:
             continue
         src = _copy_source(instr)
-        holds[dst] = holds.get(src) if src is not None else None
+        if src is not None:
+            holds[dst] = holds.get(src)
+            continue
+        neg = _negating_copy(instr)
+        if neg is not None and holds.get(neg[0]) is not None:
+            role, sign = holds[neg[0]]
+            holds[dst] = (role, -sign if neg[1] else sign)
+        else:
+            holds[dst] = None
     role = {r: holds.get(r) for r in inputs}
-    num = [r for r, v in role.items() if v == "num"]
-    den = [r for r, v in role.items() if v == "den"]
+    num = [r for r, v in role.items() if v == ("num", 1)]
+    den = [r for r, v in role.items() if v == ("den", 1)]
     if len(num) != 1 or len(den) != 1:
         raise LiftError(f"{label}: cannot trace the FCHK operands {regs} to the routine's inputs "
                         f"{inputs}, so numerator and denominator cannot be told apart")

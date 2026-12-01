@@ -41,7 +41,7 @@ not show that anything will run.
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on an RX 9070 XT |
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; three blockers in ZLUDA found, two fixed, the third is the engine's SASS-only kernels |
-| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 30/30 self-authored kernels bit-exact against NVIDIA's own PTX; 57/57 corpus kernels compile to `gfx1201` with this project's ZLUDA patch |
+| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 31/31 self-authored kernels bit-exact against NVIDIA's own PTX; 61/61 corpus kernels compile to `gfx1201` with this project's ZLUDA patch |
 | 5 | Lifting the denoiser engine's SASS-only kernels | section 5c: all 37 lift, assemble and compile to `gfx1201` code objects. Not executed |
 | 6 | Load-time translation inside ZLUDA | `compat/sasslift/translate_module.py` plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`); tested here with the real translator, not yet inside ZLUDA on a GPU |
 | 7 | One command for the hardware test | `compat/amd_validation.py` (section 7); rehearsed here with `--simulate` |
@@ -356,10 +356,10 @@ Current results, with no GPU involved:
 
 | | |
 |---|---:|
-| hand-written kernels whose lifted PTX gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model | 30 / 30 |
-| corpus kernels that compile to `gfx1201` (RDNA4) code objects with upstream ZLUDA | 53 / 54 (before the corpus grew to 57) |
-| the same with this project's ZLUDA patch | 57 / 57 |
-| Ampere opcodes validated | 70 |
+| hand-written kernels whose lifted PTX gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model | 31 / 31 |
+| corpus kernels that compile to `gfx1201` (RDNA4) code objects with upstream ZLUDA | 53 / 54 (before the corpus grew to 61) |
+| the same with this project's ZLUDA patch | 61 / 61 |
+| Ampere opcodes validated | 71 |
 
 The 54th kernel, `warp_sync_clock`, uses `%clock64`, which upstream ZLUDA does not define. The code
 objects are real (ELF machine `0xe0`, OS/ABI `0x40` AMDHSA, target `amdgcn-amd-amdhsa-unknown-gfx1201`),
@@ -624,11 +624,11 @@ python compat\amd_validation.py --dir C:\maxine
 ```
 
 That is the whole hardware test. It builds ZLUDA at the pinned commit with patches 0001 and 0002,
-self-tests the load-time translator, runs the translator's 57-kernel corpus on the GPU (part A), then
+self-tests the load-time translator, runs the translator's 61-kernel corpus on the GPU (part A), then
 runs the matrix below with the patched ZLUDA and load-time translation switched on (part B), and
 writes `C:\maxine\report.md`, scored against the success criteria, and `C:\maxine\amd_validation.zip`.
 Add `--nvidia-files <folder>` to use NVIDIA installers you already have instead of downloading them.
-`--simulate` rehearses the parts that need no GPU; it was run here and completes, with part A 57/57
+`--simulate` rehearses the parts that need no GPU; it was run here and completes, with part A all correct
 in the interpreter.
 
 Part B on its own is `python compat\setup_amd_test.py --dir C:\maxine --run`:
