@@ -39,12 +39,16 @@ typedef NvCV_Status (*pAlloc)(NvCVImage *, unsigned, unsigned, NvCVImage_PixelFo
 typedef void (*pDealloc)(NvCVImage *);
 typedef NvCV_Status (*pTransfer)(const NvCVImage *, NvCVImage *, float, CUstream, NvCVImage *);
 typedef const char *(*pErrStr)(NvCV_Status);
+typedef NvCV_Status (*pAllocState)(NvVFX_Handle, NvVFX_StateObjectHandle *);
+typedef NvCV_Status (*pDeallocState)(NvVFX_Handle, NvVFX_StateObjectHandle);
+typedef NvCV_Status (*pSetStateArray)(NvVFX_Handle, NvVFX_ParameterSelector, NvVFX_StateObjectHandle *);
 
 static struct {
   pCreate create; pDestroy destroy; pSetString setString; pSetU32 setU32; pSetF32 setF32;
   pSetImage setImage; pSetStream setStream; pLoad load; pRun run; pStreamCreate streamCreate;
   pStreamSync streamSync; pGetVersion getVersion; pAlloc alloc; pDealloc dealloc;
   pTransfer transfer; pErrStr errStr;
+  pAllocState allocState; pDeallocState deallocState; pSetStateArray setStateArray;
 } F;
 
 static double now_ms(void) {
@@ -183,6 +187,9 @@ int main(int argc, char **argv) {
   F.dealloc = (pDealloc)need(cv, "NvCVImage_Dealloc");
   F.transfer = (pTransfer)need(cv, "NvCVImage_Transfer");
   F.errStr = (pErrStr)need(cv, "NvCV_GetErrorStringFromCode");
+  F.allocState = (pAllocState)need(vfx, "NvVFX_AllocateState");
+  F.deallocState = (pDeallocState)need(vfx, "NvVFX_DeallocateState");
+  F.setStateArray = (pSetStateArray)need(vfx, "NvVFX_SetStateObjectHandleArray");
 
   unsigned version = 0;
   F.getVersion(&version);
@@ -202,6 +209,7 @@ int main(int argc, char **argv) {
   memset(&maskGpu, 0, sizeof maskGpu); memset(&dstGpu, 0, sizeof dstGpu);
   memset(&dstCpu, 0, sizeof dstCpu); memset(&tmp, 0, sizeof tmp);
   NvVFX_Handle eff = NULL;
+  NvVFX_StateObjectHandle state[1] = {NULL};
   CUstream stream = NULL;
   char modelDir[MAX_PATH];
   snprintf(modelDir, sizeof modelDir, "%s\\models", rt);
@@ -269,6 +277,12 @@ int main(int argc, char **argv) {
   if (!strcmp(effect, "Denoising") || !strcmp(effect, "BackgroundBlur") || upscale)
     STEP("NvVFX_SetF32(Strength)", F.setF32(eff, NVVFX_STRENGTH, strength));
   STEP("NvVFX_Load", F.load(eff));
+  /* Video noise removal keeps state across frames; the application allocates it after Load
+     and hands the effect an array of state handles, one per stream (as NVIDIA's sample does). */
+  if (!strcmp(effect, "Denoising")) {
+    STEP("NvVFX_AllocateState", F.allocState(eff, &state[0]));
+    STEP("NvVFX_SetStateObjectHandleArray(State)", F.setStateArray(eff, NVVFX_STATE, state));
+  }
   {
     double best = 1e300, total = 0;
     for (unsigned i = 0; i < frames; ++i) {
@@ -289,6 +303,7 @@ int main(int argc, char **argv) {
 
 done:
   printf("{\"step\": \"result\", \"ok\": %s, \"effect\": \"%s\"}\n", g_failed ? "false" : "true", effect);
+  if (eff && state[0]) F.deallocState(eff, state[0]);
   if (eff) F.destroy(eff);
   F.dealloc(&srcCpu); F.dealloc(&srcGpu); F.dealloc(&maskGpu); F.dealloc(&dstGpu);
   F.dealloc(&dstCpu); F.dealloc(&tmp);

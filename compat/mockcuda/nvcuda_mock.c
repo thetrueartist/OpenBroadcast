@@ -136,10 +136,11 @@ CUresult MOCKCALL mock_unimplemented(const char *name) {
 struct cls_entry { void *key, *value; void *dtor; struct cls_entry *next; };
 struct ctx { unsigned magic; CUdevice dev; unsigned flags; unsigned long long id; struct cls_entry *cls; int primary; };
 struct func;
-struct global { char name[256]; void *mem; size_t size; struct global *next; };
+struct global { char name[256]; void *mem; size_t size; int from_image; struct global *next; };
 struct module {
     unsigned magic; int id; char dump[MAX_PATH]; const char *kind; size_t size;
     struct func *funcs; struct global *globals;
+    unsigned char *elf; size_t elf_size;   /* a copy of a plain ELF image, to resolve globals */
 };
 struct func {
     unsigned magic; struct module *mod; char name[512]; int max_dyn_smem; int carveout; struct func *next;
@@ -275,6 +276,10 @@ static struct module *module_new(const char *api, const void *image) {
     if (image) {
         const void *img = image_info(image, &size, &kind);
         dump_bytes(api, m->id, img, size, m->dump);
+        if (!strcmp(kind, "elf") && size) {
+            m->elf = (unsigned char *)malloc(size);
+            if (m->elf) { memcpy(m->elf, img, size); m->elf_size = size; }
+        }
     }
     m->kind = kind;
     m->size = size;
@@ -296,16 +301,68 @@ static struct func *module_func(struct module *m, const char *name) {
     return f;
 }
 
+#define RD16(p) ((unsigned)(p)[0] | (unsigned)(p)[1] << 8)
+#define RD32(p) ((unsigned)RD16(p) | (unsigned)RD16((p) + 2) << 16)
+#define RD64(p) ((unsigned long long)RD32(p) | (unsigned long long)RD32((p) + 4) << 32)
+
+/* A global variable's size and initial bytes, from the ELF symbol table as the driver does.
+ * Returns 1 and fills *size and *init (NULL for zero-filled, NOBITS sections) when the image
+ * defines it, 0 when it does not, -1 when the image cannot be read. */
+static int elf_global(const unsigned char *e, size_t n, const char *name,
+                      size_t *size, const unsigned char **init) {
+    if (n < 64 || memcmp(e, "\x7f" "ELF", 4) || e[4] != 2) return -1;
+    unsigned long long shoff = RD64(e + 0x28);
+    unsigned shentsize = RD16(e + 0x3A), shnum = RD16(e + 0x3C);
+    if (shentsize < 64 || shoff + (unsigned long long)shnum * shentsize > n) return -1;
+    for (unsigned i = 0; i < shnum; ++i) {
+        const unsigned char *sh = e + shoff + (size_t)i * shentsize;
+        if (RD32(sh + 4) != 2) continue;                         /* SHT_SYMTAB */
+        unsigned long long off = RD64(sh + 0x18), sz = RD64(sh + 0x20);
+        unsigned link = RD32(sh + 0x28);
+        if (off + sz > n || link >= shnum) return -1;
+        const unsigned char *strh = e + shoff + (size_t)link * shentsize;
+        unsigned long long stroff = RD64(strh + 0x18), strsz = RD64(strh + 0x20);
+        if (stroff + strsz > n) return -1;
+        for (unsigned long long k = 0; k + 24 <= sz; k += 24) {
+            const unsigned char *sym = e + off + k;
+            unsigned nm = RD32(sym);
+            if (nm >= strsz || strncmp((const char *)e + stroff + nm, name, strsz - nm)) continue;
+            unsigned shndx = RD16(sym + 6);
+            unsigned long long value = RD64(sym + 8), symsize = RD64(sym + 16);
+            if (shndx == 0 || shndx >= shnum) continue;          /* undefined or special */
+            const unsigned char *dsh = e + shoff + (size_t)shndx * shentsize;
+            unsigned dtype = RD32(dsh + 4);
+            unsigned long long doff = RD64(dsh + 0x18), dsz = RD64(dsh + 0x20);
+            *size = (size_t)symsize;
+            *init = NULL;
+            if (dtype != 8) {                                     /* not SHT_NOBITS */
+                if (value + symsize > dsz || doff + dsz > n) return -1;
+                *init = e + doff + value;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* NULL when the module's ELF image does not define `name` (the driver's CUDA_ERROR_NOT_FOUND).
+ * Images the mock cannot read (PTX, fatbinaries) get a zeroed 64 KiB stand-in, as before. */
 static struct global *module_global(struct module *m, const char *name) {
     EnterCriticalSection(&g_lock);
     struct global *g = m->globals;
     while (g && strcmp(g->name, name)) g = g->next;
     LeaveCriticalSection(&g_lock);
     if (!g) {
+        size_t size = 65536;
+        const unsigned char *init = NULL;
+        int found = m->elf ? elf_global(m->elf, m->elf_size, name, &size, &init) : -1;
+        if (found == 0) return NULL;
         g = (struct global *)calloc(1, sizeof *g);
         snprintf(g->name, sizeof g->name, "%s", name);
-        g->size = 65536;
-        g->mem = mem_alloc(g->size, 0);
+        g->size = size;
+        g->mem = mem_alloc(size ? size : 1, 0);
+        if (init && size) memcpy(g->mem, init, size);
+        g->from_image = found == 1;
         EnterCriticalSection(&g_lock);
         g->next = m->globals; m->globals = g;
         LeaveCriticalSection(&g_lock);
@@ -1040,9 +1097,14 @@ MOCKAPI CUresult cuModuleGetFunction(struct func **f, struct module *m, const ch
 MOCKAPI CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, struct module *m, const char *name) {
     if (!m || m->magic != MAGIC_MOD) return CUDA_ERROR_INVALID_HANDLE;
     struct global *g = module_global(m, name);
+    if (!g) {
+        LOG("cuModuleGetGlobal\tmod=%d\t%s\tnot_found", m->id, name);
+        return CUDA_ERROR_NOT_FOUND;
+    }
     if (dptr) *dptr = (CUdeviceptr)(uintptr_t)g->mem;
     if (bytes) *bytes = g->size;
-    LOG("cuModuleGetGlobal\tmod=%d\t%s", m->id, name);
+    LOG("cuModuleGetGlobal\tmod=%d\t%s\tsize=%zu\t%s", m->id, name, g->size,
+        g->from_image ? "from_image" : "stand_in");
     return CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuModuleGetLoadingMode(int *mode) { *mode = 2; return CUDA_SUCCESS; }

@@ -70,6 +70,8 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--prefix", default="", help="Wine prefix to reuse (default: <out>/prefix)")
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--winedebug", default="", help="WINEDEBUG channels for diagnosing a crash, "
+                    "e.g. +loaddll,+seh (written to harness_stderr.txt)")
     a = ap.parse_args(argv)
     out = Path(a.out).resolve()
     run = out / "run"
@@ -87,7 +89,8 @@ def main() -> int:
     (sys32 / "nvapi64.dll").unlink(missing_ok=True)
     if a.nvapi:
         shutil.copy2(a.nvapi, sys32 / "nvapi64.dll")
-    env = wine_env(prefix, {"MOCKCUDA_CC": a.cc, "MOCKCUDA_LOG": "mockcuda.log", "MOCKCUDA_DUMP": "mockcuda_dump"})
+    env = wine_env(prefix, {"MOCKCUDA_CC": a.cc, "MOCKCUDA_LOG": "mockcuda.log", "MOCKCUDA_DUMP": "mockcuda_dump",
+                            **({"WINEDEBUG": a.winedebug} if a.winedebug else {})})
     args = [winpath(Path(a.runtime))] + extra
     try:
         p = subprocess.run([WINE, exe.name] + args, cwd=run, env=env, capture_output=True, text=True,
