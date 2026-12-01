@@ -37,7 +37,7 @@ SAMPLE_ZIP = "https://github.com/NVIDIA-Maxine/Maxine-AFX-SDK/archive/refs/heads
 TRT_INDEX = "https://pypi.nvidia.com/tensorrt-cu12-libs/"
 TRT_WHEEL = "tensorrt_cu12_libs-10.4.0-py2.py3-none-win_amd64.whl"
 ZLUDA_RELEASES = "https://api.github.com/repos/vosen/ZLUDA/releases?per_page=15"
-UA = {"User-Agent": "rtx-broadcast-to-amd-compat-test"}
+UA = {"User-Agent": "openbroadcast-compat-test"}
 
 
 def fetch(url: str, dest: Path) -> Path:

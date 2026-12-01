@@ -47,7 +47,7 @@ VCTK speech sample. Both go through the normal effect pipeline.
 ## Install (Windows)
 
 1. Download `OpenBroadcast-Setup-x.y.z.exe` (or the portable zip) from
-   [Releases](https://github.com/thetrueartist/RTX-Broadcast-To-AMD/releases), or from the latest
+   [Releases](https://github.com/thetrueartist/OpenBroadcast/releases), or from the latest
    Build Windows run under *Actions › Artifacts*. The AI models are bundled.
 2. Virtual microphone: install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free).
    OpenBroadcast sends your processed mic into `CABLE Input`. In Discord/Zoom/Teams/OBS, choose
@@ -67,11 +67,11 @@ VCTK speech sample. Both go through the normal effect pipeline.
 ## Run from source
 
 ```bash
-git clone https://github.com/thetrueartist/RTX-Broadcast-To-AMD
+git clone https://github.com/thetrueartist/OpenBroadcast
 ```
 
 ```bash
-cd RTX-Broadcast-To-AMD
+cd OpenBroadcast
 ```
 
 ```bash
