@@ -681,16 +681,157 @@ struct memcpy2d {
     size_t WidthInBytes, Height;
 };
 
-MOCKAPI CUresult cuMemcpy2D_v2(const struct memcpy2d *c) {
-    if (c->srcArray && c->srcMemoryType == 3) return mock_unimplemented("cuMemcpy2D(array)");
-    if (c->dstArray && c->dstMemoryType == 3) return mock_unimplemented("cuMemcpy2D(array)");
-    const char *s = (const char *)(c->srcMemoryType == 1 ? c->srcHost : P(c->srcDevice));
-    char *d = (char *)(c->dstMemoryType == 1 ? c->dstHost : P(c->dstDevice));
-    for (size_t y = 0; y < c->Height; y++)
-        memmove(d + (c->dstY + y) * c->dstPitch + c->dstXInBytes, s + (c->srcY + y) * c->srcPitch + c->srcXInBytes,
-                c->WidthInBytes);
+/* -- CUDA arrays, textures and surfaces ------------------------------------------------------
+ * The Video Effects runtime samples images through texture objects backed by CUDA arrays. An
+ * array here is host memory laid out row by row (pitch = width * element size); texture and
+ * surface objects are numbered handles that remember their resource. Kernels never run, so
+ * nothing reads through them; what matters is that creation and copies behave and are logged. */
+#define MOCK_ARRAY_MAGIC 0x41524159u  /* "ARAY" */
+struct mock_array {
+    unsigned magic, format, channels, flags;
+    size_t width, height, depth, elem, pitch;
+    char *data;
+};
+struct array_desc { size_t Width, Height; unsigned Format, NumChannels; };
+struct array3d_desc { size_t Width, Height, Depth; unsigned Format, NumChannels, Flags; };
+
+static size_t format_bytes(unsigned f) {
+    switch (f) {
+    case 0x01: case 0x08: return 1;          /* UNSIGNED_INT8, SIGNED_INT8 */
+    case 0x02: case 0x09: case 0x10: return 2; /* UNSIGNED_INT16, SIGNED_INT16, HALF */
+    case 0x03: case 0x0a: case 0x20: return 4; /* UNSIGNED_INT32, SIGNED_INT32, FLOAT */
+    default: return 0;
+    }
+}
+
+static CUresult make_array(void **out, size_t w, size_t h, size_t d, unsigned format, unsigned ch, unsigned flags) {
+    size_t eb = format_bytes(format);
+    if (!out || !eb || !ch || !w) return CUDA_ERROR_INVALID_VALUE;
+    struct mock_array *a = (struct mock_array *)calloc(1, sizeof *a);
+    a->magic = MOCK_ARRAY_MAGIC; a->format = format; a->channels = ch; a->flags = flags;
+    a->width = w; a->height = h ? h : 1; a->depth = d ? d : 1; a->elem = eb * ch; a->pitch = w * a->elem;
+    a->data = (char *)calloc(a->pitch * a->height * a->depth, 1);
+    *out = a;
+    LOG("cuArrayCreate\t%zux%zux%zu\tformat=0x%x\tchannels=%u\tflags=0x%x\t%p", w, h, d, format, ch, flags, (void *)a);
     return CUDA_SUCCESS;
 }
+
+static struct mock_array *A(void *h) {
+    struct mock_array *a = (struct mock_array *)h;
+    return a && a->magic == MOCK_ARRAY_MAGIC ? a : NULL;
+}
+
+MOCKAPI CUresult cuArrayCreate_v2(void **out, const struct array_desc *d) {
+    return d ? make_array(out, d->Width, d->Height, 0, d->Format, d->NumChannels, 0) : CUDA_ERROR_INVALID_VALUE;
+}
+MOCKAPI CUresult cuArray3DCreate_v2(void **out, const struct array3d_desc *d) {
+    return d ? make_array(out, d->Width, d->Height, d->Depth, d->Format, d->NumChannels, d->Flags)
+             : CUDA_ERROR_INVALID_VALUE;
+}
+MOCKAPI CUresult cuArrayDestroy(void *h) {
+    struct mock_array *a = A(h);
+    if (!a) return CUDA_ERROR_INVALID_VALUE;
+    a->magic = 0; free(a->data); free(a);
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuArrayGetDescriptor_v2(struct array_desc *d, void *h) {
+    struct mock_array *a = A(h);
+    if (!a || !d) return CUDA_ERROR_INVALID_VALUE;
+    d->Width = a->width; d->Height = a->height; d->Format = a->format; d->NumChannels = a->channels;
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuArray3DGetDescriptor_v2(struct array3d_desc *d, void *h) {
+    struct mock_array *a = A(h);
+    if (!a || !d) return CUDA_ERROR_INVALID_VALUE;
+    d->Width = a->width; d->Height = a->height; d->Depth = a->depth; d->Format = a->format;
+    d->NumChannels = a->channels; d->Flags = a->flags;
+    return CUDA_SUCCESS;
+}
+
+/* Resolve one side of a copy to (base pointer, pitch). Memory types: 1 host, 2 device, 3 array,
+ * 4 unified (treated as a pointer). */
+static char *side(int type, const void *host, CUdeviceptr dev, void *arr, size_t *pitch) {
+    if (type == 3) {
+        struct mock_array *a = A(arr);
+        if (!a) return NULL;
+        *pitch = a->pitch;
+        return a->data;
+    }
+    return (char *)(type == 1 ? (void *)host : P(dev));
+}
+
+MOCKAPI CUresult cuMemcpy2D_v2(const struct memcpy2d *c) {
+    size_t sp = c->srcPitch, dp = c->dstPitch;
+    const char *s = side(c->srcMemoryType, c->srcHost, c->srcDevice, c->srcArray, &sp);
+    char *d = side(c->dstMemoryType, c->dstHost, c->dstDevice, c->dstArray, &dp);
+    if (!s || !d) return CUDA_ERROR_INVALID_VALUE;
+    for (size_t y = 0; y < c->Height; y++)
+        memmove(d + (c->dstY + y) * dp + c->dstXInBytes, s + (c->srcY + y) * sp + c->srcXInBytes, c->WidthInBytes);
+    return CUDA_SUCCESS;
+}
+
+struct memcpy3d {
+    size_t srcXInBytes, srcY, srcZ, srcLOD; int srcMemoryType; const void *srcHost; CUdeviceptr srcDevice;
+    void *srcArray; void *reserved0; size_t srcPitch, srcHeight;
+    size_t dstXInBytes, dstY, dstZ, dstLOD; int dstMemoryType; void *dstHost; CUdeviceptr dstDevice;
+    void *dstArray; void *reserved1; size_t dstPitch, dstHeight;
+    size_t WidthInBytes, Height, Depth;
+};
+
+MOCKAPI CUresult cuMemcpy3D_v2(const struct memcpy3d *c) {
+    size_t sp = c->srcPitch, dp = c->dstPitch, sh = c->srcHeight, dh = c->dstHeight;
+    const char *s = side(c->srcMemoryType, c->srcHost, c->srcDevice, c->srcArray, &sp);
+    char *d = side(c->dstMemoryType, c->dstHost, c->dstDevice, c->dstArray, &dp);
+    if (!s || !d) return CUDA_ERROR_INVALID_VALUE;
+    if (c->srcMemoryType == 3) sh = A(c->srcArray)->height;
+    if (c->dstMemoryType == 3) dh = A(c->dstArray)->height;
+    for (size_t z = 0; z < (c->Depth ? c->Depth : 1); z++)
+        for (size_t y = 0; y < c->Height; y++)
+            memmove(d + ((c->dstZ + z) * dh + c->dstY + y) * dp + c->dstXInBytes,
+                    s + ((c->srcZ + z) * sh + c->srcY + y) * sp + c->srcXInBytes, c->WidthInBytes);
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuMemcpy3DAsync_v2(const struct memcpy3d *c, CUstream st) { (void)st; return cuMemcpy3D_v2(c); }
+
+MOCKAPI CUresult cuMemcpyHtoA_v2(void *dst, size_t off, const void *src, size_t n) {
+    struct mock_array *a = A(dst);
+    if (!a) return CUDA_ERROR_INVALID_VALUE;
+    memmove(a->data + off, src, n);
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuMemcpyAtoH_v2(void *dst, void *src, size_t off, size_t n) {
+    struct mock_array *a = A(src);
+    if (!a) return CUDA_ERROR_INVALID_VALUE;
+    memmove(dst, a->data + off, n);
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuMemcpyHtoAAsync_v2(void *dst, size_t off, const void *src, size_t n, CUstream st) {
+    (void)st; return cuMemcpyHtoA_v2(dst, off, src, n);
+}
+MOCKAPI CUresult cuMemcpyAtoHAsync_v2(void *dst, void *src, size_t off, size_t n, CUstream st) {
+    (void)st; return cuMemcpyAtoH_v2(dst, src, off, n);
+}
+MOCKAPI CUresult cuMemcpyDtoA_v2(void *dst, size_t off, CUdeviceptr src, size_t n) { return cuMemcpyHtoA_v2(dst, off, P(src), n); }
+MOCKAPI CUresult cuMemcpyAtoD_v2(CUdeviceptr dst, void *src, size_t off, size_t n) { return cuMemcpyAtoH_v2(P(dst), src, off, n); }
+
+/* CUDA_RESOURCE_DESC starts with the resource type: 0 array, 1 mipmapped array, 2 linear,
+ * 3 pitch2D. Texture and surface objects are handles counted from 1. */
+static unsigned long long g_next_object = 1;
+MOCKAPI CUresult cuTexObjectCreate(unsigned long long *obj, const int *res, const void *tex, const void *view) {
+    (void)tex; (void)view;
+    if (!obj || !res) return CUDA_ERROR_INVALID_VALUE;
+    *obj = g_next_object++;
+    LOG("cuTexObjectCreate\t%llu\tresource_type=%d", *obj, res[0]);
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuTexObjectDestroy(unsigned long long obj) { (void)obj; return CUDA_SUCCESS; }
+MOCKAPI CUresult cuSurfObjectCreate(unsigned long long *obj, const int *res) {
+    if (!obj || !res) return CUDA_ERROR_INVALID_VALUE;
+    *obj = g_next_object++;
+    LOG("cuSurfObjectCreate\t%llu\tresource_type=%d", *obj, res[0]);
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuSurfObjectDestroy(unsigned long long obj) { (void)obj; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuMemcpy2DUnaligned_v2(const struct memcpy2d *c) { return cuMemcpy2D_v2(c); }
 MOCKAPI CUresult cuMemcpy2DAsync_v2(const struct memcpy2d *c, CUstream s) { (void)s; return cuMemcpy2D_v2(c); }
 

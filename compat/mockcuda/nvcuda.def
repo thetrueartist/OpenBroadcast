@@ -1,14 +1,14 @@
 LIBRARY nvcuda.dll
 EXPORTS
     cuArray3DCreate=mockstub_cuArray3DCreate
-    cuArray3DCreate_v2=mockstub_cuArray3DCreate_v2
+    cuArray3DCreate_v2
     cuArray3DGetDescriptor=mockstub_cuArray3DGetDescriptor
-    cuArray3DGetDescriptor_v2=mockstub_cuArray3DGetDescriptor_v2
+    cuArray3DGetDescriptor_v2
     cuArrayCreate=mockstub_cuArrayCreate
-    cuArrayCreate_v2=mockstub_cuArrayCreate_v2
-    cuArrayDestroy=mockstub_cuArrayDestroy
+    cuArrayCreate_v2
+    cuArrayDestroy
     cuArrayGetDescriptor=mockstub_cuArrayGetDescriptor
-    cuArrayGetDescriptor_v2=mockstub_cuArrayGetDescriptor_v2
+    cuArrayGetDescriptor_v2
     cuArrayGetMemoryRequirements=mockstub_cuArrayGetMemoryRequirements
     cuArrayGetPlane=mockstub_cuArrayGetPlane
     cuArrayGetSparseProperties=mockstub_cuArrayGetSparseProperties
@@ -408,7 +408,7 @@ EXPORTS
     cuMemcpy2D_v2_ptds=mockstub_cuMemcpy2D_v2_ptds
     cuMemcpy3D=mockstub_cuMemcpy3D
     cuMemcpy3DAsync=mockstub_cuMemcpy3DAsync
-    cuMemcpy3DAsync_v2=mockstub_cuMemcpy3DAsync_v2
+    cuMemcpy3DAsync_v2
     cuMemcpy3DAsync_v2_ptsz=mockstub_cuMemcpy3DAsync_v2_ptsz
     cuMemcpy3DBatchAsync=mockstub_cuMemcpy3DBatchAsync
     cuMemcpy3DBatchAsync_ptsz=mockstub_cuMemcpy3DBatchAsync_ptsz
@@ -418,7 +418,7 @@ EXPORTS
     cuMemcpy3DPeerAsync=mockstub_cuMemcpy3DPeerAsync
     cuMemcpy3DPeerAsync_ptsz=mockstub_cuMemcpy3DPeerAsync_ptsz
     cuMemcpy3DPeer_ptds=mockstub_cuMemcpy3DPeer_ptds
-    cuMemcpy3D_v2=mockstub_cuMemcpy3D_v2
+    cuMemcpy3D_v2
     cuMemcpy3D_v2_ptds=mockstub_cuMemcpy3D_v2_ptds
     cuMemcpyAsync
     cuMemcpyAsync_ptsz=mockstub_cuMemcpyAsync_ptsz
@@ -426,20 +426,20 @@ EXPORTS
     cuMemcpyAtoA_v2=mockstub_cuMemcpyAtoA_v2
     cuMemcpyAtoA_v2_ptds=mockstub_cuMemcpyAtoA_v2_ptds
     cuMemcpyAtoD=mockstub_cuMemcpyAtoD
-    cuMemcpyAtoD_v2=mockstub_cuMemcpyAtoD_v2
+    cuMemcpyAtoD_v2
     cuMemcpyAtoD_v2_ptds=mockstub_cuMemcpyAtoD_v2_ptds
     cuMemcpyAtoH=mockstub_cuMemcpyAtoH
     cuMemcpyAtoHAsync=mockstub_cuMemcpyAtoHAsync
-    cuMemcpyAtoHAsync_v2=mockstub_cuMemcpyAtoHAsync_v2
+    cuMemcpyAtoHAsync_v2
     cuMemcpyAtoHAsync_v2_ptsz=mockstub_cuMemcpyAtoHAsync_v2_ptsz
-    cuMemcpyAtoH_v2=mockstub_cuMemcpyAtoH_v2
+    cuMemcpyAtoH_v2
     cuMemcpyAtoH_v2_ptds=mockstub_cuMemcpyAtoH_v2_ptds
     cuMemcpyBatchAsync=mockstub_cuMemcpyBatchAsync
     cuMemcpyBatchAsync_ptsz=mockstub_cuMemcpyBatchAsync_ptsz
     cuMemcpyBatchAsync_v2=mockstub_cuMemcpyBatchAsync_v2
     cuMemcpyBatchAsync_v2_ptsz=mockstub_cuMemcpyBatchAsync_v2_ptsz
     cuMemcpyDtoA=mockstub_cuMemcpyDtoA
-    cuMemcpyDtoA_v2=mockstub_cuMemcpyDtoA_v2
+    cuMemcpyDtoA_v2
     cuMemcpyDtoA_v2_ptds=mockstub_cuMemcpyDtoA_v2_ptds
     cuMemcpyDtoD=mockstub_cuMemcpyDtoD
     cuMemcpyDtoDAsync=mockstub_cuMemcpyDtoDAsync
@@ -455,9 +455,9 @@ EXPORTS
     cuMemcpyDtoH_v2_ptds=mockstub_cuMemcpyDtoH_v2_ptds
     cuMemcpyHtoA=mockstub_cuMemcpyHtoA
     cuMemcpyHtoAAsync=mockstub_cuMemcpyHtoAAsync
-    cuMemcpyHtoAAsync_v2=mockstub_cuMemcpyHtoAAsync_v2
+    cuMemcpyHtoAAsync_v2
     cuMemcpyHtoAAsync_v2_ptsz=mockstub_cuMemcpyHtoAAsync_v2_ptsz
-    cuMemcpyHtoA_v2=mockstub_cuMemcpyHtoA_v2
+    cuMemcpyHtoA_v2
     cuMemcpyHtoA_v2_ptds=mockstub_cuMemcpyHtoA_v2_ptds
     cuMemcpyHtoD=mockstub_cuMemcpyHtoD
     cuMemcpyHtoDAsync=mockstub_cuMemcpyHtoDAsync
@@ -617,8 +617,8 @@ EXPORTS
     cuStreamWriteValue64_ptsz=mockstub_cuStreamWriteValue64_ptsz
     cuStreamWriteValue64_v2=mockstub_cuStreamWriteValue64_v2
     cuStreamWriteValue64_v2_ptsz=mockstub_cuStreamWriteValue64_v2_ptsz
-    cuSurfObjectCreate=mockstub_cuSurfObjectCreate
-    cuSurfObjectDestroy=mockstub_cuSurfObjectDestroy
+    cuSurfObjectCreate
+    cuSurfObjectDestroy
     cuSurfObjectGetResourceDesc=mockstub_cuSurfObjectGetResourceDesc
     cuSurfRefGetArray=mockstub_cuSurfRefGetArray
     cuSurfRefSetArray=mockstub_cuSurfRefSetArray
@@ -626,8 +626,8 @@ EXPORTS
     cuTensorMapEncodeIm2colWide=mockstub_cuTensorMapEncodeIm2colWide
     cuTensorMapEncodeTiled=mockstub_cuTensorMapEncodeTiled
     cuTensorMapReplaceAddress=mockstub_cuTensorMapReplaceAddress
-    cuTexObjectCreate=mockstub_cuTexObjectCreate
-    cuTexObjectDestroy=mockstub_cuTexObjectDestroy
+    cuTexObjectCreate
+    cuTexObjectDestroy
     cuTexObjectGetResourceDesc=mockstub_cuTexObjectGetResourceDesc
     cuTexObjectGetResourceViewDesc=mockstub_cuTexObjectGetResourceViewDesc
     cuTexObjectGetTextureDesc=mockstub_cuTexObjectGetTextureDesc

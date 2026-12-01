@@ -5,14 +5,9 @@
 #define MOCK_PROC_COUNT 1690
 
 CUresult MOCKCALL mockstub_cuArray3DCreate(void) { return mock_unimplemented("cuArray3DCreate"); }
-CUresult MOCKCALL mockstub_cuArray3DCreate_v2(void) { return mock_unimplemented("cuArray3DCreate_v2"); }
 CUresult MOCKCALL mockstub_cuArray3DGetDescriptor(void) { return mock_unimplemented("cuArray3DGetDescriptor"); }
-CUresult MOCKCALL mockstub_cuArray3DGetDescriptor_v2(void) { return mock_unimplemented("cuArray3DGetDescriptor_v2"); }
 CUresult MOCKCALL mockstub_cuArrayCreate(void) { return mock_unimplemented("cuArrayCreate"); }
-CUresult MOCKCALL mockstub_cuArrayCreate_v2(void) { return mock_unimplemented("cuArrayCreate_v2"); }
-CUresult MOCKCALL mockstub_cuArrayDestroy(void) { return mock_unimplemented("cuArrayDestroy"); }
 CUresult MOCKCALL mockstub_cuArrayGetDescriptor(void) { return mock_unimplemented("cuArrayGetDescriptor"); }
-CUresult MOCKCALL mockstub_cuArrayGetDescriptor_v2(void) { return mock_unimplemented("cuArrayGetDescriptor_v2"); }
 CUresult MOCKCALL mockstub_cuArrayGetMemoryRequirements(void) { return mock_unimplemented("cuArrayGetMemoryRequirements"); }
 CUresult MOCKCALL mockstub_cuArrayGetPlane(void) { return mock_unimplemented("cuArrayGetPlane"); }
 CUresult MOCKCALL mockstub_cuArrayGetSparseProperties(void) { return mock_unimplemented("cuArrayGetSparseProperties"); }
@@ -284,7 +279,6 @@ CUresult MOCKCALL mockstub_cuMemcpy2DUnaligned_v2_ptds(void) { return mock_unimp
 CUresult MOCKCALL mockstub_cuMemcpy2D_v2_ptds(void) { return mock_unimplemented("cuMemcpy2D_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpy3D(void) { return mock_unimplemented("cuMemcpy3D"); }
 CUresult MOCKCALL mockstub_cuMemcpy3DAsync(void) { return mock_unimplemented("cuMemcpy3DAsync"); }
-CUresult MOCKCALL mockstub_cuMemcpy3DAsync_v2(void) { return mock_unimplemented("cuMemcpy3DAsync_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpy3DAsync_v2_ptsz(void) { return mock_unimplemented("cuMemcpy3DAsync_v2_ptsz"); }
 CUresult MOCKCALL mockstub_cuMemcpy3DBatchAsync(void) { return mock_unimplemented("cuMemcpy3DBatchAsync"); }
 CUresult MOCKCALL mockstub_cuMemcpy3DBatchAsync_ptsz(void) { return mock_unimplemented("cuMemcpy3DBatchAsync_ptsz"); }
@@ -294,27 +288,22 @@ CUresult MOCKCALL mockstub_cuMemcpy3DPeer(void) { return mock_unimplemented("cuM
 CUresult MOCKCALL mockstub_cuMemcpy3DPeerAsync(void) { return mock_unimplemented("cuMemcpy3DPeerAsync"); }
 CUresult MOCKCALL mockstub_cuMemcpy3DPeerAsync_ptsz(void) { return mock_unimplemented("cuMemcpy3DPeerAsync_ptsz"); }
 CUresult MOCKCALL mockstub_cuMemcpy3DPeer_ptds(void) { return mock_unimplemented("cuMemcpy3DPeer_ptds"); }
-CUresult MOCKCALL mockstub_cuMemcpy3D_v2(void) { return mock_unimplemented("cuMemcpy3D_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpy3D_v2_ptds(void) { return mock_unimplemented("cuMemcpy3D_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpyAsync_ptsz(void) { return mock_unimplemented("cuMemcpyAsync_ptsz"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoA(void) { return mock_unimplemented("cuMemcpyAtoA"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoA_v2(void) { return mock_unimplemented("cuMemcpyAtoA_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoA_v2_ptds(void) { return mock_unimplemented("cuMemcpyAtoA_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoD(void) { return mock_unimplemented("cuMemcpyAtoD"); }
-CUresult MOCKCALL mockstub_cuMemcpyAtoD_v2(void) { return mock_unimplemented("cuMemcpyAtoD_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoD_v2_ptds(void) { return mock_unimplemented("cuMemcpyAtoD_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoH(void) { return mock_unimplemented("cuMemcpyAtoH"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoHAsync(void) { return mock_unimplemented("cuMemcpyAtoHAsync"); }
-CUresult MOCKCALL mockstub_cuMemcpyAtoHAsync_v2(void) { return mock_unimplemented("cuMemcpyAtoHAsync_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoHAsync_v2_ptsz(void) { return mock_unimplemented("cuMemcpyAtoHAsync_v2_ptsz"); }
-CUresult MOCKCALL mockstub_cuMemcpyAtoH_v2(void) { return mock_unimplemented("cuMemcpyAtoH_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyAtoH_v2_ptds(void) { return mock_unimplemented("cuMemcpyAtoH_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpyBatchAsync(void) { return mock_unimplemented("cuMemcpyBatchAsync"); }
 CUresult MOCKCALL mockstub_cuMemcpyBatchAsync_ptsz(void) { return mock_unimplemented("cuMemcpyBatchAsync_ptsz"); }
 CUresult MOCKCALL mockstub_cuMemcpyBatchAsync_v2(void) { return mock_unimplemented("cuMemcpyBatchAsync_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyBatchAsync_v2_ptsz(void) { return mock_unimplemented("cuMemcpyBatchAsync_v2_ptsz"); }
 CUresult MOCKCALL mockstub_cuMemcpyDtoA(void) { return mock_unimplemented("cuMemcpyDtoA"); }
-CUresult MOCKCALL mockstub_cuMemcpyDtoA_v2(void) { return mock_unimplemented("cuMemcpyDtoA_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyDtoA_v2_ptds(void) { return mock_unimplemented("cuMemcpyDtoA_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpyDtoD(void) { return mock_unimplemented("cuMemcpyDtoD"); }
 CUresult MOCKCALL mockstub_cuMemcpyDtoDAsync(void) { return mock_unimplemented("cuMemcpyDtoDAsync"); }
@@ -326,9 +315,7 @@ CUresult MOCKCALL mockstub_cuMemcpyDtoHAsync_v2_ptsz(void) { return mock_unimple
 CUresult MOCKCALL mockstub_cuMemcpyDtoH_v2_ptds(void) { return mock_unimplemented("cuMemcpyDtoH_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpyHtoA(void) { return mock_unimplemented("cuMemcpyHtoA"); }
 CUresult MOCKCALL mockstub_cuMemcpyHtoAAsync(void) { return mock_unimplemented("cuMemcpyHtoAAsync"); }
-CUresult MOCKCALL mockstub_cuMemcpyHtoAAsync_v2(void) { return mock_unimplemented("cuMemcpyHtoAAsync_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyHtoAAsync_v2_ptsz(void) { return mock_unimplemented("cuMemcpyHtoAAsync_v2_ptsz"); }
-CUresult MOCKCALL mockstub_cuMemcpyHtoA_v2(void) { return mock_unimplemented("cuMemcpyHtoA_v2"); }
 CUresult MOCKCALL mockstub_cuMemcpyHtoA_v2_ptds(void) { return mock_unimplemented("cuMemcpyHtoA_v2_ptds"); }
 CUresult MOCKCALL mockstub_cuMemcpyHtoD(void) { return mock_unimplemented("cuMemcpyHtoD"); }
 CUresult MOCKCALL mockstub_cuMemcpyHtoDAsync(void) { return mock_unimplemented("cuMemcpyHtoDAsync"); }
@@ -435,8 +422,6 @@ CUresult MOCKCALL mockstub_cuStreamWriteValue64(void) { return mock_unimplemente
 CUresult MOCKCALL mockstub_cuStreamWriteValue64_ptsz(void) { return mock_unimplemented("cuStreamWriteValue64_ptsz"); }
 CUresult MOCKCALL mockstub_cuStreamWriteValue64_v2(void) { return mock_unimplemented("cuStreamWriteValue64_v2"); }
 CUresult MOCKCALL mockstub_cuStreamWriteValue64_v2_ptsz(void) { return mock_unimplemented("cuStreamWriteValue64_v2_ptsz"); }
-CUresult MOCKCALL mockstub_cuSurfObjectCreate(void) { return mock_unimplemented("cuSurfObjectCreate"); }
-CUresult MOCKCALL mockstub_cuSurfObjectDestroy(void) { return mock_unimplemented("cuSurfObjectDestroy"); }
 CUresult MOCKCALL mockstub_cuSurfObjectGetResourceDesc(void) { return mock_unimplemented("cuSurfObjectGetResourceDesc"); }
 CUresult MOCKCALL mockstub_cuSurfRefGetArray(void) { return mock_unimplemented("cuSurfRefGetArray"); }
 CUresult MOCKCALL mockstub_cuSurfRefSetArray(void) { return mock_unimplemented("cuSurfRefSetArray"); }
@@ -444,8 +429,6 @@ CUresult MOCKCALL mockstub_cuTensorMapEncodeIm2col(void) { return mock_unimpleme
 CUresult MOCKCALL mockstub_cuTensorMapEncodeIm2colWide(void) { return mock_unimplemented("cuTensorMapEncodeIm2colWide"); }
 CUresult MOCKCALL mockstub_cuTensorMapEncodeTiled(void) { return mock_unimplemented("cuTensorMapEncodeTiled"); }
 CUresult MOCKCALL mockstub_cuTensorMapReplaceAddress(void) { return mock_unimplemented("cuTensorMapReplaceAddress"); }
-CUresult MOCKCALL mockstub_cuTexObjectCreate(void) { return mock_unimplemented("cuTexObjectCreate"); }
-CUresult MOCKCALL mockstub_cuTexObjectDestroy(void) { return mock_unimplemented("cuTexObjectDestroy"); }
 CUresult MOCKCALL mockstub_cuTexObjectGetResourceDesc(void) { return mock_unimplemented("cuTexObjectGetResourceDesc"); }
 CUresult MOCKCALL mockstub_cuTexObjectGetResourceViewDesc(void) { return mock_unimplemented("cuTexObjectGetResourceViewDesc"); }
 CUresult MOCKCALL mockstub_cuTexObjectGetTextureDesc(void) { return mock_unimplemented("cuTexObjectGetTextureDesc"); }
@@ -489,6 +472,11 @@ CUresult MOCKCALL mockstub_cuVDPAUGetDevice(void) { return mock_unimplemented("c
 CUresult MOCKCALL mockstub_cuWaitExternalSemaphoresAsync(void) { return mock_unimplemented("cuWaitExternalSemaphoresAsync"); }
 CUresult MOCKCALL mockstub_cuWaitExternalSemaphoresAsync_ptsz(void) { return mock_unimplemented("cuWaitExternalSemaphoresAsync_ptsz"); }
 
+/* implemented: cuArray3DCreate_v2 */
+/* implemented: cuArray3DGetDescriptor_v2 */
+/* implemented: cuArrayCreate_v2 */
+/* implemented: cuArrayDestroy */
+/* implemented: cuArrayGetDescriptor_v2 */
 /* implemented: cuCtxCreate_v2 */
 /* implemented: cuCtxCreate_v3 */
 /* implemented: cuCtxCreate_v4 */
@@ -617,11 +605,19 @@ CUresult MOCKCALL mockstub_cuWaitExternalSemaphoresAsync_ptsz(void) { return moc
 /* implemented: cuMemcpy2DAsync_v2 */
 /* implemented: cuMemcpy2DUnaligned_v2 */
 /* implemented: cuMemcpy2D_v2 */
+/* implemented: cuMemcpy3DAsync_v2 */
+/* implemented: cuMemcpy3D_v2 */
 /* implemented: cuMemcpyAsync */
+/* implemented: cuMemcpyAtoD_v2 */
+/* implemented: cuMemcpyAtoHAsync_v2 */
+/* implemented: cuMemcpyAtoH_v2 */
+/* implemented: cuMemcpyDtoA_v2 */
 /* implemented: cuMemcpyDtoDAsync_v2 */
 /* implemented: cuMemcpyDtoD_v2 */
 /* implemented: cuMemcpyDtoHAsync_v2 */
 /* implemented: cuMemcpyDtoH_v2 */
+/* implemented: cuMemcpyHtoAAsync_v2 */
+/* implemented: cuMemcpyHtoA_v2 */
 /* implemented: cuMemcpyHtoDAsync_v2 */
 /* implemented: cuMemcpyHtoD_v2 */
 /* implemented: cuMemcpyPeer */
@@ -675,18 +671,22 @@ CUresult MOCKCALL mockstub_cuWaitExternalSemaphoresAsync_ptsz(void) { return moc
 /* implemented: cuStreamSetAttribute */
 /* implemented: cuStreamSynchronize */
 /* implemented: cuStreamWaitEvent */
+/* implemented: cuSurfObjectCreate */
+/* implemented: cuSurfObjectDestroy */
+/* implemented: cuTexObjectCreate */
+/* implemented: cuTexObjectDestroy */
 /* implemented: cuThreadExchangeStreamCaptureMode */
 
 static const struct mock_symbol MOCK_SYMBOLS[] = {
     {"cuArray3DCreate", (void *)mockstub_cuArray3DCreate, 0},
-    {"cuArray3DCreate_v2", (void *)mockstub_cuArray3DCreate_v2, 0},
+    {"cuArray3DCreate_v2", (void *)cuArray3DCreate_v2, 1},
     {"cuArray3DGetDescriptor", (void *)mockstub_cuArray3DGetDescriptor, 0},
-    {"cuArray3DGetDescriptor_v2", (void *)mockstub_cuArray3DGetDescriptor_v2, 0},
+    {"cuArray3DGetDescriptor_v2", (void *)cuArray3DGetDescriptor_v2, 1},
     {"cuArrayCreate", (void *)mockstub_cuArrayCreate, 0},
-    {"cuArrayCreate_v2", (void *)mockstub_cuArrayCreate_v2, 0},
-    {"cuArrayDestroy", (void *)mockstub_cuArrayDestroy, 0},
+    {"cuArrayCreate_v2", (void *)cuArrayCreate_v2, 1},
+    {"cuArrayDestroy", (void *)cuArrayDestroy, 1},
     {"cuArrayGetDescriptor", (void *)mockstub_cuArrayGetDescriptor, 0},
-    {"cuArrayGetDescriptor_v2", (void *)mockstub_cuArrayGetDescriptor_v2, 0},
+    {"cuArrayGetDescriptor_v2", (void *)cuArrayGetDescriptor_v2, 1},
     {"cuArrayGetMemoryRequirements", (void *)mockstub_cuArrayGetMemoryRequirements, 0},
     {"cuArrayGetPlane", (void *)mockstub_cuArrayGetPlane, 0},
     {"cuArrayGetSparseProperties", (void *)mockstub_cuArrayGetSparseProperties, 0},
@@ -1086,7 +1086,7 @@ static const struct mock_symbol MOCK_SYMBOLS[] = {
     {"cuMemcpy2D_v2_ptds", (void *)mockstub_cuMemcpy2D_v2_ptds, 0},
     {"cuMemcpy3D", (void *)mockstub_cuMemcpy3D, 0},
     {"cuMemcpy3DAsync", (void *)mockstub_cuMemcpy3DAsync, 0},
-    {"cuMemcpy3DAsync_v2", (void *)mockstub_cuMemcpy3DAsync_v2, 0},
+    {"cuMemcpy3DAsync_v2", (void *)cuMemcpy3DAsync_v2, 1},
     {"cuMemcpy3DAsync_v2_ptsz", (void *)mockstub_cuMemcpy3DAsync_v2_ptsz, 0},
     {"cuMemcpy3DBatchAsync", (void *)mockstub_cuMemcpy3DBatchAsync, 0},
     {"cuMemcpy3DBatchAsync_ptsz", (void *)mockstub_cuMemcpy3DBatchAsync_ptsz, 0},
@@ -1096,7 +1096,7 @@ static const struct mock_symbol MOCK_SYMBOLS[] = {
     {"cuMemcpy3DPeerAsync", (void *)mockstub_cuMemcpy3DPeerAsync, 0},
     {"cuMemcpy3DPeerAsync_ptsz", (void *)mockstub_cuMemcpy3DPeerAsync_ptsz, 0},
     {"cuMemcpy3DPeer_ptds", (void *)mockstub_cuMemcpy3DPeer_ptds, 0},
-    {"cuMemcpy3D_v2", (void *)mockstub_cuMemcpy3D_v2, 0},
+    {"cuMemcpy3D_v2", (void *)cuMemcpy3D_v2, 1},
     {"cuMemcpy3D_v2_ptds", (void *)mockstub_cuMemcpy3D_v2_ptds, 0},
     {"cuMemcpyAsync", (void *)cuMemcpyAsync, 1},
     {"cuMemcpyAsync_ptsz", (void *)mockstub_cuMemcpyAsync_ptsz, 0},
@@ -1104,20 +1104,20 @@ static const struct mock_symbol MOCK_SYMBOLS[] = {
     {"cuMemcpyAtoA_v2", (void *)mockstub_cuMemcpyAtoA_v2, 0},
     {"cuMemcpyAtoA_v2_ptds", (void *)mockstub_cuMemcpyAtoA_v2_ptds, 0},
     {"cuMemcpyAtoD", (void *)mockstub_cuMemcpyAtoD, 0},
-    {"cuMemcpyAtoD_v2", (void *)mockstub_cuMemcpyAtoD_v2, 0},
+    {"cuMemcpyAtoD_v2", (void *)cuMemcpyAtoD_v2, 1},
     {"cuMemcpyAtoD_v2_ptds", (void *)mockstub_cuMemcpyAtoD_v2_ptds, 0},
     {"cuMemcpyAtoH", (void *)mockstub_cuMemcpyAtoH, 0},
     {"cuMemcpyAtoHAsync", (void *)mockstub_cuMemcpyAtoHAsync, 0},
-    {"cuMemcpyAtoHAsync_v2", (void *)mockstub_cuMemcpyAtoHAsync_v2, 0},
+    {"cuMemcpyAtoHAsync_v2", (void *)cuMemcpyAtoHAsync_v2, 1},
     {"cuMemcpyAtoHAsync_v2_ptsz", (void *)mockstub_cuMemcpyAtoHAsync_v2_ptsz, 0},
-    {"cuMemcpyAtoH_v2", (void *)mockstub_cuMemcpyAtoH_v2, 0},
+    {"cuMemcpyAtoH_v2", (void *)cuMemcpyAtoH_v2, 1},
     {"cuMemcpyAtoH_v2_ptds", (void *)mockstub_cuMemcpyAtoH_v2_ptds, 0},
     {"cuMemcpyBatchAsync", (void *)mockstub_cuMemcpyBatchAsync, 0},
     {"cuMemcpyBatchAsync_ptsz", (void *)mockstub_cuMemcpyBatchAsync_ptsz, 0},
     {"cuMemcpyBatchAsync_v2", (void *)mockstub_cuMemcpyBatchAsync_v2, 0},
     {"cuMemcpyBatchAsync_v2_ptsz", (void *)mockstub_cuMemcpyBatchAsync_v2_ptsz, 0},
     {"cuMemcpyDtoA", (void *)mockstub_cuMemcpyDtoA, 0},
-    {"cuMemcpyDtoA_v2", (void *)mockstub_cuMemcpyDtoA_v2, 0},
+    {"cuMemcpyDtoA_v2", (void *)cuMemcpyDtoA_v2, 1},
     {"cuMemcpyDtoA_v2_ptds", (void *)mockstub_cuMemcpyDtoA_v2_ptds, 0},
     {"cuMemcpyDtoD", (void *)mockstub_cuMemcpyDtoD, 0},
     {"cuMemcpyDtoDAsync", (void *)mockstub_cuMemcpyDtoDAsync, 0},
@@ -1133,9 +1133,9 @@ static const struct mock_symbol MOCK_SYMBOLS[] = {
     {"cuMemcpyDtoH_v2_ptds", (void *)mockstub_cuMemcpyDtoH_v2_ptds, 0},
     {"cuMemcpyHtoA", (void *)mockstub_cuMemcpyHtoA, 0},
     {"cuMemcpyHtoAAsync", (void *)mockstub_cuMemcpyHtoAAsync, 0},
-    {"cuMemcpyHtoAAsync_v2", (void *)mockstub_cuMemcpyHtoAAsync_v2, 0},
+    {"cuMemcpyHtoAAsync_v2", (void *)cuMemcpyHtoAAsync_v2, 1},
     {"cuMemcpyHtoAAsync_v2_ptsz", (void *)mockstub_cuMemcpyHtoAAsync_v2_ptsz, 0},
-    {"cuMemcpyHtoA_v2", (void *)mockstub_cuMemcpyHtoA_v2, 0},
+    {"cuMemcpyHtoA_v2", (void *)cuMemcpyHtoA_v2, 1},
     {"cuMemcpyHtoA_v2_ptds", (void *)mockstub_cuMemcpyHtoA_v2_ptds, 0},
     {"cuMemcpyHtoD", (void *)mockstub_cuMemcpyHtoD, 0},
     {"cuMemcpyHtoDAsync", (void *)mockstub_cuMemcpyHtoDAsync, 0},
@@ -1295,8 +1295,8 @@ static const struct mock_symbol MOCK_SYMBOLS[] = {
     {"cuStreamWriteValue64_ptsz", (void *)mockstub_cuStreamWriteValue64_ptsz, 0},
     {"cuStreamWriteValue64_v2", (void *)mockstub_cuStreamWriteValue64_v2, 0},
     {"cuStreamWriteValue64_v2_ptsz", (void *)mockstub_cuStreamWriteValue64_v2_ptsz, 0},
-    {"cuSurfObjectCreate", (void *)mockstub_cuSurfObjectCreate, 0},
-    {"cuSurfObjectDestroy", (void *)mockstub_cuSurfObjectDestroy, 0},
+    {"cuSurfObjectCreate", (void *)cuSurfObjectCreate, 1},
+    {"cuSurfObjectDestroy", (void *)cuSurfObjectDestroy, 1},
     {"cuSurfObjectGetResourceDesc", (void *)mockstub_cuSurfObjectGetResourceDesc, 0},
     {"cuSurfRefGetArray", (void *)mockstub_cuSurfRefGetArray, 0},
     {"cuSurfRefSetArray", (void *)mockstub_cuSurfRefSetArray, 0},
@@ -1304,8 +1304,8 @@ static const struct mock_symbol MOCK_SYMBOLS[] = {
     {"cuTensorMapEncodeIm2colWide", (void *)mockstub_cuTensorMapEncodeIm2colWide, 0},
     {"cuTensorMapEncodeTiled", (void *)mockstub_cuTensorMapEncodeTiled, 0},
     {"cuTensorMapReplaceAddress", (void *)mockstub_cuTensorMapReplaceAddress, 0},
-    {"cuTexObjectCreate", (void *)mockstub_cuTexObjectCreate, 0},
-    {"cuTexObjectDestroy", (void *)mockstub_cuTexObjectDestroy, 0},
+    {"cuTexObjectCreate", (void *)cuTexObjectCreate, 1},
+    {"cuTexObjectDestroy", (void *)cuTexObjectDestroy, 1},
     {"cuTexObjectGetResourceDesc", (void *)mockstub_cuTexObjectGetResourceDesc, 0},
     {"cuTexObjectGetResourceViewDesc", (void *)mockstub_cuTexObjectGetResourceViewDesc, 0},
     {"cuTexObjectGetTextureDesc", (void *)mockstub_cuTexObjectGetTextureDesc, 0},

@@ -1,0 +1,296 @@
+/* Drive one NVIDIA Video Effects (VFX SDK 0.7.x) effect through its public C API and report
+ * every step. Written for this project against NVIDIA's MIT-licensed headers; it links nothing
+ * from NVIDIA at build time and loads NVVideoEffects.dll and NVCVImage.dll from a runtime folder
+ * the user installed.
+ *
+ *   vfx_harness.exe <runtime dir> <effect> [--mode N] [--strength F] [--width W] [--height H]
+ *                   [--scale S] [--frames N] [--input image.ppm] [--save out_prefix]
+ *
+ * effect: GreenScreen | BackgroundBlur | Denoising | SuperRes | ArtifactReduction | Upscale
+ *
+ * Output: one JSON object per line on stdout, {"step": ..., "status": ..., ...}, ending with
+ * {"step": "result", ...}. Image formats and parameters follow NVIDIA's own sample apps.
+ * Under the mock CUDA driver kernels are not executed, so output statistics mean nothing there;
+ * on a GPU (or through ZLUDA) they describe the real result.
+ */
+#include <windows.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nvCVImage.h"
+#include "nvVideoEffects.h"
+
+typedef NvCV_Status (*pCreate)(NvVFX_EffectSelector, NvVFX_Handle *);
+typedef void (*pDestroy)(NvVFX_Handle);
+typedef NvCV_Status (*pSetString)(NvVFX_Handle, NvVFX_ParameterSelector, const char *);
+typedef NvCV_Status (*pSetU32)(NvVFX_Handle, NvVFX_ParameterSelector, unsigned);
+typedef NvCV_Status (*pSetF32)(NvVFX_Handle, NvVFX_ParameterSelector, float);
+typedef NvCV_Status (*pSetImage)(NvVFX_Handle, NvVFX_ParameterSelector, NvCVImage *);
+typedef NvCV_Status (*pSetStream)(NvVFX_Handle, NvVFX_ParameterSelector, CUstream);
+typedef NvCV_Status (*pLoad)(NvVFX_Handle);
+typedef NvCV_Status (*pRun)(NvVFX_Handle, int);
+typedef NvCV_Status (*pStreamCreate)(CUstream *);
+typedef NvCV_Status (*pStreamSync)(CUstream);
+typedef NvCV_Status (*pGetVersion)(unsigned *);
+typedef NvCV_Status (*pAlloc)(NvCVImage *, unsigned, unsigned, NvCVImage_PixelFormat,
+                              NvCVImage_ComponentType, unsigned, unsigned, unsigned);
+typedef void (*pDealloc)(NvCVImage *);
+typedef NvCV_Status (*pTransfer)(const NvCVImage *, NvCVImage *, float, CUstream, NvCVImage *);
+typedef const char *(*pErrStr)(NvCV_Status);
+
+static struct {
+  pCreate create; pDestroy destroy; pSetString setString; pSetU32 setU32; pSetF32 setF32;
+  pSetImage setImage; pSetStream setStream; pLoad load; pRun run; pStreamCreate streamCreate;
+  pStreamSync streamSync; pGetVersion getVersion; pAlloc alloc; pDealloc dealloc;
+  pTransfer transfer; pErrStr errStr;
+} F;
+
+static double now_ms(void) {
+  LARGE_INTEGER f, c;
+  QueryPerformanceFrequency(&f);
+  QueryPerformanceCounter(&c);
+  return 1000.0 * (double)c.QuadPart / (double)f.QuadPart;
+}
+
+static int g_failed = 0;
+
+static NvCV_Status step(const char *name, NvCV_Status st, double ms) {
+  const char *msg = F.errStr ? F.errStr(st) : "";
+  printf("{\"step\": \"%s\", \"status\": %d, \"ok\": %s, \"error\": \"%s\"", name, (int)st,
+         st == NVCV_SUCCESS ? "true" : "false", msg ? msg : "");
+  if (ms >= 0) printf(", \"ms\": %.3f", ms);
+  printf("}\n");
+  fflush(stdout);
+  if (st != NVCV_SUCCESS) g_failed = 1;
+  return st;
+}
+
+#define STEP(name, call) do { double t0 = now_ms(); NvCV_Status s_ = (call); \
+  if (step(name, s_, now_ms() - t0) != NVCV_SUCCESS) goto done; } while (0)
+
+static FARPROC need(HMODULE m, const char *name) {
+  FARPROC p = GetProcAddress(m, name);
+  if (!p) {
+    printf("{\"step\": \"resolve %s\", \"ok\": false}\n", name);
+    exit(2);
+  }
+  return p;
+}
+
+/* A test picture: a soft-edged ellipse ("subject") over a gradient ("background"), BGR u8. */
+static void synth(unsigned char *px, unsigned w, unsigned h, int pitch) {
+  for (unsigned y = 0; y < h; ++y) {
+    for (unsigned x = 0; x < w; ++x) {
+      double dx = ((double)x - w * 0.5) / (w * 0.22), dy = ((double)y - h * 0.55) / (h * 0.38);
+      double inside = dx * dx + dy * dy < 1.0 ? 1.0 : 0.0;
+      unsigned char *p = px + y * pitch + 3 * x;
+      p[0] = (unsigned char)(inside ? 90 : (40 + 150 * x / w));
+      p[1] = (unsigned char)(inside ? 120 : (60 + 120 * y / h));
+      p[2] = (unsigned char)(inside ? 200 : 80);
+    }
+  }
+}
+
+static int load_ppm(const char *path, unsigned char **px, unsigned *w, unsigned *h) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  int maxv = 0;
+  if (fscanf(f, "P6 %u %u %d", w, h, &maxv) != 3 || maxv != 255) { fclose(f); return 0; }
+  fgetc(f);
+  *px = (unsigned char *)malloc((size_t)(*w) * (*h) * 3);
+  size_t n = fread(*px, 1, (size_t)(*w) * (*h) * 3, f);
+  fclose(f);
+  /* PPM is RGB; the harness works in BGR like NVIDIA's samples */
+  for (size_t i = 0; i < (size_t)(*w) * (*h); ++i) {
+    unsigned char t = (*px)[3 * i]; (*px)[3 * i] = (*px)[3 * i + 2]; (*px)[3 * i + 2] = t;
+  }
+  return n == (size_t)(*w) * (*h) * 3;
+}
+
+/* Statistics of a CPU image: mean, min, max, count of NaN, over all components. */
+static void stats(const NvCVImage *im, const char *name, const char *save) {
+  double sum = 0, mn = 1e300, mx = -1e300;
+  long long n = 0, nans = 0;
+  unsigned comps = im->numComponents;
+  for (unsigned y = 0; y < im->height; ++y) {
+    const unsigned char *row = (const unsigned char *)im->pixels + (size_t)y * im->pitch;
+    for (unsigned x = 0; x < im->width * comps; ++x) {
+      double v = im->componentType == NVCV_F32 ? ((const float *)row)[x] : row[x];
+      if (v != v) { ++nans; continue; }
+      sum += v; mn = v < mn ? v : mn; mx = v > mx ? v : mx; ++n;
+    }
+  }
+  printf("{\"step\": \"stats %s\", \"ok\": true, \"width\": %u, \"height\": %u, \"components\": %u, "
+         "\"mean\": %.6f, \"min\": %.6f, \"max\": %.6f, \"nan\": %lld}\n",
+         name, im->width, im->height, comps, n ? sum / n : 0.0, n ? mn : 0.0, n ? mx : 0.0, nans);
+  if (save && im->componentType == NVCV_U8 && (comps == 3 || comps == 1)) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s_%s.%s", save, name, comps == 3 ? "ppm" : "pgm");
+    FILE *f = fopen(path, "wb");
+    if (f) {
+      fprintf(f, "P%d\n%u %u\n255\n", comps == 3 ? 6 : 5, im->width, im->height);
+      for (unsigned y = 0; y < im->height; ++y) {
+        const unsigned char *row = (const unsigned char *)im->pixels + (size_t)y * im->pitch;
+        for (unsigned x = 0; x < im->width; ++x) {
+          if (comps == 3) { fputc(row[3 * x + 2], f); fputc(row[3 * x + 1], f); fputc(row[3 * x], f); }
+          else fputc(row[x], f);
+        }
+      }
+      fclose(f);
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) {
+    fprintf(stderr, "usage: vfx_harness <runtime dir> <effect> [options]\n");
+    return 2;
+  }
+  const char *rt = argv[1], *effect = argv[2], *input = NULL, *save = NULL;
+  unsigned mode = 0, w = 640, h = 360, frames = 3;
+  float strength = 0.5f, scale = 2.0f;
+  for (int i = 3; i + 1 < argc; i += 2) {
+    if (!strcmp(argv[i], "--mode")) mode = (unsigned)atoi(argv[i + 1]);
+    else if (!strcmp(argv[i], "--strength")) strength = (float)atof(argv[i + 1]);
+    else if (!strcmp(argv[i], "--width")) w = (unsigned)atoi(argv[i + 1]);
+    else if (!strcmp(argv[i], "--height")) h = (unsigned)atoi(argv[i + 1]);
+    else if (!strcmp(argv[i], "--scale")) scale = (float)atof(argv[i + 1]);
+    else if (!strcmp(argv[i], "--frames")) frames = (unsigned)atoi(argv[i + 1]);
+    else if (!strcmp(argv[i], "--input")) input = argv[i + 1];
+    else if (!strcmp(argv[i], "--save")) save = argv[i + 1];
+  }
+  SetDllDirectoryA(rt);
+  HMODULE cv = LoadLibraryA("NVCVImage.dll"), vfx = LoadLibraryA("NVVideoEffects.dll");
+  printf("{\"step\": \"load NVCVImage.dll\", \"ok\": %s}\n", cv ? "true" : "false");
+  printf("{\"step\": \"load NVVideoEffects.dll\", \"ok\": %s, \"win32_error\": %lu}\n",
+         vfx ? "true" : "false", vfx ? 0UL : GetLastError());
+  if (!cv || !vfx) return 1;
+  F.create = (pCreate)need(vfx, "NvVFX_CreateEffect");
+  F.destroy = (pDestroy)need(vfx, "NvVFX_DestroyEffect");
+  F.setString = (pSetString)need(vfx, "NvVFX_SetString");
+  F.setU32 = (pSetU32)need(vfx, "NvVFX_SetU32");
+  F.setF32 = (pSetF32)need(vfx, "NvVFX_SetF32");
+  F.setImage = (pSetImage)need(vfx, "NvVFX_SetImage");
+  F.setStream = (pSetStream)need(vfx, "NvVFX_SetCudaStream");
+  F.load = (pLoad)need(vfx, "NvVFX_Load");
+  F.run = (pRun)need(vfx, "NvVFX_Run");
+  F.streamCreate = (pStreamCreate)need(vfx, "NvVFX_CudaStreamCreate");
+  F.streamSync = (pStreamSync)need(vfx, "NvVFX_CudaStreamSynchronize");
+  F.getVersion = (pGetVersion)need(vfx, "NvVFX_GetVersion");
+  F.alloc = (pAlloc)need(cv, "NvCVImage_Alloc");
+  F.dealloc = (pDealloc)need(cv, "NvCVImage_Dealloc");
+  F.transfer = (pTransfer)need(cv, "NvCVImage_Transfer");
+  F.errStr = (pErrStr)need(cv, "NvCV_GetErrorStringFromCode");
+
+  unsigned version = 0;
+  F.getVersion(&version);
+  printf("{\"step\": \"version\", \"ok\": true, \"version\": \"%u.%u.%u.%u\"}\n", version >> 24,
+         (version >> 16) & 255, (version >> 8) & 255, version & 255);
+
+  unsigned char *picture = NULL;
+  if (input && !load_ppm(input, &picture, &w, &h)) {
+    printf("{\"step\": \"read input %s\", \"ok\": false}\n", input);
+    return 1;
+  }
+  int is_sr = !strcmp(effect, "SuperRes") || !strcmp(effect, "Upscale");
+  unsigned ow = is_sr ? (unsigned)lroundf(w * scale) : w, oh = is_sr ? (unsigned)lroundf(h * scale) : h;
+
+  NvCVImage srcCpu, srcGpu, maskGpu, dstGpu, dstCpu, tmp;
+  memset(&srcCpu, 0, sizeof srcCpu); memset(&srcGpu, 0, sizeof srcGpu);
+  memset(&maskGpu, 0, sizeof maskGpu); memset(&dstGpu, 0, sizeof dstGpu);
+  memset(&dstCpu, 0, sizeof dstCpu); memset(&tmp, 0, sizeof tmp);
+  NvVFX_Handle eff = NULL;
+  CUstream stream = NULL;
+  char modelDir[MAX_PATH];
+  snprintf(modelDir, sizeof modelDir, "%s\\models", rt);
+
+  STEP("NvVFX_CudaStreamCreate", F.streamCreate(&stream));
+  STEP("NvCVImage_Alloc source (CPU)", F.alloc(&srcCpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+  if (picture) {
+    for (unsigned y = 0; y < h; ++y) memcpy((unsigned char *)srcCpu.pixels + (size_t)y * srcCpu.pitch, picture + (size_t)y * w * 3, (size_t)w * 3);
+  } else {
+    synth((unsigned char *)srcCpu.pixels, w, h, srcCpu.pitch);
+  }
+  STEP("NvVFX_CreateEffect", F.create(effect, &eff));
+
+  int f32_planar = !strcmp(effect, "Denoising") || !strcmp(effect, "SuperRes") || !strcmp(effect, "ArtifactReduction");
+  int upscale = !strcmp(effect, "Upscale");
+  if (f32_planar) {
+    STEP("alloc GPU source", F.alloc(&srcGpu, w, h, NVCV_BGR, NVCV_F32, NVCV_PLANAR, NVCV_GPU, 1));
+    STEP("alloc GPU output", F.alloc(&dstGpu, ow, oh, NVCV_BGR, NVCV_F32, NVCV_PLANAR, NVCV_GPU, 1));
+    STEP("alloc CPU output", F.alloc(&dstCpu, ow, oh, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    STEP("upload source", F.transfer(&srcCpu, &srcGpu, 1.0f / 255.0f, stream, &tmp));
+  } else if (upscale) {
+    STEP("alloc GPU source", F.alloc(&srcGpu, w, h, NVCV_RGBA, NVCV_U8, NVCV_INTERLEAVED, NVCV_GPU, 32));
+    STEP("alloc GPU output", F.alloc(&dstGpu, ow, oh, NVCV_RGBA, NVCV_U8, NVCV_INTERLEAVED, NVCV_GPU, 32));
+    STEP("alloc CPU output", F.alloc(&dstCpu, ow, oh, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    STEP("upload source", F.transfer(&srcCpu, &srcGpu, 1.0f, stream, &tmp));
+  } else if (!strcmp(effect, "GreenScreen")) {
+    STEP("alloc GPU source", F.alloc(&srcGpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("alloc GPU output", F.alloc(&dstGpu, w, h, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("alloc CPU output", F.alloc(&dstCpu, w, h, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    STEP("upload source", F.transfer(&srcCpu, &srcGpu, 1.0f, stream, &tmp));
+  } else if (!strcmp(effect, "BackgroundBlur")) {
+    /* the mask a green-screen pass would produce: the synthetic subject's ellipse */
+    NvCVImage maskCpu;
+    memset(&maskCpu, 0, sizeof maskCpu);
+    STEP("alloc GPU source", F.alloc(&srcGpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("alloc GPU mask", F.alloc(&maskGpu, w, h, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("alloc GPU output", F.alloc(&dstGpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("alloc CPU output", F.alloc(&dstCpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    STEP("alloc CPU mask", F.alloc(&maskCpu, w, h, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    for (unsigned y = 0; y < h; ++y)
+      for (unsigned x = 0; x < w; ++x) {
+        double dx = ((double)x - w * 0.5) / (w * 0.22), dy = ((double)y - h * 0.55) / (h * 0.38);
+        ((unsigned char *)maskCpu.pixels)[(size_t)y * maskCpu.pitch + x] = dx * dx + dy * dy < 1.0 ? 255 : 0;
+      }
+    STEP("upload source", F.transfer(&srcCpu, &srcGpu, 1.0f, stream, &tmp));
+    STEP("upload mask", F.transfer(&maskCpu, &maskGpu, 1.0f, stream, &tmp));
+    F.dealloc(&maskCpu);
+  } else {
+    printf("{\"step\": \"unknown effect %s\", \"ok\": false}\n", effect);
+    return 2;
+  }
+
+  if (strcmp(effect, "BackgroundBlur") && !upscale)
+    STEP("NvVFX_SetString(ModelDir)", F.setString(eff, NVVFX_MODEL_DIRECTORY, modelDir));
+  STEP("NvVFX_SetCudaStream", F.setStream(eff, NVVFX_CUDA_STREAM, stream));
+  if (!strcmp(effect, "BackgroundBlur")) {
+    STEP("NvVFX_SetImage(SrcImage0)", F.setImage(eff, NVVFX_INPUT_IMAGE_0, &srcGpu));
+    STEP("NvVFX_SetImage(SrcImage1 mask)", F.setImage(eff, NVVFX_INPUT_IMAGE_1, &maskGpu));
+  } else {
+    STEP("NvVFX_SetImage(SrcImage0)", F.setImage(eff, NVVFX_INPUT_IMAGE, &srcGpu));
+  }
+  STEP("NvVFX_SetImage(DstImage0)", F.setImage(eff, NVVFX_OUTPUT_IMAGE, &dstGpu));
+  if (!strcmp(effect, "GreenScreen") || !strcmp(effect, "SuperRes") || !strcmp(effect, "ArtifactReduction"))
+    STEP("NvVFX_SetU32(Mode)", F.setU32(eff, NVVFX_MODE, mode));
+  if (!strcmp(effect, "Denoising") || !strcmp(effect, "BackgroundBlur") || upscale)
+    STEP("NvVFX_SetF32(Strength)", F.setF32(eff, NVVFX_STRENGTH, strength));
+  STEP("NvVFX_Load", F.load(eff));
+  {
+    double best = 1e300, total = 0;
+    for (unsigned i = 0; i < frames; ++i) {
+      double t0 = now_ms();
+      NvCV_Status s = F.run(eff, 0);
+      if (s == NVCV_SUCCESS) s = F.streamSync(stream);
+      double dt = now_ms() - t0;
+      if (s != NVCV_SUCCESS) { step("NvVFX_Run", s, dt); goto done; }
+      total += dt; best = dt < best ? dt : best;
+    }
+    printf("{\"step\": \"NvVFX_Run\", \"ok\": true, \"frames\": %u, \"ms_mean\": %.3f, \"ms_best\": %.3f}\n",
+           frames, frames ? total / frames : 0.0, best);
+  }
+  STEP("download output", F.transfer(&dstGpu, &dstCpu, f32_planar ? 255.0f : 1.0f, stream, &tmp));
+  F.streamSync(stream);
+  stats(&srcCpu, "input", save);
+  stats(&dstCpu, "output", save);
+
+done:
+  printf("{\"step\": \"result\", \"ok\": %s, \"effect\": \"%s\"}\n", g_failed ? "false" : "true", effect);
+  if (eff) F.destroy(eff);
+  F.dealloc(&srcCpu); F.dealloc(&srcGpu); F.dealloc(&maskGpu); F.dealloc(&dstGpu);
+  F.dealloc(&dstCpu); F.dealloc(&tmp);
+  return g_failed;
+}
