@@ -24,8 +24,13 @@ if os.path.isdir("vcam"):
 if os.path.isdir("skills"):
     datas.append(("skills", "skills"))
 hiddenimports += ["PySide6.QtSvg", "scipy.special._cdflib", "scipy.signal"]
-# every OpenBroadcast module, including the NVIDIA engine bindings, which are imported lazily
-hiddenimports += collect_submodules("openbroadcast")
+# every OpenBroadcast module, including the NVIDIA engine bindings, which are imported lazily.
+# The spec runs without the checkout on sys.path, where collect_submodules finds nothing.
+import sys
+sys.path.insert(0, os.path.abspath("."))
+_ours = collect_submodules("openbroadcast")
+assert "openbroadcast.nvidia.stack" in _ours, "openbroadcast's modules were not found"
+hiddenimports += _ours
 
 a = Analysis(["launcher.py"], pathex=["."], binaries=binaries, datas=datas,
              hiddenimports=hiddenimports, excludes=["tkinter", "matplotlib", "PyQt5", "PyQt6", "IPython"],

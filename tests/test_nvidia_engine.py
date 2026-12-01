@@ -29,7 +29,8 @@ int NvAFX_SetU32(void *h, const char *p, unsigned v) {
 int NvAFX_SetFloat(void *h, const char *p, float v) {
     if (strcmp(p, "intensity_ratio") || v < 0 || v > 1) return 3; ((fx *)h)->intensity = v; return 0; }
 int NvAFX_Load(void *h) {
-    fx *f = h; const char *m = strrchr(f->model, '/'); m = m ? m + 1 : f->model;
+    fx *f = h; const char *m = f->model;
+    for (const char *c = f->model; *c; ++c) if (*c == '/' || *c == '\\') m = c + 1;  /* both separators */
     char want[64]; strcpy(want, f->effect); strcat(want, "_48k.trtpkg");
     if (strcmp(m, want)) return 8;
     f->frame = frame_size(); f->loaded = 1; return 0; }
