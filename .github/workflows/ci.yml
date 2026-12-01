@@ -2,6 +2,10 @@ name: CI
 on:
   push:
   pull_request:
+# a newer push to the same branch supersedes a running build; tag (release) builds always finish
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 jobs:
   test:
     strategy:
