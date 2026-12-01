@@ -109,8 +109,9 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
         buffers={b.name: {"dtype": b.dtype, "out": b.out, "count": int(inputs[b.name].size)}
                  for b in spec.buffers()},
         scalars=[{"name": s.name, "dtype": s.dtype,
-                  "value": (float(s.value) if s.dtype.startswith("float")
-                            else int(s.value))}
+                  # a list is a by-value struct parameter, given as its 32-bit words
+                  "value": ([int(v) for v in s.value] if isinstance(s.value, (list, tuple))
+                            else float(s.value) if s.dtype.startswith("float") else int(s.value))}
                  for s in spec.scalars()],
         grid=list(grid), block=[spec.block, 1, 1],
         shared_bytes=shared_size(cubin, spec.name),

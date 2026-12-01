@@ -28,7 +28,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 
-from sassir import Const, HalfPair, Imm, Mem, Pred, Reg, SReg, UReg
+from sassir import Const, ConstIdx, HalfPair, Imm, Mem, Pred, Reg, SReg, UReg
 from toolchain import ParamLayout
 
 # Constant bank 0 slots that are not kernel parameters. Offsets are stable across sm_7x/8x.
@@ -111,6 +111,10 @@ class PtxBuilder:
     param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
     notes: list[str] = field(default_factory=list)
     shared_symbol: str | None = None  # name of the .shared array this kernel declares
+    #: Parameters read with a register index (LDC c[0x0][Rn+off]): offset within the parameter
+    #: block -> (.local copy symbol, parameter's offset, size). Filled in by lift.lift_kernel.
+    #: (symbol, bytes) of the .local copy of the parameter block, for register-indexed LDC
+    indexed_block: tuple | None = None
     #: Set when the kernel's division slow path is replaced by div.rn: FCHK then always selects it.
     fchk_takes_slow_path: bool = False
     local_symbol: str | None = None   # name of the .local frame this kernel declares
@@ -201,8 +205,13 @@ class PtxBuilder:
             return base
         if isinstance(op, UReg):
             if op.is_zero:
-                return "0"
-            base = self.ureg(op.num)
+                base = "0"
+            else:
+                base = self.ureg(op.num)
+            if op.invert:
+                t = self.tmp_b32()
+                self.emit(f"not.b32 {t}, {base};")
+                base = t
             if op.neg:
                 t = self.tmp_b32()
                 self.emit(f"neg.s32 {t}, {base};")
@@ -251,8 +260,10 @@ class PtxBuilder:
         return self._shared_window[0 if half == "lo" else 1]
 
     def _read_const32(self, op: Const) -> str:
+        if op.bank == 2:
+            return self._read_bank2(op.offset)
         if op.bank != 0:
-            raise LiftError(f"constant bank {op.bank:#x} (only bank 0 is modelled)")
+            raise LiftError(f"constant bank {op.bank:#x} (only banks 0 and 2 are modelled)")
         off = op.offset
         if off in BANK0_SPECIAL:
             t = self.tmp_b32()
@@ -279,6 +290,18 @@ class PtxBuilder:
                                 "within the parameter block")
             return chunk
         raise LiftError(f"constant bank read c[0x0][{off:#x}] outside the parameter block")
+
+    def _read_bank2(self, off: int) -> str:
+        """c[0x2][off]: a constant ptxas placed in the kernel's own `.nv.constant2` section. It
+        is fixed data in the cubin, so the value is emitted as an immediate."""
+        data = self.layout.bank2
+        if self.layout.bank2_relocated:
+            raise LiftError("constant bank 0x2 is relocated: its values are only known after linking")
+        if off % 4 or off + 4 > len(data):
+            raise LiftError(f"c[0x2][{off:#x}] is outside the kernel's {len(data)}-byte constant bank 2")
+        t = self.tmp_b32()
+        self.emit(f"mov.b32 {t}, 0x{int.from_bytes(data[off:off + 4], 'little'):08X};")
+        return t
 
     def read_f32(self, op) -> str:
         """A 32-bit value viewed as .f32, applying float negate/abs modifiers.
@@ -540,6 +563,32 @@ class PtxBuilder:
             self.emit(f"add.s64 {t}, {addr}, {mem.offset};")
             addr = t
         return addr
+
+    def read_const_indexed(self, op: ConstIdx, width: int = 32) -> str:
+        """LDC c[0x0][Rn+off]: a register-indexed read of constant bank 0, served from the copy
+        of the parameter block the kernel made in local memory at entry (PTX's .param space
+        cannot be indexed by a register in every compiler; local memory can). Bank 0 below the
+        parameters holds launch values the driver writes; an address outside the parameter block
+        traps instead of reading unrelated local memory."""
+        if op.bank != 0:
+            raise LiftError(f"indexed read of constant bank {op.bank:#x}")
+        if self.indexed_block is None:
+            raise LiftError(f"indexed constant read {op} without a parameter block copy")
+        sym, size = self.indexed_block
+        rel = self.tmp_b32()
+        self.emit(f"add.s32 {rel}, {self.read_b32(Reg(op.reg))}, {op.offset - self.layout.cbank_base};")
+        bad = self.tmp_pred()
+        self.emit(f"setp.gt.u32 {bad}, {rel}, {size - width // 8};")
+        self.emit(f"@{bad} trap;")
+        idx = self.tmp_b64()
+        self.emit(f"cvt.u64.u32 {idx}, {rel};")
+        base = self.tmp_b64()
+        self.emit(f"mov.u64 {base}, {sym};")
+        addr = self.tmp_b64()
+        self.emit(f"add.s64 {addr}, {base}, {idx};")
+        out = self.tmp_b64() if width == 64 else self.tmp_b32()
+        self.emit(f"ld.local.b{width} {out}, [{addr}];")
+        return out
 
     def local_address(self, mem: Mem) -> str:
         """A local-memory operand.

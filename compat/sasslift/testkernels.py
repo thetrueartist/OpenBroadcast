@@ -586,6 +586,215 @@ def _precise_math_model(x, y):
                 "q5": np.float32(2.5) / y, "q6": x / x}
 
 
+_IP_INTS = [(k * 2654435761) & 0x7FFFFFFF for k in range(32)]
+_IP_FLOATS = [float(k) * 0.375 - 2.5 for k in range(16)]
+_IP_WORDS = _IP_INTS + [int(np.float32(f).view(np.int32)) for f in _IP_FLOATS]
+
+spec(KernelSpec(
+    name="indexed_param",
+    source=r"""
+struct P { int v[32]; float f[16]; };
+extern "C" __global__ void indexed_param(P p, const int *sel, int *out, float *fo, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int s = sel[i];
+    out[i] = p.v[s & 31];
+    fo[i] = p.f[(s >> 5) & 15];
+}
+""",
+    params=[Scalar("p", I32, _IP_WORDS), Buf("sel", I32), Buf("out", I32, out=True),
+            Buf("fo", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("LDC",),
+    oracle=lambda b, s, n: {"out": np.array(_IP_INTS, np.int32)[b["sel"] & 31],
+                            "fo": np.array(_IP_FLOATS, np.float32)[(b["sel"] >> 5) & 15]},
+    seed=35,
+    notes="register-indexed reads of a by-value struct parameter: LDC c[0x0][Rn+off]",
+))
+
+
+def _walk_model(b, s, n):
+    v = np.array(_IP_INTS, np.int64)
+    sel = b["sel"].astype(np.int64)
+    out = np.zeros(n, np.int64)
+    for i in range(n):
+        lo, cnt = sel[i] & 15, (sel[i] >> 4) & 15
+        j = np.arange(lo, lo + cnt)
+        out[i] = (v[j] * v[(j + 3) & 31]).sum() + i
+    return {"out": (out & 0xFFFFFFFF).astype(np.uint32).view(np.int32)}
+
+
+spec(KernelSpec(
+    name="indexed_param_walk",
+    source=r"""
+struct P { int v[32]; float f[16]; };
+extern "C" __global__ void indexed_param_walk(P p, const int *sel, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int s = sel[i], lo = s & 15, cnt = (s >> 4) & 15;
+    int acc = i;
+    for (int j = lo; j < lo + cnt; ++j)
+        acc += p.v[j] * p.v[(j + 3) & 31];
+    out[i] = acc;
+}
+""",
+    params=[Scalar("p", I32, _IP_WORDS), Buf("sel", I32), Buf("out", I32, out=True),
+            Scalar("n", I32, 256)],
+    n=256,
+    exercises=("LDC",),
+    oracle=_walk_model,
+    seed=36,
+    notes="a loop walking a by-value array: ptxas keeps the bank address in a register, c[0x0][Rn]",
+))
+
+
+def _bmsk_ref(a, b, wrap):
+    a = a.astype(np.int64) & 0xFFFFFFFF
+    b = b.astype(np.int64) & 0xFFFFFFFF
+    if wrap:
+        a1, b1 = a & 31, b & 31
+    else:
+        a1, b1 = np.minimum(a, 32), np.minimum(b, 32)
+    s = np.minimum(a1 + b1, 32)
+    full = np.int64(0xFFFFFFFF)
+    m0 = np.where(a1 < 32, (full << np.minimum(a1, 31)) & full, 0)
+    m1 = np.where(s < 32, (full << np.minimum(s, 31)) & full, 0)
+    return (m0 & ~m1 & full).astype(np.uint32).view(np.int32)
+
+
+def _bit_masks_model(x, y):
+    # positions and widths span 0..63 so clamping and wrapping both matter
+    a, b = x & 63, y & 63
+    out = np.zeros(4 * len(x), np.int32)
+    out[0::4] = _bmsk_ref(a, b, False)
+    out[1::4] = _bmsk_ref(a, b, True)
+    out[2::4] = _bmsk_ref(a, np.full_like(a, 1), False)   # constant width, as TensorRT uses
+    out[3::4] = _bmsk_ref(np.full_like(a, 3), b, True)
+    return {"out": out}
+
+
+spec(KernelSpec(
+    name="bit_masks",
+    source=r"""
+__device__ unsigned bm_clamp(unsigned a, unsigned b) {
+    unsigned d; asm("bmsk.clamp.b32 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b)); return d; }
+__device__ unsigned bm_wrap(unsigned a, unsigned b) {
+    unsigned d; asm("bmsk.wrap.b32 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b)); return d; }
+extern "C" __global__ void bit_masks(const int *x, const int *y, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned a = x[i] & 63, b = y[i] & 63;
+    out[4 * i + 0] = bm_clamp(a, b);
+    out[4 * i + 1] = bm_wrap(a, b);
+    out[4 * i + 2] = bm_clamp(a, 1u);
+    out[4 * i + 3] = bm_wrap(3u, b);
+}
+""",
+    params=[Buf("x", I32), Buf("y", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("BMSK",),
+    oracle=lambda b, s, n: _bit_masks_model(b["x"], b["y"]),
+    seed=37,
+    extra={"elements_per_thread": 4,
+           "inputs": {"x": np.random.default_rng(38).integers(0, 2**31 - 1, 256, dtype=np.int64).astype(np.int32),
+                      "y": np.random.default_rng(39).integers(0, 2**31 - 1, 256, dtype=np.int64).astype(np.int32)}},
+    notes="bmsk.clamp and bmsk.wrap with positions and widths past 32",
+))
+
+
+def _dp_model(a, b, signed_a, signed_b, acc):
+    bytes_a = a.view(np.uint8).reshape(-1, 4).astype(np.int64)
+    bytes_b = b.view(np.uint8).reshape(-1, 4).astype(np.int64)
+    if signed_a:
+        bytes_a = np.where(bytes_a > 127, bytes_a - 256, bytes_a)
+    if signed_b:
+        bytes_b = np.where(bytes_b > 127, bytes_b - 256, bytes_b)
+    return ((bytes_a * bytes_b).sum(axis=1) + acc) & 0xFFFFFFFF
+
+
+def _dp2_model(a, b, hi, acc):
+    halves = a.view(np.uint16).reshape(-1, 2).astype(np.int64)
+    halves = np.where(halves > 32767, halves - 65536, halves)
+    bytes_b = b.view(np.uint8).reshape(-1, 4).astype(np.int64)
+    bytes_b = np.where(bytes_b > 127, bytes_b - 256, bytes_b)
+    j = 2 if hi else 0
+    return (halves[:, 0] * bytes_b[:, j] + halves[:, 1] * bytes_b[:, j + 1] + acc) & 0xFFFFFFFF
+
+
+def _dot_products_model(x, y):
+    n = len(x)
+    i = np.arange(n, dtype=np.int64)
+    out = np.zeros(4 * n, dtype=np.int64)
+    out[0::4] = _dp_model(x, y, True, True, i)
+    out[1::4] = _dp_model(x, y, False, False, i)
+    out[2::4] = _dp2_model(x, y, False, 7)
+    out[3::4] = _dp2_model(x, y, True, -7)
+    return {"out": out.astype(np.uint32).view(np.int32)}
+
+
+spec(KernelSpec(
+    name="dot_products",
+    source=r"""
+extern "C" __global__ void dot_products(const int *x, const int *y, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[4 * i] = __dp4a(x[i], y[i], i);
+    out[4 * i + 1] = (int)__dp4a((unsigned)x[i], (unsigned)y[i], (unsigned)i);
+    out[4 * i + 2] = __dp2a_lo(x[i], y[i], 7);
+    out[4 * i + 3] = __dp2a_hi(x[i], y[i], -7);
+}
+""",
+    params=[Buf("x", I32), Buf("y", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("IDP",),
+    oracle=lambda b, s, n: _dot_products_model(b["x"], b["y"]),
+    seed=36,
+    extra={"elements_per_thread": 4,
+           "inputs": {"x": np.random.default_rng(36).integers(-2**31, 2**31 - 1, 256, dtype=np.int64).astype(np.int32),
+                      "y": np.random.default_rng(37).integers(-2**31, 2**31 - 1, 256, dtype=np.int64).astype(np.int32)}},
+    notes="IDP.4A and IDP.2A with signed and unsigned operands: PTX dp4a and dp2a",
+))
+
+
+def _byte_convert_model(v):
+    u = v.astype(np.int64) & 0xFFFFFFFF
+    sb = lambda k: (((u >> (8 * k)) & 255) ^ 128) - 128  # noqa: E731
+    out = np.zeros((len(v), 6), dtype=np.float32)
+    out[:, 0] = sb(0)
+    out[:, 1] = sb(1)
+    out[:, 2] = sb(2)
+    out[:, 3] = (u >> 24) & 255
+    out[:, 4] = ((((u >> 16) & 0xFFFF) ^ 0x8000) - 0x8000)
+    out[:, 5] = u & 0xFFFF
+    return {"out": out.reshape(-1)}
+
+
+spec(KernelSpec(
+    name="byte_convert",
+    source=r"""
+extern "C" __global__ void byte_convert(const int *x, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int v = x[i];
+    out[6 * i] = (float)(signed char)v;
+    out[6 * i + 1] = (float)(signed char)(v >> 8);
+    out[6 * i + 2] = (float)(signed char)(v >> 16);
+    out[6 * i + 3] = (float)(unsigned char)(v >> 24);
+    out[6 * i + 4] = (float)(short)(v >> 16);
+    out[6 * i + 5] = (float)(unsigned short)v;
+}
+""",
+    params=[Buf("x", I32), Buf("out", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("I2F",),
+    oracle=lambda b, s, n: _byte_convert_model(b["x"]),
+    seed=38,
+    extra={"elements_per_thread": 6,
+           "inputs": {"x": np.random.default_rng(38).integers(-2**31, 2**31 - 1, 256, dtype=np.int64).astype(np.int32)}},
+    notes="I2F.S8/U8/S16/U16 with byte and half selectors",
+))
+
+
 spec(KernelSpec(
     name="half2_convert",
     source=r"""

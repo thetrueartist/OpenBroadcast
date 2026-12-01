@@ -1266,14 +1266,17 @@ def test_corpus_scalars_round_trip_in_their_declared_dtype():
         for s in entry.get("scalars", []):
             seen.add(s["dtype"])
             assert s["dtype"] in hw_validate.SCALAR_DTYPES, s
-            rebuilt = np.array([s["value"]], dtype=np.dtype(s["dtype"]))
-            # The stored value must survive the round trip into its own dtype exactly.
-            if s["dtype"].startswith("float"):
-                assert float(rebuilt[0]) == float(s["value"])
-            else:
-                assert int(rebuilt[0]) == int(s["value"]), (entry["name"], s)
-                assert isinstance(s["value"], int), (
-                    f"{entry['name']}: {s['name']} stored as {type(s['value']).__name__}")
+            # A by-value struct is stored as a list of words of one dtype.
+            values = s["value"] if isinstance(s["value"], list) else [s["value"]]
+            rebuilt = np.array(values, dtype=np.dtype(s["dtype"]))
+            # Every stored value must survive the round trip into its own dtype exactly.
+            for got, want in zip(rebuilt, values):
+                if s["dtype"].startswith("float"):
+                    assert float(got) == float(want)
+                else:
+                    assert int(got) == int(want), (entry["name"], s["name"])
+                    assert isinstance(want, int), (
+                        f"{entry['name']}: {s['name']} stored as {type(want).__name__}")
     assert "uint32" in seen, "no uint32 scalar in the corpus: the regression is not covered"
 
 
@@ -1718,7 +1721,7 @@ def test_packed_half_immediate_is_emitted_as_its_bits():
     assert "0xc0003800" in res.ptx          # low lane 0.5 = 0x3800, high lane -2.0 = 0xc000
 
 
-def test_p2r_packs_predicates_and_refuses_unestablished_bits():
+def test_p2r_packs_predicates_and_refuses_unknown_bits():
     import lift
     import sassir
     def lift_one(line):
@@ -1730,8 +1733,10 @@ def test_p2r_packs_predicates_and_refuses_unestablished_bits():
     ok = lift_one("P2R R5, PR, RZ, 0x41")
     assert ok.ok, ok.error
     assert "selp.b32" in ok.ptx and "0x40" in ok.ptx
-    assert "above P6" in lift_one("P2R R5, PR, RZ, 0x80").error
-    assert "R2P" in lift_one("R2P PR, R5, 0x7f").error
+    pt = lift_one("P2R R5, PR, RZ, 0x80")              # PT, which always reads as 1
+    assert pt.ok and "0x80" in pt.ptx
+    assert "beyond the eight" in lift_one("P2R R5, PR, RZ, 0x100").error
+    assert "P2UR" in lift_one("P2UR UR5, PR, URZ, 0x7f").error
 
 
 def test_interpreter_sizes_extern_shared_from_the_launch():
@@ -1935,3 +1940,47 @@ extern "C" __global__ void ks(int n, P p, int *out) {
                              (1, 1, 1), (8, 1, 1), entry="ks")
         outs.append(np.frombuffer(mem.read(out, 32), dtype=np.int32))
     assert np.array_equal(outs[0], outs[1]) and list(outs[1]) == [3 * i + 100 for i in range(8)]
+
+
+def _run_synthetic_sass(lines: list[str], outputs: int) -> list[int]:
+    """Lift a hand-written single-thread SASS kernel whose only parameter is an output pointer,
+    run it in the interpreter and return the first `outputs` 32-bit words it stored."""
+    text = '\t.section\t.text.k,"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=16"\n' + "".join(
+        f"        /*{4 * n:04x}*/                   {line} ;\n" for n, line in enumerate(lines))
+    kernel = sassir.parse_sass(text)[0]
+    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=8,
+                                   params=[toolchain.Param(ordinal=0, offset=0, size=8)])
+    res = lift.lift_kernel(kernel, layout)
+    assert res.ok, res.error
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4 * outputs)
+    ptxinterp.run_kernel(res.ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1), (1, 1, 1))
+    return [int.from_bytes(mem.read(base + 4 * n, 4), "little") for n in range(outputs)]
+
+
+def test_p2r_byte_select_and_r2p_round_trip():
+    """The parking sequence TensorRT's implicit-GEMM kernels use: P3-P6 into byte 0, P3-P4 into
+    byte 1, all eight with PT, then restores from byte 1 and from the whole register."""
+    sets = [f"LOP3.LUT P{k}, RZ, R4, {1 << k:#x}, RZ, 0xc0, !PT" for k in range(7)]
+    clears = [f"ISETP.NE.AND P{k}, PT, RZ, RZ, PT" for k in range(3, 7)]
+    got = _run_synthetic_sass(
+        ["MOV R4, 0x5a", *sets,
+         "P2R R5, PR, RZ, 0x78",            # P3, P4, P6 set: 0x58
+         "P2R.B1 R5, PR, R5, 0x18",         # P3, P4 into bits 11-12: 0x1858
+         "P2R R6, PR, RZ, 0xff",            # all seven plus PT: 0xda
+         *clears,
+         "R2P PR, R5.B1, 0x18",             # P3, P4 back from byte 1; P5, P6 stay clear
+         "P2R R7, PR, RZ, 0x7f",            # 0x1a
+         "R2P PR, R6",                      # everything back
+         "P2R R8, PR, RZ, 0x7f",            # 0x5a
+         "LOP3.LUT R9, R5, 0xffffe7ff, RZ, 0xc0, !PT",   # the kernels' own byte-1 clear
+         "MOV R2, c[0x0][0x160]", "MOV R3, c[0x0][0x164]",
+         "STG.E [R2.64], R5", "STG.E [R2.64+0x4], R6", "STG.E [R2.64+0x8], R7",
+         "STG.E [R2.64+0xc], R8", "STG.E [R2.64+0x10], R9", "EXIT"], 5)
+    assert got == [0x1858, 0xDA, 0x1A, 0x5A, 0x58]
+
+
+def test_r2p_refuses_unknown_selectors():
+    b = _builder()
+    with pytest.raises(ptxbuild.LiftError):
+        isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ R2P PR, R5.H1, 0x18 ;"))

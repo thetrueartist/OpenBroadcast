@@ -175,6 +175,15 @@ class Insn:
     raw: str
 
 
+def place_params(mem: "Memory", params: dict[str, bytes]) -> dict[str, int]:
+    """Copy each kernel parameter into memory and return its address."""
+    out = {}
+    for name, data in params.items():
+        out[name] = mem.alloc(max(len(data), 1), 16)
+        mem.write(out[name], data)
+    return out
+
+
 @dataclass
 class Program:
     name: str
@@ -359,11 +368,17 @@ class Thread:
 
 class Interpreter:
     def __init__(self, prog: Program, mem: Memory, param_bytes: dict[str, bytes],
-                 shared_base: dict[str, int] | None = None):
+                 shared_base: dict[str, int] | None = None,
+                 param_base: dict[str, int] | None = None):
         self.p = prog
         self.mem = mem
         self.params = param_bytes
         self.shared_base = shared_base or {}
+        #: Address of each kernel parameter. PTX may take a parameter's address
+        #: (`mov.b64 %rd1, k_param_0`) and read it through a register (`ld.param [%rd1+8]`), as
+        #: nvcc does to index an array inside a by-value struct, so the parameters also live in
+        #: memory.
+        self.param_base = param_base if param_base is not None else place_params(mem, param_bytes)
         #: Base address of each `.local` array for the thread currently running. PTX's local
         #: space is per thread, so unlike shared_base this is reallocated in run_thread.
         self.local_base: dict[str, int] = {}
@@ -403,6 +418,8 @@ class Interpreter:
             return self.regs.get(tok, 0) & MASK[width]
         if tok in self.shared_base:
             return self.shared_base[tok] & MASK[width]
+        if tok in self.param_base:
+            return self.param_base[tok] & MASK[width]
         if tok in self.local_base:
             return self.local_base[tok] & MASK[width]
         if re.match(r"^[A-Za-z_$][\w$]*$", tok):
@@ -463,13 +480,13 @@ class Interpreter:
     def _addr(self, tok: str) -> tuple[int, str | None]:
         """Parse `[%rd1+8]` or `[name+4]`; returns (address, param name if a parameter)."""
         inner = tok.strip()[1:-1].strip()
-        m = re.match(r"^([\w$%.]+)\s*([-+]\s*(?:0[xX][0-9a-fA-F]+|\d+))?$", inner)
+        m = re.match(r"^([\w$%.]+)\s*([-+]\s*-?\s*(?:0[xX][0-9a-fA-F]+|\d+))?$", inner)
         if not m:
             raise InterpError(f"address {tok!r}")
         base, off = m.group(1), m.group(2)
         offset = 0
         if off:
-            s = off.replace(" ", "")
+            s = off.replace(" ", "").replace("+-", "-").replace("--", "+")   # nvcc writes [%rd+-12]
             offset = int(s, 16) if "x" in s.lower() else int(s)
         if base in self.params:
             return offset, base
@@ -534,6 +551,8 @@ class Interpreter:
             return self.p.labels[target]
         if op == "exit":
             return None
+        if op == "trap":
+            raise InterpError("trap: the kernel aborted")
 
         if op == "ld":
             if "param" in mods:
@@ -664,6 +683,49 @@ class Interpreter:
             else:
                 r = (v >> n) & MASK[32]
             self.write(a[0], r, 32)
+            return pc + 1
+
+        if op == "bmsk":
+            # The PTX ISA's definition, step by step (overflow flags and the zero-width case).
+            av, bv = self.read(a[1], 32), self.read(a[2], 32)
+            a1, b1 = av & 0x1F, bv & 0x1F
+            mask0 = (0xFFFFFFFF << a1) & 0xFFFFFFFF
+            total = a1 + b1
+            mask1 = (0xFFFFFFFF << total) & 0xFFFFFFFF if total < 32 else 0
+            pos_over = width_over = False
+            if "clamp" in mods:
+                if av >= 32:
+                    pos_over, mask0 = True, 0
+                if bv >= 32:
+                    width_over = True
+            if total >= 32 or pos_over or width_over:
+                mask1 = 0
+            elif b1 == 0:
+                mask1 = 0xFFFFFFFF
+            self.write(a[0], mask0 & ~mask1 & 0xFFFFFFFF, 32)
+            return pc + 1
+        if op in ("dp4a", "dp2a"):
+            # dp4a.atype.btype d, a, b, c: c + sum of the four byte products a.bk * b.bk.
+            # dp2a.mode.atype.btype: c + a.h0 * b.bj + a.h1 * b.bj+1, with j = 0 for .lo and
+            # 2 for .hi. Each byte or half is sign- or zero-extended by its type. 32-bit wrap.
+            types = [m for m in mods if m in ("s32", "u32")]
+            if len(types) != 2:
+                raise InterpError(f"{op} needs two operand types: {i.raw!r}")
+            sa, sb = (t == "s32" for t in types)
+            av = self.read(a[1], 32) & MASK[32]
+            bv = self.read(a[2], 32) & MASK[32]
+            cv = self.read(a[3], 32) & MASK[32]
+
+            def ext(v: int, bits: int, signed: bool) -> int:
+                v &= (1 << bits) - 1
+                return v - (1 << bits) if signed and v >> (bits - 1) else v
+            if op == "dp4a":
+                acc = sum(ext(av >> 8 * k, 8, sa) * ext(bv >> 8 * k, 8, sb) for k in range(4))
+            else:
+                j = 2 if "hi" in mods else 0
+                acc = (ext(av, 16, sa) * ext(bv >> 8 * j, 8, sb)
+                       + ext(av >> 16, 16, sa) * ext(bv >> 8 * (j + 1), 8, sb))
+            self.write(a[0], (cv + acc) & MASK[32], 32)
             return pc + 1
 
         if op in ("bfe", "bfi"):
@@ -1093,7 +1155,8 @@ class Group:
                  shared_base: dict[str, int] | None = None):
         self.p = prog
         self.width = width
-        self.lanes = [Interpreter(prog, mem, params, shared_base) for _ in range(width)]
+        param_base = place_params(mem, params)
+        self.lanes = [Interpreter(prog, mem, params, shared_base, param_base) for _ in range(width)]
 
     def _warp_values(self, index: int) -> range:
         """The indices of the warp containing `index`."""

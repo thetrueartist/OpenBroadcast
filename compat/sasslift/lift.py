@@ -550,6 +550,26 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
         return res
     split = chunks.index("PARAMS_END")
     param_decls, param_loads = chunks[:split], chunks[split + 1:]
+    # A kernel that indexes constant bank 0 with a register (LDC c[0x0][Rn+off]) gets a .local
+    # copy of its whole parameter block at entry, filled from the parameter chunks already
+    # loaded. The address is not always inside one known parameter: TensorRT's implicit-GEMM
+    # kernels read bank offsets from a table in global memory and use them as c[0x0][Rn].
+    indexed_decls: list[str] = []
+    if any(isinstance(op, sassir.ConstIdx) for instr in kernel.instrs for op in instr.operands):
+        if layout is None or not layout.sorted_params():
+            res.error = "the kernel indexes constant bank 0 but has no parameters to copy"
+            return res
+        total = max(q.offset + q.size for q in layout.sorted_params())
+        sym = f"{kernel.name}_pblock"
+        b.indexed_block = (sym, (total + 3) // 4 * 4)
+        indexed_decls.append(f"\t.local .align 16 .b8 {sym}[{b.indexed_block[1]}];")
+        for off in range(0, b.indexed_block[1], 4):
+            reg = b.param_chunks.get(layout.cbank_base + off)
+            inside = any(q.offset <= off < q.offset + q.size for q in layout.sorted_params())
+            if reg is None and inside:
+                res.error = f"the parameter block is indexed but its bytes at {off} are not loaded"
+                return res
+            param_loads.append(f"\tst.local.b32 [{sym}+{off}], {reg if reg else 0};")
 
     index_to_labels: dict[int, list[str]] = {}
     for name, idx in kernel.labels.items():
@@ -702,6 +722,7 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     if b.shared_symbol and shared_bytes <= 0:
         # PTX allows `.extern` only at module scope.
         module_decls.append(f".extern .shared .align 16 .b8 {b.shared_symbol}[];")
+    decls += indexed_decls
     if b.local_symbol:
         # Aligned to 16 to match what NVIDIA's own PTX declares for __local_depot, so a
         # `.128` store lifted from STL.128 keeps the alignment ptxas assumed.

@@ -23,6 +23,7 @@ import struct
 from typing import Callable
 
 from ptxbuild import LiftError, PtxBuilder, f32_literal
+import sassir  # noqa: E402
 from sassir import RZ_NUM, Const, Imm, Instr, Label, Mem, Pred, PredFile, Reg, SReg, UReg
 
 Handler = Callable[[PtxBuilder, Instr], None]
@@ -162,6 +163,76 @@ def _uldc(b: PtxBuilder, i: Instr) -> None:
         b.write_b64(dst, b.read_b64(src))
     else:
         b.write_b32(dst, b.read_b32(src))
+
+
+@handler("LDC")
+def _ldc(b: PtxBuilder, i: Instr) -> None:
+    """Load from a constant bank: a fixed offset (like ULDC) or a register-indexed one,
+    c[0x0][Rn+off], which ptxas uses to index an array inside a by-value struct parameter."""
+    _check_mods(i, {"64", "32"})
+    dst, src = i.operands[0], i.operands[1]
+    if isinstance(src, sassir.ConstIdx):
+        if i.mod("64"):
+            b.write_b64(dst, b.read_const_indexed(src, 64))
+        else:
+            b.write_b32(dst, b.read_const_indexed(src, 32))
+        return
+    if not isinstance(src, Const):
+        raise LiftError(f"LDC from {src!r}")
+    if i.mod("64"):
+        b.write_b64(dst, b.read_b64(src))
+    else:
+        b.write_b32(dst, b.read_b32(src))
+
+
+@handler("IDP")
+def _idp(b: PtxBuilder, i: Instr) -> None:
+    """Integer dot product: IDP.4A (four 8-bit products, PTX dp4a) and IDP.2A.LO/HI (two
+    16x8-bit products, PTX dp2a.lo/hi). The two type modifiers give the signedness of a and b."""
+    kinds = [m for m in i.mods if m in ("S8", "U8", "S16", "U16")]
+    _check_mods(i, {"4A", "2A", "LO", "HI", "S8", "U8", "S16", "U16"})
+    if len(kinds) != 2:
+        raise LiftError(f"IDP without two operand types: {i}")
+    ta, tb = ("s32" if k.startswith("S") else "u32" for k in kinds)
+    dst, a, c, acc = _drop_trailing_preds(i)[:4]
+    t = b.tmp_b32()
+    if i.mod("4A"):
+        if kinds[0] not in ("S8", "U8"):
+            raise LiftError(f"IDP.4A with {kinds[0]} a")
+        b.emit(f"dp4a.{ta}.{tb} {t}, {b.materialize(b.read_b32(a))}, {b.materialize(b.read_b32(c))}, "
+               f"{b.materialize(b.read_b32(acc))};")
+    elif i.mod("2A"):
+        half = "hi" if i.mod("HI") else "lo"
+        b.emit(f"dp2a.{half}.{ta}.{tb} {t}, {b.materialize(b.read_b32(a))}, "
+               f"{b.materialize(b.read_b32(c))}, {b.materialize(b.read_b32(acc))};")
+    else:
+        raise LiftError(f"IDP form not modelled: {i}")
+    b.write_b32(dst, t)
+
+
+@handler("BMSK")
+def _bmsk(b: PtxBuilder, i: Instr) -> None:
+    """Bit-field mask: `width` ones starting at bit `pos` (PTX bmsk). BMSK clamps pos and width
+    to 32, BMSK.W wraps them modulo 32. Emitted as shifts rather than PTX bmsk: ZLUDA parses only
+    bmsk.clamp and lowers it to AMD's v_bfm, which wraps, so the two modes would differ once
+    either operand reaches 32. PTX defines shl by 32 or more as 0, which ZLUDA follows."""
+    _check_mods(i, {"W"})
+    dst, pos, width = _drop_trailing_preds(i)[:3]
+    a, w = b.read_b32(pos), b.read_b32(width)
+    a1, w1, s = b.tmp_b32(), b.tmp_b32(), b.tmp_b32()
+    if i.mod("W"):
+        b.emit(f"and.b32 {a1}, {a}, 31;")
+        b.emit(f"and.b32 {w1}, {w}, 31;")
+    else:
+        b.emit(f"min.u32 {a1}, {a}, 32;")
+        b.emit(f"min.u32 {w1}, {w}, 32;")
+    b.emit(f"add.u32 {s}, {a1}, {w1};")
+    lo, hi, t = b.tmp_b32(), b.tmp_b32(), b.tmp_b32()
+    b.emit(f"shl.b32 {lo}, -1, {a1};")        # ones from pos upward (0 when pos is 32)
+    b.emit(f"shl.b32 {hi}, -1, {s};")         # ones from pos + width upward (0 from 32)
+    b.emit(f"not.b32 {hi}, {hi};")
+    b.emit(f"and.b32 {t}, {lo}, {hi};")
+    b.write_b32(dst, t)
 
 
 @handler("SEL")
@@ -1320,9 +1391,25 @@ def _i2f(b: PtxBuilder, i: Instr) -> None:
     mode = next((rounding[m] for m in i.mods if m in rounding), "rn")
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
-    av = b.read_b32(a)
     if src_t in ("u16", "s16", "u8", "s8"):
-        raise LiftError(f"I2F from {src_t} (sub-word source selection) is not modelled")
+        # A byte or half-word of the source register, chosen by a selector (R2.B3, R0.H1; none
+        # means the lowest), sign- or zero-extended and converted. Every 8- and 16-bit value is
+        # exact in f32, so the rounding mode cannot matter.
+        if not isinstance(a, Reg) or a.neg or a.absolute or a.invert:
+            raise LiftError(f"I2F.{src_t.upper()} from {a!r}")
+        width = 8 if src_t.endswith("8") else 16
+        sel = a.sel or ("B0" if width == 8 else "H0")
+        if (width == 8 and sel not in ("B0", "B1", "B2", "B3")) or (width == 16 and sel not in ("H0", "H1")):
+            raise LiftError(f"I2F.{src_t.upper()} with selector .{sel}")
+        pos = int(sel[1]) * width
+        whole = b.read_b32(Reg(a.num)) if not a.is_zero else "0"
+        part = b.tmp_b32()
+        b.emit(f"bfe.{'s32' if src_t.startswith('s') else 'u32'} {part}, {whole}, {pos}, {width};")
+        t = b.tmp_f32()
+        b.emit(f"cvt.rn.f32.{'s32' if src_t.startswith('s') else 'u32'} {t}, {part};")
+        b.write_b32(dst, t)
+        return
+    av = b.read_b32(a)
     t = b.tmp_f32()
     b.emit(f"cvt.{mode}.f32.{src_t} {t}, {av};")
     b.write_b32(dst, t)
@@ -1772,45 +1859,85 @@ def _bra(b: PtxBuilder, i: Instr) -> None:
     b.emit(f"@{combined} bra {label};")
 
 
+_BYTE_SELECT = {"": 0, "B0": 0, "B1": 8, "B2": 16, "B3": 24}
+
+
 @handler("P2R")
 def _p2r(b: PtxBuilder, i: Instr) -> None:
-    """Pack predicates into a general register: `P2R Rd, PR, Ra, mask`.
+    """Pack predicates into a general register: `P2R[.Bn] Rd, PR, Ra, mask`.
 
-    Rd = (Ra & ~mask) | (PR & mask), where bit k of PR is Pk. ptxas uses it to park a
-    predicate when more are live than the seven registers hold, as `P2R Rd, PR, RZ, 0x2`,
-    and tests it later with `ISETP.NE ..., Rd, RZ`. Bit 7 (PT) and the byte-select forms
-    (.B1-.B3) have not been seen from ptxas and are refused.
+    Rd = (Ra & ~(mask << 8n)) | ((PR & mask) << 8n), where bit k of PR is Pk and bit 7 is PT
+    (always 1). ptxas parks a single predicate as `P2R Rd, PR, RZ, 0x2` and tests it later with
+    ISETP.NE; TensorRT's implicit-GEMM kernels park four with mask 0x78, two more in byte 1 with
+    P2R.B1, save all eight with 0xff, and restore them with R2P.
 
-    What is validated (p2r_spill): the result is non-zero exactly when the predicate is set,
-    which is all an ISETP.NE reader depends on. Which bit is set follows the PR layout (bit k is
-    Pk) but is not independently checked: placing it at a different bit passes the same test,
-    because no ptxas output seen here reads individual bits back.
+    Evidence for the layout: p2r_spill validates a parked predicate end to end. Public ptxas
+    (11.8 and 12.6) did not emit the byte-select forms or R2P for any kernel tried, but the
+    TensorRT kernels that use them also clear parked predicates with LOP3 masks 0xffffff87 and
+    0xffffe7ff, which are exactly bits 3-6 and bits 11-12: mask 0x78 in byte 0 and 0x18 in
+    byte 1, the layout implemented here.
     """
-    _check_mods(i, set())
+    mods = [m for m in i.mods if m in _BYTE_SELECT]
+    _check_mods(i, set(_BYTE_SELECT))
+    shift = _BYTE_SELECT[mods[0]] if mods else 0
     ops = list(i.operands)
     if len(ops) != 4 or not isinstance(ops[1], PredFile) or not isinstance(ops[3], Imm):
         raise LiftError(f"P2R form not modelled: {i}")
     dst, _, base, mask = ops
     mask = int(mask.value) & 0xFFFFFFFF
-    if mask & ~0x7F:
-        raise LiftError(f"P2R mask {mask:#x} includes bits above P6, whose value is not established")
+    if mask & ~0xFF:
+        raise LiftError(f"P2R mask {mask:#x} has bits beyond the eight predicate registers")
     acc = b.tmp_b32()
-    b.emit(f"and.b32 {acc}, {b.read_b32(base)}, {~mask & 0xFFFFFFFF:#x};")
+    b.emit(f"and.b32 {acc}, {b.read_b32(base)}, {~(mask << shift) & 0xFFFFFFFF:#x};")
+    if mask & 0x80:  # PT reads as 1
+        nxt = b.tmp_b32()
+        b.emit(f"or.b32 {nxt}, {acc}, {0x80 << shift:#x};")
+        acc = nxt
     for k in range(7):
         if mask >> k & 1:
             bit = b.tmp_b32()
-            b.emit(f"selp.b32 {bit}, {1 << k:#x}, 0, {b.read_pred(Pred(k, False))};")
+            b.emit(f"selp.b32 {bit}, {1 << (k + shift):#x}, 0, {b.read_pred(Pred(k, False))};")
             nxt = b.tmp_b32()
             b.emit(f"or.b32 {nxt}, {acc}, {bit};")
             acc = nxt
     b.write_b32(dst, acc)
 
 
-@handler("R2P", "P2UR", "R2UR")
+@handler("R2P")
+def _r2p(b: PtxBuilder, i: Instr) -> None:
+    """Unpack a general register into predicates: `R2P PR, Ra[.Bn], mask`. For every bit k of
+    mask below 7, Pk = bit (8n + k) of Ra; bit 7 would be PT, which cannot be written. Without
+    a mask, all of P0-P6 are written. The inverse of P2R, with the same layout (see there)."""
+    _check_mods(i, set())
+    ops = list(i.operands)
+    if len(ops) not in (2, 3) or not isinstance(ops[0], PredFile) or not isinstance(ops[1], Reg):
+        raise LiftError(f"R2P form not modelled: {i}")
+    src = ops[1]
+    if src.sel not in _BYTE_SELECT:
+        raise LiftError(f"R2P source selector .{src.sel} is not modelled")
+    shift = _BYTE_SELECT[src.sel]
+    if len(ops) == 3:
+        if not isinstance(ops[2], Imm):
+            raise LiftError(f"R2P with a non-immediate mask: {i}")
+        mask = int(ops[2].value) & 0xFF
+    else:
+        mask = 0x7F
+    plain = Reg(src.num, src.size, False, False, False, "")
+    value = b.materialize(b.read_b32(plain))
+    for k in range(7):
+        if mask >> k & 1:
+            bit = b.tmp_b32()
+            b.emit(f"and.b32 {bit}, {value}, {1 << (k + shift):#x};")
+            p = b.tmp_pred()
+            b.emit(f"setp.ne.u32 {p}, {bit}, 0;")
+            b.write_pred(Pred(k, False), p)
+
+
+@handler("P2UR", "R2UR")
 def _predicate_file_move(b: PtxBuilder, i: Instr) -> None:
     raise LiftError(
-        f"{i.key}: moving predicates out of a general register has not been seen from ptxas in "
-        "this project's kernels, so its semantics are not validated and it is not translated")
+        f"{i.key}: moves into the uniform register file (from predicates or a vector register) "
+        "have not been seen in this project's kernels, so they are not validated or translated")
 
 
 @handler("JMP", "JMX", "BRX", "RTT", "CALL.ABS")

@@ -135,13 +135,13 @@ def fetch_nvdisasm(cache: Path | None = None, download: bool = True, quiet: bool
     return exe
 
 
-def disassemble_with(nvdisasm: Path, cubin: bytes) -> str:
+def disassemble_with(nvdisasm: Path, cubin: bytes, extra: list[str] | None = None) -> str:
     """`nvdisasm -c` over an in-memory cubin. The temporary copy is deleted on return."""
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         c = Path(d) / "k.cubin"
         c.write_bytes(cubin)
-        r = subprocess.run([str(nvdisasm), "-c", str(c)], capture_output=True, text=True)
+        r = subprocess.run([str(nvdisasm), "-c", *(extra or []), str(c)], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"nvdisasm failed:\n{r.stderr}")
         return r.stdout
@@ -251,6 +251,10 @@ class ParamLayout:
     cbank_base: int = 0  # byte offset in c[0x0][] where the parameter block starts
     total_size: int = 0
     params: list[Param] = field(default_factory=list)
+    #: the kernel's compiler constants (`.nv.constant2.<kernel>`, read as c[0x2][...]), and
+    #: whether the cubin relocates them, in which case their values are only known after linking
+    bank2: bytes = b""
+    bank2_relocated: bool = False
 
     def sorted_params(self) -> list[Param]:
         return sorted(self.params, key=lambda p: p.ordinal)
@@ -400,9 +404,14 @@ def parse_nv_info(blob: bytes) -> ParamLayout:
 def kernel_params(cubin: bytes) -> dict[str, ParamLayout]:
     """Parameter layout for every kernel in a cubin, from its own metadata."""
     out = {}
-    for name, blob in _sections(cubin).items():
+    sections = _sections(cubin)
+    for name, blob in sections.items():
         if name.startswith(".nv.info.") and blob:
-            out[name[len(".nv.info."):]] = parse_nv_info(blob)
+            kernel = name[len(".nv.info."):]
+            out[kernel] = parse_nv_info(blob)
+            out[kernel].bank2 = sections.get(f".nv.constant2.{kernel}", b"")
+            out[kernel].bank2_relocated = any(n in sections for n in (
+                f".rel.nv.constant2.{kernel}", f".rela.nv.constant2.{kernel}"))
     return out
 
 

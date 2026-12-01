@@ -58,13 +58,15 @@ class UReg:
     num: int
     size: int = 32
     neg: bool = False
+    invert: bool = False    # ~UR4 (bitwise, used by LOP3)
 
     @property
     def is_zero(self) -> bool:
         return self.num == URZ_NUM
 
     def __str__(self) -> str:
-        return ("-" if self.neg else "") + ("URZ" if self.is_zero else f"UR{self.num}")
+        return ("-" if self.neg else "") + ("~" if self.invert else "") + (
+            "URZ" if self.is_zero else f"UR{self.num}")
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,18 @@ class Const:
         if self.absolute:
             s = f"|{s}|"
         return ("-" if self.neg else "") + s
+
+
+@dataclass(frozen=True)
+class ConstIdx:
+    """A register-indexed constant-bank reference, c[bank][Rn+offset], read by LDC. Kernels use
+    it to index into an array inside a by-value struct parameter."""
+    bank: int
+    reg: int
+    offset: int
+
+    def __str__(self) -> str:
+        return f"c[{self.bank:#x}][R{self.reg}+{self.offset:#x}]"
 
 
 @dataclass(frozen=True)
@@ -168,7 +182,7 @@ class Barrier:
         return f"B{self.num}"
 
 
-Operand = Reg | UReg | Pred | Const | Imm | HalfPair | SReg | Mem | Label | Barrier | PredFile
+Operand = Reg | UReg | Pred | Const | ConstIdx | Imm | HalfPair | SReg | Mem | Label | Barrier | PredFile
 
 
 @dataclass
@@ -219,7 +233,8 @@ _REGCOUNT = re.compile(r'SHI_REGISTERS=(\d+)')
 _SEL = (r"H0_H0|H1_H1|H0_H1|H1_H0|H0|H1|B0_B0|B1_B1|B2_B2|B3_B3|B0|B1|B2|B3"
         r"|X4|X8|X16|X32|X64")
 _REG = re.compile(r"^(-)?(\|)?(~)?(R\d+|RZ)(?:\.(64|128))?(?:\.(" + _SEL + r"))?(\|)?$")
-_UREG = re.compile(r"^(-)?(UR\d+|URZ)(?:\.(64|128))?$")
+_UREG = re.compile(r"^(-)?(~)?(UR\d+|URZ)(?:\.(64|128))?$")
+_CONSTIDX = re.compile(r"^c\[(0x[0-9a-f]+)\]\[R(\d+)(?:\+(-?0x[0-9a-f]+))?\]$")
 _PRED = re.compile(r"^(!)?(UP\d|UPT|P\d|PT)$")
 _CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\](\|)?$")
 _HEXIMM = re.compile(r"^(-?)(0x[0-9a-f]+)$")
@@ -278,8 +293,9 @@ def parse_operand(tok: str) -> Operand:
                    neg == "-", bool(abs1 and abs2), inv == "~", sel or "")
     m = _UREG.match(tok)
     if m:
-        neg, name, size = m.groups()
-        return UReg(URZ_NUM if name == "URZ" else int(name[2:]), int(size or 32), neg == "-")
+        neg, inv, name, size = m.groups()
+        return UReg(URZ_NUM if name == "URZ" else int(name[2:]), int(size or 32), neg == "-",
+                    inv == "~")
     m = _PRED.match(tok)
     if m:
         neg, name = m.groups()
@@ -287,6 +303,9 @@ def parse_operand(tok: str) -> Operand:
         digits = name[2:] if uniform else name[1:]
         num = PT_NUM if digits == "T" else int(digits)
         return Pred(num, neg == "!", uniform)
+    m = _CONSTIDX.match(tok)
+    if m:
+        return ConstIdx(int(m.group(1), 16), int(m.group(2)), int(m.group(3) or "0", 16))
     m = _CONST.match(tok)
     if m:
         neg, abs1, bank, off, abs2 = m.groups()

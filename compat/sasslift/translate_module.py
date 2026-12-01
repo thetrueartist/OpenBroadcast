@@ -35,7 +35,7 @@ sys.path.insert(0, str(HERE.parent))
 import lift  # noqa: E402
 import sassir  # noqa: E402
 from toolchain import (disassemble_with, fetch_nvdisasm, frame_size, kernel_params,  # noqa: E402
-                       shared_size)
+                       shared_size, symbol_names)
 
 EM_CUDA = 190
 SUPPORTED_SM = {86}
@@ -87,7 +87,9 @@ def elf_sm(elf: bytes) -> int:
 
 
 def _looks_like_ptx(b: bytes) -> bool:
-    head = b[:4096].lstrip()
+    # Only the text before the first NUL counts: a fatbinary holding compressed PTX keeps
+    # ".version" and ".target" as literal runs, but its header has NULs within the first bytes.
+    head = b[:4096].split(b"\0", 1)[0].lstrip()
     return b".version" in head and (b".target" in head or b".entry" in head)
 
 
@@ -184,7 +186,24 @@ def join_modules(results: list[lift.LiftResult], arch: str = "sm_86") -> str:
     return "\n".join(out)
 
 
-def translate(image: bytes, nvdisasm: Path | None = None) -> Translation:
+_SECTION = re.compile(r"^\s*\.section\s+\.text\.([^,\s]+)", re.M)
+
+
+def split_kernels(sass: str) -> dict[str, str]:
+    """nvdisasm output split into one chunk per .text section, so that one kernel the parser
+    cannot read does not prevent translating the others."""
+    starts = [(m.start(), m.group(1)) for m in _SECTION.finditer(sass)]
+    out = {}
+    for n, (at, name) in enumerate(starts):
+        end = starts[n + 1][0] if n + 1 < len(starts) else len(sass)
+        out[name] = sass[at:end]
+    return out
+
+
+def translate(image: bytes, nvdisasm: Path | None = None,
+              only: set[str] | None = None) -> Translation:
+    """Translate a module image. With `only`, just those kernels: a large library module (TensorRT
+    loads hundreds of kernels at once) is then disassembled and lifted only where it is used."""
     t0 = time.perf_counter()
     tr = Translation(status="unknown", sha256=hashlib.sha256(image).hexdigest())
     kind, elf, status, reason = select_sass(image)
@@ -199,20 +218,30 @@ def translate(image: bytes, nvdisasm: Path | None = None) -> Translation:
         tr.reason = f"sm_{tr.sm} SASS: only sm_86 has been validated"
         tr.seconds = time.perf_counter() - t0
         return tr
+    entries = [n for n in entry_names(elf) if only is None or n in only]
     try:
-        sass = disassemble_with(nvdisasm or fetch_nvdisasm(), elf)
-        parsed = {k.name: k for k in sassir.parse_sass(sass)}
+        extra = None
+        if only is not None:
+            index = {name: i for i, name in symbol_names(elf).items()}
+            extra = ["-fun", ",".join(str(index[n]) for n in entries if n in index)]
+        sass = disassemble_with(nvdisasm or fetch_nvdisasm(), elf, extra) if entries else ""
     except Exception as e:  # noqa: BLE001
         tr.status = "refused"
-        tr.reason = f"cannot disassemble or parse: {type(e).__name__}: {e}"
+        tr.reason = f"cannot disassemble: {type(e).__name__}: {e}"
         tr.seconds = time.perf_counter() - t0
         return tr
+    chunks = split_kernels(sass)
     layouts = kernel_params(elf)
     lifted = []
-    for name in entry_names(elf):
-        k = parsed.get(name)
-        if k is None:
+    for name in entries:
+        chunk = chunks.get(name)
+        if chunk is None:
             tr.kernels.append(KernelReport(name, False, "no code section for this entry"))
+            continue
+        try:
+            k = next(x for x in sassir.parse_sass(chunk) if x.name == name)
+        except Exception as e:  # noqa: BLE001
+            tr.kernels.append(KernelReport(name, False, f"cannot parse: {e}"))
             continue
         try:
             r = lift.lift_kernel(k, layouts.get(name), f"sm_{tr.sm}", shared_size(elf, name),

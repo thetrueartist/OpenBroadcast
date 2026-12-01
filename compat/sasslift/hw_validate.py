@@ -179,7 +179,8 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
         return {"name": name, "status": "unsupported_scalar_dtype",
                 "detail": f"the manifest declares scalar dtype(s) {sorted(set(bad))}, which "
                           "this harness cannot marshal; add them to SCALAR_DTYPES"}
-    scalars = [(s["name"], np.array([s["value"]], dtype=np.dtype(s["dtype"])))
+    scalars = [(s["name"], np.array(s["value"] if isinstance(s["value"], list) else [s["value"]],
+                                    dtype=np.dtype(s["dtype"])))
                for s in entry["scalars"]]
     cuda = Cuda() if simulate else Cuda(library or None)
     info = cuda.device_info(device)

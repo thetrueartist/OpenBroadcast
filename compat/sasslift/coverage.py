@@ -143,6 +143,11 @@ WHY_UNTESTED: dict[str, str] = {
     "S2UR": "ptxas kept special registers in vector registers in every test kernel",
     "YIELD": "a scheduling hint with no effect on results; no test source produced it "
              "(__nanosleep compiles to NANOSLEEP)",
+    "R2P": "TensorRT's implicit-GEMM kernels restore parked predicates with it, but ptxas 11.8 "
+           "and 12.6 restored them with ISETP in every kernel tried (register pressure, calls, "
+           "14-20 live inline-PTX predicates). Checked by a synthetic-SASS round trip with "
+           "P2R.B1, and the layout matches the LOP3 masks those kernels apply to the same "
+           "register",
 }
 
 
