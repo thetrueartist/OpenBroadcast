@@ -6,10 +6,12 @@ name: Maxine harness
 on:
   push:
     branches: [main]
-    tags: ["v*"]
     paths:
       - "compat/maxine_harness/**"
       - ".github/workflows/maxine-harness.yml"
+  # publishing a release (on GitHub or through its API) builds and attaches this workflow's files
+  release:
+    types: [published]
   workflow_dispatch:
 jobs:
   build:

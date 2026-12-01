@@ -292,12 +292,13 @@ python -m pytest -q
 | workflow | what it does |
 |---|---|
 | CI | test suite on Ubuntu and Windows |
-| Build Windows | PyInstaller app, Inno Setup installer and portable zip, smoke test; attached to the release on a `v*` tag |
-| ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; attached to the release on a `v*` tag |
-| Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; attached to the release on a `v*` tag |
+| Build Windows | PyInstaller app, Inno Setup installer and portable zip, smoke test; attached to a release when it is published |
+| ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; attached to a release when it is published |
+| Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; attached to a release when it is published |
 
-A release is made by pushing a tag `vX.Y.Z` (or creating it in the GitHub Releases page); the
-workflows attach the installer, the portable zip, the patched ZLUDA and the harnesses to it.
+A release is made by publishing it on GitHub (Releases › Draft a new release, tag `vX.Y.Z`) or through
+its API; the workflows then build and attach the installer, the portable zip, the patched ZLUDA and the
+harnesses.
 [CHANGELOG.md](CHANGELOG.md) lists the changes.
 
 ## Licences and disclaimer

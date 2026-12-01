@@ -12,7 +12,9 @@ on:
       - compat/zluda-patches/**
       - compat/build_zluda_windows.py
       - .github/workflows/zluda-windows.yml
-    tags: ["v*"]
+  # publishing a release (on GitHub or through its API) builds and attaches this workflow's files
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:

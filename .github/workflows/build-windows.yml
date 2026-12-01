@@ -2,7 +2,9 @@ name: Build Windows
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+  # publishing a release (on GitHub or through its API) builds and attaches this workflow's files
+  release:
+    types: [published]
   workflow_dispatch:
 # a newer push to the same branch supersedes a running build; tag (release) builds always finish
 concurrency:
