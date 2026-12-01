@@ -41,9 +41,9 @@ not show that anything will run.
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on an RX 9070 XT |
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; three blockers in ZLUDA found, two fixed, the third is the engine's SASS-only kernels |
-| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 60/60 self-authored kernels bit-exact against NVIDIA's own PTX (with unwritten registers poisoned); 90/90 corpus kernels compile to `gfx1201` with this project's ZLUDA patch; about 23,000 fuzzed kernels ([sasslift-hardware-readiness.md](sasslift-hardware-readiness.md)) |
+| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 60/60 self-authored kernels bit-exact against NVIDIA's own PTX (with unwritten registers poisoned); 90/90 corpus kernels compile to `gfx1201` with this project's ZLUDA patch; about 23,000 fuzzed kernels ([translator.md](translator.md)) |
 | 5 | Lifting the denoiser engine's SASS-only kernels | section 5c: all 37 lift, assemble and compile to `gfx1201` code objects. Not executed |
-| 6 | Load-time translation inside ZLUDA | `compat/sasslift/translate_module.py` plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`), which also rewrites PTX ZLUDA cannot parse (`wmma`, `red`); tested here with the real translator, not yet inside ZLUDA on a GPU |
+| 6 | Load-time translation inside ZLUDA | the translator's ZLUDA hook plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`), which also rewrites PTX ZLUDA cannot parse (`wmma`, `red`); tested here with the real translator, not yet inside ZLUDA on a GPU |
 | 7 | One command for the hardware test | `compat/amd_validation.py` (section 7); rehearsed here with `--simulate` |
 | 8 | Other audio effects | section 5d: dereverb and dereverb+denoiser fully translate and compile; superres's 18 kernels too, though its mock run stops in initialisation |
 | 9 | Video Effects 0.7.6 and AR 0.8.7 | every effect and feature runs under the mock driver, every SASS kernel used translates and every GPU module loaded compiles for `gfx1201` ([nvidia-runtime-parity.md](nvidia-runtime-parity.md)) |
@@ -343,7 +343,7 @@ done that; section 6 explains why.
 Section 5a shows that the remaining blocker for the denoiser is kernels that exist only as Ampere
 machine code, with no PTX for ZLUDA to translate. Whether those particular kernels may be translated is
 a licensing question (section 6). Translating SASS in general is a separate, general-purpose problem,
-and `compat/sasslift/` addresses it: a translator from `sm_86` SASS to PTX, developed and tested only
+and the SASS translator (now NvidiaTranslator, pinned in `vendor/nvidiatranslator`) addresses it: a translator from `sm_86` SASS to PTX, developed and tested only
 against CUDA kernels written for this project and compiled with NVIDIA's public nvrtc, ptxas and
 nvdisasm. It contains no model weights, no kernels taken from any product and no decryption.
 
@@ -379,9 +379,9 @@ The lifter also found two valid PTX forms that ZLUDA `eb89ae3` does not parse, `
 
 Coverage, limitations and the hardware test are documented separately:
 
-* [sasslift-coverage.md](sasslift-coverage.md): instruction coverage matrix, generated from the source.
-* [sasslift-performance.md](sasslift-performance.md): translation cost and generated code size.
-* [sasslift-hardware-readiness.md](sasslift-hardware-readiness.md): how to run the corpus on an AMD
+* [translator.md](translator.md): the pinned translator revision and its validation gates; its coverage
+  matrix, performance figures and hardware-readiness notes are in the translator's own repository.
+* [translator.md](translator.md): how to run the corpus on an AMD
   GPU, and what is still unknown.
 
 ### 5c. Lifting the denoiser engine's SASS-only kernels [V for compilation; not executed]

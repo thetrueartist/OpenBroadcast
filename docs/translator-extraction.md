@@ -6,8 +6,9 @@ repository (`thetrueartist/nvidiatranslator`, not published). It is positioned a
 GPU binary translation research project and does not depend on OpenBroadcast. Its
 `docs/extraction.md` has the full plan; this is the summary for this repository.
 
-**Nothing changes here yet.** OpenBroadcast keeps using `compat/sasslift/` and
-`compat/zluda-patches/` exactly as before.
+**Done.** `compat/sasslift/` and its duplicated tests are gone: OpenBroadcast consumes a pinned,
+gate-checked revision in `vendor/nvidiatranslator` ([translator.md](translator.md)). The
+application-specific ZLUDA patches stay in `compat/zluda-patches/`.
 
 ## What moved, what stays
 

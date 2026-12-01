@@ -126,7 +126,8 @@ def test_finished_parts_are_skipped_when_run_again(tmp_path, monkeypatch):
     calls = []
 
     def fake_run(cmd, log, timeout=None):
-        calls.append(Path(str(cmd[1])).name)
+        args = [str(c) for c in cmd]
+        calls.append("windows-hw-test" if "windows-hw-test" in args else Path(args[1]).name)
         work = tmp_path / "part_a_work" / "results"
         work.mkdir(parents=True, exist_ok=True)
         (work / "results.json").write_text(json.dumps({"simulated": True, "kernels": [{"status": "ok"}]}))
@@ -137,14 +138,14 @@ def test_finished_parts_are_skipped_when_run_again(tmp_path, monkeypatch):
     argv = ["amd_validation.py", "--simulate", "--dir", str(tmp_path)]
     monkeypatch.setattr(sys, "argv", argv)
     assert amd_validation.main() == 0
-    assert calls == ["windows_hw_test.py"]
+    assert calls == ["windows-hw-test"]
     assert amd_validation.main() == 0
-    assert calls == ["windows_hw_test.py"]                 # resumed: part A not repeated
+    assert calls == ["windows-hw-test"]                    # resumed: part A not repeated
     report = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert "earlier run" in report and "--rerun a" in report
     monkeypatch.setattr(sys, "argv", argv + ["--rerun", "a"])
     assert amd_validation.main() == 0
-    assert calls == ["windows_hw_test.py"] * 2
+    assert calls == ["windows-hw-test"] * 2
     # a hardware run never reuses a simulated result
     state = json.loads((tmp_path / "state.json").read_text())
     assert state["simulate"] is True and state["stages"]["part_a"]["done"]
@@ -156,7 +157,8 @@ def test_app_launcher_points_the_app_at_the_test_folders(tmp_path):
     (tmp_path / "video" / "vfx" / "models").mkdir(parents=True)
     env = launcher.app_env(tmp_path, Path("nvdisasm.exe"))
     assert env["ZLUDA_CC"] == "8.6" and env["SASSLIFT_NVDISASM"] == "nvdisasm.exe"
-    assert Path(env["ZLUDA_SASS_TRANSLATOR"]).name == "translate_module.py"
+    hook = Path(env["ZLUDA_SASS_TRANSLATOR"])           # the pinned translator's ZLUDA hook
+    assert hook.name == "zluda_hook.py" and "vendor" in hook.parts and hook.is_file()
     assert env["OPENBROADCAST_NVIDIA_AFX"] == str(tmp_path / "maxine" / "afx-ampere")
     assert env["OPENBROADCAST_NVIDIA_VFX"] == str(tmp_path / "video" / "vfx")
     assert "OPENBROADCAST_NVIDIA_AR" not in env          # not downloaded: not pointed at
@@ -327,8 +329,8 @@ def test_archive_redacts_the_input_photo_path(tmp_path):
 
 
 def test_corpus_export_never_deletes_an_unrelated_folder(tmp_path, monkeypatch):
-    sys.path.insert(0, str(ROOT / "compat" / "sasslift"))
-    import export_corpus
+    import translator  # noqa: F401  (the pinned NvidiaTranslator)
+    from sasslift import export_corpus
 
     class _TC:
         def available(self):

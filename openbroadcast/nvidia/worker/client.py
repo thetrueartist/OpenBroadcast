@@ -72,7 +72,7 @@ class Channel:
                 self.client.on_stall(self.broken)
                 raise WorkerError(self.broken) from None
             except (EOFError, OSError, ValueError) as e:
-                self.broken = self.client.failure() or f"lost the NVIDIA worker: {type(e).__name__}"
+                self.broken = self.client.failure(wait=2.0) or f"lost the NVIDIA worker: {type(e).__name__}"
                 raise WorkerError(self.broken) from None
         if not reply.get("ok"):
             raise WorkerError(str(reply.get("error", "the worker refused the request")))
@@ -173,9 +173,17 @@ class WorkerClient:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def failure(self) -> str:
-        """Why the worker is gone, with the end of its log, or "" while it runs."""
-        if self.proc is None or self.proc.poll() is None:
+    def failure(self, wait: float = 0.0) -> str:
+        """Why the worker is gone, with the end of its log, or "" while it runs. `wait`: how long to
+        give a process whose connection just closed to finish exiting."""
+        if self.proc is None:
+            return ""
+        if self.proc.poll() is None and wait:
+            try:
+                self.proc.wait(wait)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.proc.poll() is None:
             return ""
         code = self.proc.returncode
         tail = ""

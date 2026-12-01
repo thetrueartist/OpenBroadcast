@@ -1,0 +1,22 @@
+{
+ "repository": "thetrueartist/NvidiaTranslator (private)",
+ "commit": "9860fbdcc6118e81050472f6a257ee06e2029cc0",
+ "vendored": "2026-12-01",
+ "gates": {
+  "result": "pass",
+  "baseline": "docs/baseline/2026-12-01",
+  "summary": {
+   "tests": "pass",
+   "differential validation": "pass",
+   "saved regressions": "pass",
+   "fuzzing": "pass",
+   "AMD offline compilation": "pass",
+   "coverage": "pass",
+   "corpus and expected outputs": "pass",
+   "lift time per SASS instruction": "pass",
+   "lifted PTX size relative to NVIDIA's": "pass",
+   "lifted PTX lines per SASS instruction": "pass"
+  }
+ },
+ "files": 99
+}

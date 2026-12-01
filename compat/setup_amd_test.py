@@ -174,7 +174,8 @@ def main() -> int:
         pcmd[pcmd.index("--zluda") + 1] = str(patched)
         pcmd[pcmd.index("--out") + 1] = str(root / "results-patched")
         if not a.no_translator:
-            pcmd += ["--sass-translator", str(HERE / "sasslift" / "translate_module.py"),
+            import translator
+            pcmd += ["--sass-translator", str(translator.HOOK),
                      "--sasslift-cache", str(root / "sasslift-cache")]
         cmds.append(pcmd)
     print("\nready. matrix command(s):")

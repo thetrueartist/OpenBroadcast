@@ -15,7 +15,7 @@ Runs, each in its own process with a timeout:
   hashes against an index of NVIDIA's public TensorRT build if given, and writes summary.md.
 
 With --sass-translator (needs ZLUDA built with compat/zluda-patches/0002), every ZLUDA run also
-translates SASS-only modules at load time through compat/sasslift/translate_module.py, and the
+translates SASS-only modules at load time through the pinned translator's ZLUDA hook, and the
 summary reports what was translated. The translator's log holds kernel names, statuses and SHA-256
 hashes of the modules, never their contents.
 
@@ -199,15 +199,15 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--sass-translator", default="",
-                    help="compat/sasslift/translate_module.py: translate SASS-only modules at load time "
+                    help="the translator's ZLUDA hook (compat/translator.py HOOK): translate SASS-only modules at load time "
                          "(needs ZLUDA with patch 0002)")
     ap.add_argument("--sasslift-cache", default="", help="where the translator keeps the pinned nvdisasm")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.sass_translator:
-        sys.path.insert(0, str(HERE / "sasslift"))
-        from toolchain import fetch_nvdisasm
+        import translator  # noqa: F401
+        from sasslift.toolchain import fetch_nvdisasm
         nvd = fetch_nvdisasm(Path(a.sasslift_cache) if a.sasslift_cache else None, quiet=False)
         log = out / "sass_translator.jsonl"
         log.unlink(missing_ok=True)

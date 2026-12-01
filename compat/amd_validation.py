@@ -10,7 +10,7 @@ It runs, in order, and records everything under --dir:
      hashes), or else a local build (compat/zluda_fetch.py)
   3. a self-test of the load-time translator (pinned nvdisasm + a cubin written for this project)
   4. part A, the translator on the GPU: the corpus (90 kernels and 4 rewritten variants) through
-     ZLUDA, compared with expected outputs (compat/sasslift/windows_hw_test.py)
+     ZLUDA, compared with expected outputs (the pinned translator's `sasslift windows-hw-test`)
   5. part B, NVIDIA's original pipeline: NVIDIA's Audio Effects 1.6.1.2 runtime and its own
      denoiser_48k model, loaded by NVIDIA's own loader, run through ZLUDA with load-time
      translation of the engine's SASS-only kernels; output quality against a clean reference and
@@ -55,8 +55,8 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SASSLIFT = HERE / "sasslift"
-SELFTEST = SASSLIFT / "data" / "selftest_sm86.cubin"
+import translator  # noqa: E402  (the pinned NvidiaTranslator, importable as sasslift)
+SELFTEST = translator.SELFTEST
 
 
 def run(cmd: list, log: Path, timeout: float | None = None) -> int:
@@ -121,9 +121,8 @@ def environment_problems(env: dict, simulate: bool) -> list[str]:
 # -- step 3 ------------------------------------------------------------------------------------
 
 def translator_selftest(cache: Path) -> dict:
-    sys.path.insert(0, str(SASSLIFT))
-    from toolchain import fetch_nvdisasm
-    import translate_module as tm
+    from sasslift import translate_module as tm
+    from sasslift.toolchain import fetch_nvdisasm
     nvd = fetch_nvdisasm(cache, quiet=False)
     tr = tm.translate(SELFTEST.read_bytes(), nvd)
     ok = tr.status == "translated" and sorted(k.name for k in tr.kernels) == ["ka", "kb"]
@@ -508,7 +507,7 @@ def main() -> int:
         print("4. part A: the translator corpus on the GPU" + (" (SIMULATED)" if a.simulate else ""))
 
         def part_a():
-            cmd = [sys.executable, SASSLIFT / "windows_hw_test.py", "--dir", root / "part_a_work"]
+            cmd = [sys.executable, "-m", "sasslift", "windows-hw-test", "--dir", root / "part_a_work"]
             cmd += ["--simulate"] if a.simulate else ["--zluda", zluda, "--skip-build"]
             rc = run(cmd, logs / "part_a.log")
             work = root / "part_a_work"

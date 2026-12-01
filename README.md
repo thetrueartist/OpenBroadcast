@@ -13,7 +13,7 @@ This repository holds three things, which are easy to confuse:
 |---|---|---|
 | **OpenBroadcast**, the app | A reimplementation of the NVIDIA Broadcast 2.3 feature set with **open models** on ONNX Runtime (DirectML on Windows, so any DirectX 12 GPU; ROCm on Linux; CPU everywhere) | works today; this is what the installer gives you |
 | **NVIDIA engine** (`openbroadcast/nvidia`), optional | Bindings that let the app run **NVIDIA's own** Audio Effects, Video Effects and AR runtimes and models instead, from folders you supply. On an AMD GPU this needs ZLUDA (a CUDA implementation for AMD) with this project's patches | experimental: built and tested offline, **never yet run on an AMD GPU** |
-| **SASS translator** (`compat/sasslift`) | A general-purpose translator from NVIDIA GPU machine code (Ampere SASS) to PTX, which ZLUDA calls at load time for NVIDIA's kernels that ship without PTX. Also prepared as a standalone research project | validated differentially offline; not run on any GPU |
+| **SASS translator** (NvidiaTranslator, pinned in `vendor/nvidiatranslator`) | A general-purpose translator from NVIDIA GPU machine code (Ampere SASS) to PTX, which ZLUDA calls at load time for NVIDIA's kernels that ship without PTX. Also prepared as a standalone research project | validated differentially offline; not run on any GPU |
 
 Nothing NVIDIA ships is in this repository or the installer. Effect IDs, parameters, conflict
 rules, the Files page and the MCP agent API follow Broadcast 2.3, so automations written for
@@ -35,7 +35,7 @@ flowchart LR
     RT --> CUDA{"GPU"}
     CUDA -- "NVIDIA GPU" --> DRV["NVIDIA driver"]
     CUDA -- "AMD GPU" --> ZL["ZLUDA + compat/zluda-patches"]
-    ZL -- "modules without PTX" --> SL["SASS translator<br/>compat/sasslift"]
+    ZL -- "modules without PTX" --> SL["SASS translator<br/>NvidiaTranslator (pinned)"]
     SL -- "PTX" --> ZL
     ZL --> HIP["AMD HIP runtime → Radeon"]
     CORE --> OUT["virtual microphone, speaker<br/>and camera"]
@@ -152,7 +152,7 @@ same command again and finished parts are skipped; `-Rerun a`, `-Rerun b` or `-R
 part, and adding `--video-only <name>` repeats single video configurations. `-Simulate` rehearses it
 without a GPU (CI does this on a fresh Windows machine for every commit). More options and what to
 do if it fails:
-[docs/sasslift-hardware-readiness.md](docs/sasslift-hardware-readiness.md).
+[docs/translator.md](docs/translator.md).
 
 To use the app on NVIDIA's models afterwards:
 
@@ -265,10 +265,10 @@ considerations: [docs/compat-research.md](docs/compat-research.md).
   functions NVIDIA's runtimes call, private driver tables and NVAPI queries they make, and the
   load-time hook that sends modules without PTX through the translator. CI builds ZLUDA with them on
   Windows (`.github/workflows/zluda-windows.yml`).
-* **SASS translator** (`compat/sasslift`): 60 kernels written for this project give bit-identical
+* **SASS translator** (NvidiaTranslator, pinned): 60 kernels written for this project give bit-identical
   results to NVIDIA's own PTX for the same source when both run in the project's PTX interpreter
   (and match NumPy models); about 23,000 fuzzed kernels; 87 Ampere opcodes validated, the rest listed
-  with reasons ([coverage](docs/sasslift-coverage.md)); every kernel the corpus exports compiles to
+  with reasons ([translator](docs/translator.md)); every kernel the corpus exports compiles to
   gfx1201 code objects. Untranslatable instructions are refused by name, never guessed. It is being
   prepared as a standalone project ([plan](docs/translator-extraction.md)).
 * **Mock CUDA driver** (`compat/mockcuda`): runs NVIDIA's runtimes without a GPU, under Wine, to

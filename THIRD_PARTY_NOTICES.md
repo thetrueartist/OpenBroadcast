@@ -51,7 +51,7 @@ its DSP chain.
 | `compat/testdata/vctk_clean_48k.wav` | CC BY 4.0 | VCTK excerpt, attribution in [LICENSE](LICENSE) |
 | `compat/zluda-patches/*.patch` | MIT OR Apache-2.0 | changes to [ZLUDA](https://github.com/vosen/ZLUDA), offered under ZLUDA's terms |
 | `compat/zluda-patches/bc/*.bc` | MIT OR Apache-2.0, and NCSA | ZLUDA's GPU library rebuilt with the patches; links AMD's ROCm Device Libraries (University of Illinois/NCSA licence, Copyright (c) 2014-2016 Advanced Micro Devices, Inc.) |
-| `compat/sasslift/` | MIT | this project's SASS-to-PTX translator; `corpus.zip` and `data/selftest_sm86.cubin` are NVIDIA compiler output of this project's own kernel sources |
+| `vendor/nvidiatranslator/` | MIT | the pinned NvidiaTranslator revision (SASS-to-PTX translator, same author); its `corpus.zip` and `data/selftest_sm86.cubin` are NVIDIA compiler output of that project's own kernel sources; its own notices are in its `THIRD_PARTY_NOTICES.md` |
 | `compat/maxine_harness/*.c` | MIT | this project's harnesses; at build time they include NVIDIA's MIT-licensed Maxine SDK headers, fetched at pinned commits and not committed |
 
 ## Downloaded by the tools, never committed or redistributed
@@ -69,7 +69,7 @@ Every download is pinned by version and SHA-256 (or, for source checkouts, by co
   LLVM exceptions) and AMD's device-library licences in its `licenses\` folder. The hardware test
   checks the zip's published SHA-256 and that its build stamp matches the checkout's patches.
 * NVIDIA's CUDA tools (nvdisasm, and for the translator's own tests nvrtc and ptxas), fetched by
-  `compat/sasslift/toolchain.py` from NVIDIA's public redistributable archive at pinned versions with
+  the translator's `sasslift toolchain` from NVIDIA's public redistributable archive at pinned versions with
   SHA-256 checks, under the [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/eula/).
 * NVIDIA's Audio Effects 1.6.1.2, Video Effects 0.7.6 and AR 0.8.7 runtime installers, NVIDIA's AFX
   sample (at commit `07125d71`; its `effects_demo.exe` and test WAV are checked) and the TensorRT 10.4.0

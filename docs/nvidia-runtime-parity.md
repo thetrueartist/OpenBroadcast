@@ -137,9 +137,9 @@ the video binding on the same photo as the VFX harness and compares the images.
 
 ## Translator coverage
 
-Instruction-level coverage is in [sasslift-coverage.md](sasslift-coverage.md) (85 Ampere opcodes
+Instruction-level coverage is in [translator.md](translator.md) (85 Ampere opcodes
 validated, with every other opcode listed with its status and reason) and the hardware-readiness
-summary in [sasslift-hardware-readiness.md](sasslift-hardware-readiness.md). Constructs validated
+summary in [translator.md](translator.md). Constructs validated
 on this project's own kernels for the video runtimes:
 
 - tensor cores: `HMMA.16816.F16/.F32`, `IMMA.16832.S8.S8`, `LDSM` x1/x2/x4/.MT88;
@@ -165,7 +165,7 @@ as zeroing Rn only. 84 of the 305 kernels the mock runs used read the stale Rn+1
 across every video and AR feature and audio super-resolution, so before the fix they could have
 computed wrong results on the GPU. The interpreter had hidden it by starting every register at zero.
 It now poisons unwritten registers, and `regcheck.py` checks lifted PTX for reads of unwritten
-registers (details in [sasslift-hardware-readiness.md](sasslift-hardware-readiness.md)). Compiling
+registers (details in [translator.md](translator.md)). Compiling
 for gfx1201 is unaffected: the counts above are unchanged.
 
 Some forms have only synthetic-SASS tests because no available ptxas (11.8, 12.6, 12.9) emits them

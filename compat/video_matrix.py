@@ -236,12 +236,10 @@ def input_ppm(src: str, dest: Path) -> Path | None:
 # -- running ----------------------------------------------------------------------------------------
 
 def translator_env(out: Path, cache: str) -> dict:
-    sys.path.insert(0, str(HERE / "sasslift"))
-    from toolchain import fetch_nvdisasm
+    import translator
+    from sasslift.toolchain import fetch_nvdisasm
     nvd = fetch_nvdisasm(Path(cache) if cache else None, quiet=False)
-    return {"ZLUDA_SASS_TRANSLATOR": str(HERE / "sasslift" / "translate_module.py"),
-            "ZLUDA_SASS_PYTHON": sys.executable, "SASSLIFT_NVDISASM": str(nvd),
-            "ZLUDA_SASS_TRANSLATOR_LOG": str(out / "sass_translator.jsonl")}
+    return translator.hook_env(nvd, out / "sass_translator.jsonl")
 
 
 def run_one(cmd: list[str], env: dict, log_dir: Path, name: str, timeout: float) -> dict:

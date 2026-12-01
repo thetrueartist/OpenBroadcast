@@ -19,7 +19,7 @@ Myelin-generated kernels of NVIDIA's denoiser engine this way (`docs/compat-rese
 
 With this patch, when a module has no PTX at all, ZLUDA collects its sm_86 ELF images (a raw cubin
 passed to `cuModuleLoadData`, or ELF entries of a fatbinary) and, if `ZLUDA_SASS_TRANSLATOR` is set,
-pipes each through `compat/sasslift/translate_module.py --stdin`. The PTX that comes back is compiled
+pipes each through the translator's hook (`sasslift translate --stdin`). The PTX that comes back is compiled
 and loaded like any other. Modules that carry PTX are not affected.
 
 | variable | meaning |
@@ -30,7 +30,7 @@ and loaded like any other. Modules that carry PTX are not affected.
 
 PTX that ZLUDA's parser does not accept is handled by the same hook: a PTX module with a `wmma` or
 `red` statement is piped through `translate_module.py --stdin`, which rewrites those statements
-(`compat/sasslift/ptx_rewrite.py`) and returns PTX that ZLUDA compiles. NVIDIA's Video Effects
+(the translator's `ptx_rewrite`) and returns PTX that ZLUDA compiles. NVIDIA's Video Effects
 Upscale kernels use f16 `wmma` (m16n16k16, m32n8k16) with fragments built by hand, so the rewrite
 reproduces the fragment layout ptxas uses for sm_86 (two `mma.m16n8k16` per `wmma.mma`, per-lane
 loads and stores in the `mma` fragment layouts); the AR BodyDetection/BodyPoseEstimation kernels use
@@ -38,7 +38,7 @@ loads and stores in the `mma` fragment layouts); the AR BodyDetection/BodyPoseEs
 (three shapes, both layouts, f16/f32 accumulators, shared/global/generic addresses, with and without
 a stride) is compared bit for bit with ptxas's own SASS for the same kernels, lifted by the
 translator, and with NumPy matrix products (`wmma_products`, `wmma_memory`, `wmma_matmul` in
-`compat/sasslift/testkernels.py`); swapping a tile, dropping the duplicated registers or
+the translator's `testkernels.py`); swapping a tile, dropping the duplicated registers or
 transposing a fragment makes those tests fail. Other `wmma` types (bf16, tf32, integer, f64) are
 refused, and the module is then compiled unchanged and fails as before.
 

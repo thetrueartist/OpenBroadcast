@@ -28,11 +28,11 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "sasslift"))
 sys.path.insert(0, str(HERE.parent))
 import fatbin_census as fb  # noqa: E402
-import ptx_rewrite  # noqa: E402
-import translate_module as tm  # noqa: E402
+import translator  # noqa: E402,F401  (the pinned NvidiaTranslator)
+from sasslift import ptx_rewrite  # noqa: E402
+from sasslift import translate_module as tm  # noqa: E402
 
 
 def resolved_kernels(log: Path) -> tuple[dict[int, set[str]], collections.Counter]:

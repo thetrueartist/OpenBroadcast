@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sasslift"
+version = "0.1.0"
+description = "Static translation of NVIDIA GPU machine code (SASS) to PTX, with differential validation"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "thetrueartist" }]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.optional-dependencies]
+# compressed fatbinary entries (LZ4 block, zstd); without them such entries are refused
+fatbin = ["lz4>=4", "zstandard>=0.22"]
+test = ["pytest>=7", "lz4>=4", "zstandard>=0.22"]
+
+[project.scripts]
+sasslift = "sasslift.__main__:main"
+
+[project.urls]
+Documentation = "https://github.com/thetrueartist/NvidiaTranslator/tree/main/docs"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sasslift = ["corpus.zip", "data/*", "kernels/*", "regressions/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: long-running tests (fuzz regression replay)"]
