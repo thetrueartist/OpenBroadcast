@@ -18,14 +18,28 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# a Python 3.10+ as @{ Exe = ...; Pre = @(arguments before the script) }
+# A Python for which every requirement publishes Windows wheels: 3.10 to 3.14, 3.12 preferred.
+# "py -3" alone picks the newest installed Python, which can be too new for them.
+$Supported = @("3.12", "3.13", "3.11", "3.14", "3.10")
+function Get-PyVersion($c) {
+    # a missing version makes py.exe write to stderr, which Windows PowerShell 5.1 turns into a
+    # terminating error under "Stop" when stderr is redirected
+    $ErrorActionPreference = "Continue"
+    $probe = $c.Pre + @("-c", "import sys; print('%d.%d' % sys.version_info[:2])")
+    $v = & $c.Exe @probe 2>$null
+    if ($LASTEXITCODE -eq 0 -and $v) { return "$v".Trim() }
+    return $null
+}
 function Find-Python {
-    $candidates = @(@{ Exe = "py"; Pre = @("-3") }, @{ Exe = "python"; Pre = @() })
-    foreach ($c in $candidates) {
-        if (-not (Get-Command $c.Exe -ErrorAction SilentlyContinue)) { continue }
-        $probe = $c.Pre + @("-c", "import sys; print('%d.%d' % sys.version_info[:2])")
-        $v = & $c.Exe @probe 2>$null
-        if ($LASTEXITCODE -eq 0 -and $v -and ([version]$v -ge [version]"3.10")) { return $c }
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        foreach ($ver in $Supported) {
+            $c = @{ Exe = "py"; Pre = @("-$ver") }
+            if ((Get-PyVersion $c) -eq $ver) { return $c }
+        }
+    }
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        $c = @{ Exe = "python"; Pre = @() }
+        if ($Supported -contains (Get-PyVersion $c)) { return $c }
     }
     return $null
 }
@@ -33,7 +47,7 @@ function Find-Python {
 Write-Host "== OpenBroadcast hardware test bootstrap ($root)"
 $problems = @()
 $py = Find-Python
-if (-not $py) { $problems += "Python 3.10 or newer: winget install -e --id Python.Python.3.12  (then open a new terminal)" }
+if (-not $py) { $problems += "Python 3.10 to 3.14 (3.12 recommended; newer versions lack wheels for some packages): winget install -e --id Python.Python.3.12  (then open a new terminal)" }
 if (-not $Simulate) {
     $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files\7-Zip\7z.exe")
     if (-not $sevenZip) { $problems += "7-Zip: winget install -e --id 7zip.7zip" }

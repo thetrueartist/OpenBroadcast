@@ -99,7 +99,7 @@ public pages into a folder outside this repository and sends nothing anywhere.
 
 You need, on Windows with the AMD driver installed:
 
-* Python 3.10 or newer, Git and 7-Zip:
+* Python 3.12 (3.10 to 3.14 work; newer Pythons lack Windows wheels for some packages), Git and 7-Zip:
 
   ```bash
   winget install -e --id Python.Python.3.12
