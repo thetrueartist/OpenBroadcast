@@ -37,6 +37,16 @@ def _selftest() -> int:
         rep["cameras"] = [c.name for c in list_cameras()]
     except Exception as e:  # noqa: BLE001
         rep["camera_error"] = str(e)
+    # NVIDIA's original-model engine: the bindings must be packaged even though they are only
+    # imported once the engine is chosen (a missing module here fails the build's smoke test)
+    import importlib
+    from . import nvidia
+    rep["nvidia_engine"] = {
+        "modules": [m for m in ("afx", "vfx", "ar", "stack")
+                    if importlib.import_module(f".nvidia.{m}", __package__)],
+        "audio_runtime": str(nvidia.afx_runtime_dir() or ""),
+        "video_runtime": str(nvidia.vfx_runtime_dir() or ""),
+        "ar_runtime": str(nvidia.ar_runtime_dir() or "")}
     print(json.dumps(rep, indent=2))
     return 0
 

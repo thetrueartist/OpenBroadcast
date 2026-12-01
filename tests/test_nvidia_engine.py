@@ -55,7 +55,9 @@ def runtime(tmp_path_factory):
         pytest.skip("no C compiler")
     d = tmp_path_factory.mktemp("afx-runtime")
     (d / "stub.c").write_text(STUB)
-    subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(d / "libnv_audiofx.so"), str(d / "stub.c")],
+    from openbroadcast.nvidia.afx import NvAFX
+    # the binding's own file name for this platform (NVAudioEffects.dll on Windows)
+    subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(d / NvAFX.LIBRARY), str(d / "stub.c")],
                    check=True)
     (d / "models").mkdir()
     for stem in ("denoiser_48k", "dereverb_48k", "dereverb_denoiser_48k"):
@@ -252,7 +254,8 @@ def vfx_runtime(tmp_path_factory):
         pytest.skip("no C compiler")
     d = tmp_path_factory.mktemp("vfx-runtime")
     (d / "stub.c").write_text(VFX_STUB)
-    for name in ("libNVCVImage.so", "libNVVideoEffects.so"):
+    from openbroadcast.nvidia.vfx import NvVFX
+    for name in NvVFX.LIBS:
         subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(d / name), str(d / "stub.c")], check=True)
     (d / "models").mkdir()
     return d
@@ -421,7 +424,8 @@ def ar_runtime(tmp_path_factory):
         pytest.skip("no C compiler")
     d = tmp_path_factory.mktemp("ar-runtime")
     (d / "stub.c").write_text(AR_STUB)
-    for name in ("libNVCVImage.so", "libnvARPose.so"):
+    from openbroadcast.nvidia.ar import NvAR
+    for name in NvAR.LIBS:
         subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(d / name), str(d / "stub.c")], check=True)
     (d / "models").mkdir()
     return d

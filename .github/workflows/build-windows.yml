@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          $ver = "1.0.0"
+          $ver = (python -c "from openbroadcast.branding import APP_VERSION; print(APP_VERSION)").Trim()
           if ("${{ github.ref_type }}" -eq "tag") { $ver = "${{ github.ref_name }}".TrimStart("v") }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer\openbroadcast.iss
       - name: Zip portable build

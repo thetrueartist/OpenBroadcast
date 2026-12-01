@@ -1,6 +1,6 @@
 # PyInstaller spec — build with:  pyinstaller --noconfirm openbroadcast.spec
 import os
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs, collect_submodules
 
 datas, binaries, hiddenimports = [], [], []
 for pkg in ("pyvirtualcam", "cv2_enumerate_cameras", "sounddevice", "_sounddevice_data", "soundfile",
@@ -24,6 +24,8 @@ if os.path.isdir("vcam"):
 if os.path.isdir("skills"):
     datas.append(("skills", "skills"))
 hiddenimports += ["PySide6.QtSvg", "scipy.special._cdflib", "scipy.signal"]
+# every OpenBroadcast module, including the NVIDIA engine bindings, which are imported lazily
+hiddenimports += collect_submodules("openbroadcast")
 
 a = Analysis(["launcher.py"], pathex=["."], binaries=binaries, datas=datas,
              hiddenimports=hiddenimports, excludes=["tkinter", "matplotlib", "PyQt5", "PyQt6", "IPython"],
