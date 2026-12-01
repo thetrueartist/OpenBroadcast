@@ -1853,3 +1853,45 @@ def test_translate_module_driver_protocol(tmp_path):
     bad = subprocess.run([sys.executable, str(script), "--stdin", "--nvdisasm", str(tc.nvdisasm)],
                          input=b"not a module", capture_output=True)
     assert bad.returncode == 30 and not bad.stdout
+
+
+def test_zluda_hook_from_patch_0002_against_the_real_translator(tmp_path):
+    """Build sass_translator.rs exactly as patch 0002 adds it, as a standalone crate, and run its
+    unit tests plus a round trip through translate_module.py with a cubin built here."""
+    import os
+    import shutil
+    import subprocess
+    if shutil.which("cargo") is None:
+        pytest.skip("cargo not installed")
+    tc = _toolchain_or_skip()
+    patch = (ROOT / "compat" / "zluda-patches" / "0002-translate-sass-only-modules.patch").read_text()
+    section = patch.split("diff --git a/zluda/src/impl/sass_translator.rs")[1].split("\n@@")[1]
+    source = "\n".join(line[1:] for line in section.splitlines()[1:] if line.startswith("+"))
+    crate = tmp_path / "hook"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text('[package]\nname = "hook"\nversion = "0.0.0"\nedition = "2021"\n')
+    (crate / "src" / "sass_translator.rs").write_text(source + "\n")
+    (crate / "src" / "lib.rs").write_text('''pub mod sass_translator;
+#[test]
+fn round_trip() {
+    use sass_translator::*;
+    let cubin = std::fs::read(std::env::var("HOOK_CUBIN").unwrap()).unwrap();
+    assert_eq!(unsafe { cuda_elf_len(cubin.as_ptr().cast()) }, Some(cubin.len()));
+    assert_eq!(cuda_elf_sm(&cubin), Some(86));
+    let ptx = translate(&cubin).expect("no PTX");
+    assert!(ptx.contains(".entry ka") && ptx.contains(".entry kb"));
+    assert!(translate(b"not a cubin").is_none());
+}
+''')
+    cubin = tmp_path / "two.cubin"
+    cubin.write_bytes(tc.assemble(tc.compile_cu(_TWO_KERNELS, "sm_86"), "sm_86"))
+    env = dict(os.environ, ZLUDA_SASS_TRANSLATOR=str(SL / "translate_module.py"),
+               ZLUDA_SASS_PYTHON=sys.executable, SASSLIFT_NVDISASM=str(tc.nvdisasm),
+               ZLUDA_SASS_TRANSLATOR_LOG=str(tmp_path / "log.jsonl"), HOOK_CUBIN=str(cubin),
+               CARGO_TARGET_DIR=str(tmp_path / "target"))
+    r = subprocess.run(["cargo", "test", "--quiet", "--offline"], cwd=crate, env=env,
+                       capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    assert "4 passed" in r.stdout
+    log = (tmp_path / "log.jsonl").read_text()
+    assert '"status":"translated"' in log and '"status":"unknown"' in log

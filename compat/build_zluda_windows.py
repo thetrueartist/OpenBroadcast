@@ -3,7 +3,8 @@
     python compat\\build_zluda_windows.py --dir C:\\maxine\\zluda-build
 
 Steps: check the build tools, clone vosen/ZLUDA at the pinned commit with submodules and Git LFS
-files, apply compat/zluda-patches/0001-*.patch, install the rebuilt GPU library bitcode from
+files, apply compat/zluda-patches/0*.patch in order (0001: PTX coverage, private tables, NVAPI,
+cuBLASLt; 0002: load-time translation of SASS-only modules), install the rebuilt GPU library bitcode from
 compat/zluda-patches/bc/ (ZLUDA's build embeds the committed .bc files rather than compiling the
 .cpp), then run ZLUDA's own packaging step, `cargo xtask zip --profile release`, exactly as its CI
 does on windows-2022. The unpacked result lands in <dir>\\zluda and can be passed to run_matrix.py.
@@ -66,9 +67,9 @@ def main() -> int:
         for t in missing:
             print(f"  {WINGET[t]}")
         return 1
-    patch = sorted(PATCH_DIR.glob("0001-*.patch"))
-    if not patch:
-        sys.exit(f"patch not found in {PATCH_DIR}")
+    patches = sorted(PATCH_DIR.glob("0*.patch"))
+    if not patches:
+        sys.exit(f"no patches found in {PATCH_DIR}")
     root = Path(a.dir)
     src = root / "ZLUDA"
     root.mkdir(parents=True, exist_ok=True)
@@ -80,7 +81,8 @@ def main() -> int:
     run(["git", "clean", "-fd"], cwd=src)  # files added by a previous patch application (target/ is ignored)
     run(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=src)
     run(["git", "lfs", "pull"], cwd=src)
-    run(["git", "apply", "--whitespace=nowarn", str(patch[0])], cwd=src)
+    for patch in patches:
+        run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=src)
     bc_dir = PATCH_DIR / "bc"
     bcs = sorted(bc_dir.glob("*.bc")) if bc_dir.is_dir() else []
     if not bcs:

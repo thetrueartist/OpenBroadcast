@@ -1,14 +1,40 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-`0001-ptx-coverage-for-nvidia-maxine-and-tensorrt.patch` applies to
-[vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026):
+Two patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+applied in order:
 
 ```
 git -C ZLUDA checkout eb89ae3b23b2abaf8480e496fdd5d51f0651d330
 git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-and-tensorrt.patch
+git -C ZLUDA apply ../compat/zluda-patches/0002-translate-sass-only-modules.patch
 ```
 
-## What it changes
+`compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0002: load-time translation of SASS-only modules
+
+ZLUDA compiles PTX and ignores NVIDIA machine code, so a module that carries only an sm_86 cubin
+used to load as an empty module, and every kernel lookup in it failed. TensorRT loads the
+Myelin-generated kernels of NVIDIA's denoiser engine this way (`docs/compat-research.md`, 5a).
+
+With this patch, when a module has no PTX at all, ZLUDA collects its sm_86 ELF images (a raw cubin
+passed to `cuModuleLoadData`, or ELF entries of a fatbinary) and, if `ZLUDA_SASS_TRANSLATOR` is set,
+pipes each through `compat/sasslift/translate_module.py --stdin`. The PTX that comes back is compiled
+and loaded like any other. Modules that carry PTX are not affected.
+
+| variable | meaning |
+|---|---|
+| `ZLUDA_SASS_TRANSLATOR` | path of `translate_module.py`; unset turns the feature off |
+| `ZLUDA_SASS_PYTHON` | Python to run it with (default `python`) |
+| `ZLUDA_SASS_TRANSLATOR_LOG` | file to append the translator's one-line JSON reports to (default: standard error) |
+
+Since a raw cubin reaches the driver as a bare pointer, the patch computes its length from the ELF
+section and program headers. That length equals the file length for all 37 cubins NVIDIA's loader
+passed to the mock driver. The new code (`zluda/src/impl/sass_translator.rs`) has unit tests, and
+an integration test that runs it against the real translator with a cubin built for this project;
+both pass. It has not run inside ZLUDA on a GPU.
+
+## 0001: what it changes
 
 | Area | Change | Why |
 |---|---|---|
