@@ -235,3 +235,14 @@ def test_zluda_build_never_writes_its_output_over_its_source(tmp_path):
     with pytest.raises(SystemExit, match="Git checkout"):
         build_zluda_windows.remove_output(out)
     assert (out / ".git").exists()
+
+
+def test_build_stamp_ignores_line_endings_of_the_checkout(tmp_path):
+    """Git on Windows can check the patches out with CRLF: the stamp of a CI build must still match
+    the user's checkout, whatever its line-ending setting."""
+    for crlf, d in ((False, tmp_path / "lf"), (True, tmp_path / "crlf")):
+        (d / "bc").mkdir(parents=True)
+        text = b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+        (d / "0001-x.patch").write_bytes(text.replace(b"\n", b"\r\n") if crlf else text)
+        (d / "bc" / "lib.bc").write_bytes(b"BC\xc0\xde\r\n")     # binary: hashed as is
+    assert build_zluda_windows.build_stamp(tmp_path / "lf") == build_zluda_windows.build_stamp(tmp_path / "crlf")

@@ -94,13 +94,18 @@ def remove_output(path: Path) -> None:
     shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
 
 
-def build_stamp() -> str:
+def build_stamp(patch_dir: Path | None = None) -> str:
     """What a build was made from: the ZLUDA commit and the hash of every patch and bitcode file.
-    A folder whose _build.txt equals this can be reused instead of rebuilt."""
+    A folder whose _build.txt equals this can be reused instead of rebuilt. Patches are hashed with
+    their line endings normalised, since Git on Windows may check them out with CRLF."""
     import hashlib
+    d = patch_dir or PATCH_DIR
     lines = [f"ZLUDA {ZLUDA_COMMIT}"]
-    for f in sorted(PATCH_DIR.glob("0*.patch")) + sorted((PATCH_DIR / "bc").glob("*.bc")):
-        lines.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(PATCH_DIR).as_posix()}")
+    for f in sorted(d.glob("0*.patch")) + sorted((d / "bc").glob("*.bc")):
+        data = f.read_bytes()
+        if f.suffix == ".patch":
+            data = data.replace(b"\r\n", b"\n")
+        lines.append(f"{hashlib.sha256(data).hexdigest()}  {f.relative_to(d).as_posix()}")
     return "\n".join(lines) + "\n"
 
 
