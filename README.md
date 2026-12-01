@@ -295,10 +295,12 @@ python -m pytest -q
 | Build Windows | PyInstaller app, Inno Setup installer and portable zip, smoke test; attached to a release when it is published |
 | ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; attached to a release when it is published |
 | Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; attached to a release when it is published |
+| Release | runs the three builds above and publishes a release with all their files and `SHA256SUMS` |
 
-A release is made by publishing it on GitHub (Releases › Draft a new release, tag `vX.Y.Z`) or through
-its API; the workflows then build and attach the installer, the portable zip, the patched ZLUDA and the
-harnesses.
+A release is made by running the **Release** workflow (Actions › Release › Run workflow) with the
+version: it builds the installer, the portable zip, the patched ZLUDA and the harnesses from one
+commit, checks them, and publishes `vX.Y.Z` with `docs/release-notes/X.Y.Z.md` as its description.
+Publishing a release by hand on GitHub also starts the three build workflows, which attach their files.
 [CHANGELOG.md](CHANGELOG.md) lists the changes.
 
 ## Licences and disclaimer

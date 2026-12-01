@@ -1,0 +1,87 @@
+name: Release
+
+# Builds everything a release carries and publishes it, in one run: the app's installer and portable
+# zip, the patched ZLUDA and the hardware test's harnesses, from the same commit. Run it from the
+# Actions tab (or the API) with the version; docs/release-notes/<version>.md is the description.
+# A release created with the workflow's own token does not start other workflows, so the builds run
+# here as steps rather than in reaction to the release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "version without the v, e.g. 1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version, notes and tag
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          app=$(python3 -c "import sys; sys.path.insert(0, '.'); from openbroadcast.branding import APP_VERSION; print(APP_VERSION)")
+          [ "$app" = "$VERSION" ] || { echo "openbroadcast/branding.py says $app, not $VERSION"; exit 1; }
+          test -s "docs/release-notes/$VERSION.md" || { echo "docs/release-notes/$VERSION.md is missing"; exit 1; }
+          if gh api "repos/${{ github.repository }}/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "tag v$VERSION already exists"; exit 1
+          fi
+
+  app:
+    needs: check
+    uses: ./.github/workflows/build-windows.yml
+  zluda:
+    needs: check
+    uses: ./.github/workflows/zluda-windows.yml
+  harness:
+    needs: check
+    uses: ./.github/workflows/maxine-harness.yml
+
+  publish:
+    needs: [app, zluda, harness]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Check and list the files
+        run: |
+          cd assets
+          ls -la
+          for f in OpenBroadcast-Setup-${{ inputs.version }}.exe OpenBroadcast-portable-win64.zip \
+                   zluda-openbroadcast-win64.zip zluda-openbroadcast-win64.zip.sha256 \
+                   maxine-harness-win64.zip maxine-harness-win64.zip.sha256; do
+            test -s "$f" || { echo "missing $f"; exit 1; }
+          done
+          # the ZLUDA checksum is written on Windows (CRLF); compare without the CR
+          tr -d '\r' < zluda-openbroadcast-win64.zip.sha256 | sha256sum -c -
+          tr -d '\r' < maxine-harness-win64.zip.sha256 | sha256sum -c -
+          sha256sum OpenBroadcast-Setup-*.exe OpenBroadcast-portable-win64.zip zluda-openbroadcast-win64.zip \
+                    maxine-harness-win64.zip > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: OpenBroadcast ${{ inputs.version }}
+          body_path: docs/release-notes/${{ inputs.version }}.md
+          files: |
+            assets/OpenBroadcast-Setup-*.exe
+            assets/OpenBroadcast-portable-win64.zip
+            assets/zluda-openbroadcast-win64.zip
+            assets/zluda-openbroadcast-win64.zip.sha256
+            assets/maxine-harness-win64.zip
+            assets/maxine-harness-win64.zip.sha256
+            assets/SHA256SUMS

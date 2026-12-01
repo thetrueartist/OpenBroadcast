@@ -6,6 +6,8 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  # also run as a step of the Release workflow, which collects every build's files
+  workflow_call:
 # a newer push to the same branch supersedes a running build; tag (release) builds always finish
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
