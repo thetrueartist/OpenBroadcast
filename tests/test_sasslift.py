@@ -1759,3 +1759,97 @@ def test_interpreter_sizes_extern_shared_from_the_launch():
     ptxinterp.run_kernel(ptx, params, mem, (1, 1, 1), (1, 1, 1), dynamic_shared=64)
     assert int.from_bytes(mem.read(out, 4), "little") == 7
     assert "dyn" in ptxinterp.parse_ptx(ptx).extern_shared
+
+
+# -- run-time module translation (translate_module.py) ------------------------------------------
+
+_TWO_KERNELS = r"""
+extern "C" __global__ void ka(const int *x, int *y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = (x[i] ^ 0x5a5a) * 3 + i;
+}
+extern "C" __global__ void kb(const int *x, int *y, int n) {
+    extern __shared__ int s[];
+    int t = threadIdx.x;
+    int i = blockIdx.x * blockDim.x + t;
+    s[t] = x[i] >> 2;
+    __syncthreads();
+    y[i] = s[(t + 5) % blockDim.x] - s[t];
+}
+"""
+
+
+def _fatbin(entries):
+    """A fatbinary container: entries are (kind, arch, payload) with kind 1 = PTX, 2 = SASS."""
+    import struct
+    body = b""
+    for kind, arch, payload in entries:
+        payload += b"\0" * (-len(payload) % 8)
+        hdr = bytearray(64)
+        struct.pack_into("<HHIQ", hdr, 0, kind, 0x0101, 64, len(payload))
+        struct.pack_into("<I", hdr, 28, arch)
+        struct.pack_into("<Q", hdr, 56, len(payload))
+        body += bytes(hdr) + payload
+    return struct.pack("<IHHQ", 0xBA55ED50, 1, 16, len(body)) + body
+
+
+def test_translate_module_joins_every_kernel_and_matches_nvidia_ptx():
+    import numpy as np
+    import translate_module as tm
+    tc = _toolchain_or_skip()
+    ptx = tc.compile_cu(_TWO_KERNELS, "sm_86")
+    cubin = tc.assemble(ptx, "sm_86")
+    tr = tm.translate(cubin, tc.nvdisasm)
+    assert tr.status == "translated" and tr.exit_code == 0, tr.report()
+    assert sorted(k.name for k in tr.kernels) == ["ka", "kb"] and all(k.ok for k in tr.kernels)
+    assert tr.ptx.count(".entry ") == 2 and tr.ptx.count(".version") == 1
+    assert ".extern .shared" in tr.ptx
+    n, block = 128, 64
+    x = np.random.default_rng(5).integers(-2**31, 2**31 - 1, n, dtype=np.int64).astype(np.int32)
+    for name in ("ka", "kb"):
+        outs = []
+        for module in (ptx, tr.ptx):
+            mem = ptxinterp.Memory()
+            xa, ya = mem.alloc(4 * n), mem.alloc(4 * n)
+            mem.write(xa, x.tobytes())
+            prog = ptxinterp.parse_ptx(module, name)
+            vals = [xa.to_bytes(8, "little"), ya.to_bytes(8, "little"), n.to_bytes(4, "little")]
+            params = {p.name: v for p, v in zip(prog.params, vals)}
+            runner = ptxinterp.run_kernel_block if name == "kb" else ptxinterp.run_kernel
+            runner(module, params, mem, (n // block, 1, 1), (block, 1, 1),
+                   dynamic_shared=4 * block, entry=name)
+            outs.append(np.frombuffer(mem.read(ya, 4 * n), dtype=np.int32))
+        assert np.array_equal(outs[0], outs[1]), name
+
+
+def test_translate_module_classifies_images():
+    import translate_module as tm
+    tc = _toolchain_or_skip()
+    ptx = tc.compile_cu(_TWO_KERNELS, "sm_86")
+    sm86, sm80 = tc.assemble(ptx, "sm_86"), tc.assemble(tc.compile_cu(_TWO_KERNELS, "sm_80"), "sm_80")
+    assert tm.translate(_fatbin([(2, 86, sm86)]), tc.nvdisasm).status == "translated"
+    both = tm.translate(_fatbin([(2, 86, sm86), (1, 86, ptx.encode())]), tc.nvdisasm)
+    assert both.status == "use_ptx" and both.exit_code == tm.EXIT_NOT_SASS and not both.ptx
+    assert tm.translate(ptx.encode(), tc.nvdisasm).status == "use_ptx"
+    old = tm.translate(sm80, tc.nvdisasm)
+    assert old.status == "refused" and "sm_80" in old.reason and old.exit_code == tm.EXIT_REFUSED
+    assert "no sm_86" in tm.translate(_fatbin([(2, 80, sm80)]), tc.nvdisasm).reason
+    assert tm.translate(b"\x00" * 64, tc.nvdisasm).status == "unknown"
+
+
+def test_translate_module_driver_protocol(tmp_path):
+    """The --stdin protocol a driver uses: image in, PTX out, exit code, one JSON line on stderr."""
+    import json
+    import subprocess
+    tc = _toolchain_or_skip()
+    cubin = tc.assemble(tc.compile_cu(_TWO_KERNELS, "sm_86"), "sm_86")
+    script = SL / "translate_module.py"
+    r = subprocess.run([sys.executable, str(script), "--stdin", "--nvdisasm", str(tc.nvdisasm)],
+                       input=cubin, capture_output=True)
+    assert r.returncode == 0, r.stderr.decode()
+    assert r.stdout.decode().count(".entry ") == 2
+    report = json.loads(r.stderr.decode().strip().splitlines()[-1])
+    assert report["status"] == "translated" and report["sm"] == 86
+    bad = subprocess.run([sys.executable, str(script), "--stdin", "--nvdisasm", str(tc.nvdisasm)],
+                         input=b"not a module", capture_output=True)
+    assert bad.returncode == 30 and not bad.stdout

@@ -200,10 +200,15 @@ TYPE_WIDTH = {"b8": 8, "s8": 8, "u8": 8, "b16": 16, "u16": 16, "s16": 16, "f16":
               "f64": 64, "pred": 1, "f16x2": 32}
 
 
-def parse_ptx(text: str) -> Program:
-    m = _ENTRY.search(text)
+def parse_ptx(text: str, entry: str | None = None) -> Program:
+    """Parse one kernel of a module: `entry` by name, or the first one."""
+    m = None
+    for cand in _ENTRY.finditer(text):
+        if entry is None or cand.group(1) == entry:
+            m = cand
+            break
     if not m:
-        raise InterpError("no .entry found")
+        raise InterpError(f"no .entry {entry or ''} found".replace("  ", " "))
     prog = Program(m.group(1))
     for pm in _PARAM.finditer(m.group(2)):
         _align, ty, name, arr = pm.groups()
@@ -1258,10 +1263,10 @@ def _alloc_shared(prog: "Program", mem: "Memory", dynamic_shared: int) -> dict[s
 
 def run_kernel_warp(ptx: str, params: dict[str, bytes], mem: Memory,
                     grid: tuple[int, int, int], block: tuple[int, int, int],
-                    dynamic_shared: int = 0) -> None:
+                    dynamic_shared: int = 0, entry: str | None = None) -> None:
     """Execute the grid in lockstep groups. Each block runs as one group, so shared memory and
     barriers behave, and the block size must be a multiple of the warp width."""
-    prog = parse_ptx(ptx)
+    prog = parse_ptx(ptx, entry)
     size = block[0] * block[1] * block[2]
     if size % Group.WARP:
         raise InterpError("lockstep mode needs a block size that is a multiple of 32")
@@ -1280,14 +1285,15 @@ run_kernel_block = run_kernel_warp
 
 
 def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int, int, int],
-               block: tuple[int, int, int], dynamic_shared: int = 0) -> None:
+               block: tuple[int, int, int], dynamic_shared: int = 0,
+               entry: str | None = None) -> None:
     """Execute every thread of the grid, one at a time, over a shared memory image.
 
     Shared arrays are allocated per block, as in lockstep mode, so kernels that use shared
     memory without threads cooperating (each thread using only its own slot) can run here.
     Lockstep mode would reject the divergence of their guard branch.
     """
-    prog = parse_ptx(ptx)
+    prog = parse_ptx(ptx, entry)
     missing = [p.name for p in prog.params if p.name not in params]
     if missing:
         raise InterpError(f"no value supplied for parameter(s) {missing}")

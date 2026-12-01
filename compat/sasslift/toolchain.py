@@ -48,6 +48,15 @@ COMPONENTS = {
 }
 DEFAULT_ARCH = "sm_86"
 
+#: The one NVIDIA tool translation needs at run time, per platform. Same version on both, so a
+#: module disassembles to the same text, and so lifts to the same PTX, on Linux and Windows.
+NVDISASM_BY_PLATFORM = {
+    "linux": COMPONENTS["nvdisasm"],
+    "win32": ("cuda_nvdisasm/windows-x86_64/cuda_nvdisasm-windows-x86_64-12.6.77-archive.zip",
+              "f3e52fc4cb3bab0e097c7f5d1ee19ff90bf40f3304aef02281dfde989b5d008c",
+              "cuda_nvdisasm-windows-x86_64-12.6.77-archive"),
+}
+
 
 def default_cache() -> Path:
     env = os.environ.get("SASSLIFT_CACHE")
@@ -86,6 +95,56 @@ def fetch(cache: Path | None = None, quiet: bool = False) -> Path:
         with tarfile.open(archive) as t:
             t.extractall(cache, filter="data")
     return cache
+
+
+def fetch_nvdisasm(cache: Path | None = None, download: bool = True, quiet: bool = True) -> Path:
+    """Path to the pinned nvdisasm for this platform, downloading and verifying it if needed.
+
+    SASSLIFT_NVDISASM overrides the location (for an nvdisasm from an installed CUDA toolkit).
+    """
+    env = os.environ.get("SASSLIFT_NVDISASM")
+    if env:
+        return Path(env)
+    plat = "win32" if sys.platform.startswith("win") else "linux"
+    rel, digest, outdir = NVDISASM_BY_PLATFORM[plat]
+    cache = Path(cache) if cache else default_cache()
+    exe = cache / outdir / "bin" / ("nvdisasm.exe" if plat == "win32" else "nvdisasm")
+    if exe.exists():
+        return exe
+    if not download:
+        raise FileNotFoundError(f"nvdisasm not found at {exe}")
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = cache / Path(rel).name
+    if not archive.exists() or _sha256(archive) != digest:
+        if not quiet:
+            print("  downloading nvdisasm", flush=True)
+        tmp = archive.with_suffix(archive.suffix + ".part")
+        with urllib.request.urlopen(REDIST + rel, timeout=300) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        tmp.replace(archive)
+    got = _sha256(archive)
+    if got != digest:
+        raise RuntimeError(f"nvdisasm: sha256 mismatch\n  expected {digest}\n  got      {got}")
+    if archive.suffix == ".zip":
+        import zipfile
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(cache)
+    else:
+        with tarfile.open(archive) as t:
+            t.extractall(cache, filter="data")
+    return exe
+
+
+def disassemble_with(nvdisasm: Path, cubin: bytes) -> str:
+    """`nvdisasm -c` over an in-memory cubin. The temporary copy is deleted on return."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        c = Path(d) / "k.cubin"
+        c.write_bytes(cubin)
+        r = subprocess.run([str(nvdisasm), "-c", str(c)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"nvdisasm failed:\n{r.stderr}")
+        return r.stdout
 
 
 class Toolchain:
@@ -158,14 +217,7 @@ class Toolchain:
             return c.read_bytes()
 
     def disassemble(self, cubin: bytes) -> str:
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            c = Path(d) / "k.cubin"
-            c.write_bytes(cubin)
-            r = subprocess.run([str(self.nvdisasm), "-c", str(c)], capture_output=True, text=True)
-            if r.returncode != 0:
-                raise RuntimeError(f"nvdisasm failed:\n{r.stderr}")
-            return r.stdout
+        return disassemble_with(self.nvdisasm, cubin)
 
     def cu_to_sass(self, source: str, arch: str = DEFAULT_ARCH) -> tuple[str, str, bytes]:
         """Returns (nvidia_ptx, sass_text, cubin) for one CUDA source."""

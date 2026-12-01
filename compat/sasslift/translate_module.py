@@ -1,0 +1,238 @@
+"""Translate a CUDA module image into one PTX module, for a driver that only accepts PTX.
+
+This is the run-time entry point. A CUDA driver (ZLUDA with this project's patch, or the mock
+driver) hands over the image an application passed to cuModuleLoadData and gets back PTX, or the
+reason it cannot be translated. The image is handled in memory; nothing derived from it is kept.
+
+    python compat/sasslift/translate_module.py IMAGE [--out module.ptx] [--report report.json]
+    python compat/sasslift/translate_module.py --stdin < IMAGE > module.ptx
+
+Driver protocol (--stdin): the image on stdin. Exit 0 and the PTX on stdout when every entry
+kernel was translated; exit 10 and the PTX of the translated kernels when some were refused (a
+refused kernel is then missing from the module, so looking it up fails with its name); exit 20
+when nothing could be translated; exit 30 when the image is not SASS-only (it carries PTX, which
+the driver should use, or is not a CUDA image at all). One line of JSON describing the result
+goes to stderr in every case.
+
+Only sm_86 SASS is accepted: it is the architecture every validation in this project used.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import struct
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+
+import lift  # noqa: E402
+import sassir  # noqa: E402
+from toolchain import (disassemble_with, fetch_nvdisasm, frame_size, kernel_params,  # noqa: E402
+                       shared_size)
+
+EM_CUDA = 190
+SUPPORTED_SM = {86}
+EXIT_OK, EXIT_PARTIAL, EXIT_REFUSED, EXIT_NOT_SASS = 0, 10, 20, 30
+FATBIN_MAGIC = 0xBA55ED50
+
+
+@dataclass
+class KernelReport:
+    name: str
+    ok: bool
+    error: str = ""
+    sass_instructions: int = 0
+    device_specific: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Translation:
+    #: translated | partial | refused | use_ptx | unknown
+    status: str
+    image_kind: str = ""
+    sm: int = 0
+    sha256: str = ""
+    reason: str = ""
+    ptx: str = ""
+    kernels: list[KernelReport] = field(default_factory=list)
+    seconds: float = 0.0
+
+    @property
+    def exit_code(self) -> int:
+        return {"translated": EXIT_OK, "partial": EXIT_PARTIAL,
+                "refused": EXIT_REFUSED}.get(self.status, EXIT_NOT_SASS)
+
+    def report(self) -> dict:
+        d = asdict(self)
+        d.pop("ptx")
+        return d
+
+
+# -- image formats ---------------------------------------------------------------------------
+
+def _is_cuda_elf(b: bytes) -> bool:
+    return len(b) >= 52 and b[:4] == b"\x7fELF" and struct.unpack_from("<H", b, 18)[0] == EM_CUDA
+
+
+def elf_sm(elf: bytes) -> int:
+    """The SM version a CUDA ELF targets: the low byte of e_flags (0x56 for sm_86)."""
+    return struct.unpack_from("<I", elf, 48)[0] & 0xFF
+
+
+def _looks_like_ptx(b: bytes) -> bool:
+    head = b[:4096].lstrip()
+    return b".version" in head and (b".target" in head or b".entry" in head)
+
+
+def select_sass(image: bytes) -> tuple[str, bytes | None, str, str]:
+    """Pick what to translate: (image_kind, sm_86 cubin or None, status if None, reason)."""
+    if _is_cuda_elf(image):
+        return "elf", image, "", ""
+    if len(image) >= 16 and struct.unpack_from("<I", image, 0)[0] == FATBIN_MAGIC:
+        import fatbin_census as fb
+        has_ptx, sass = False, []
+        for _off, entries in fb.iter_containers(image):
+            for kind, arch, p, hsize, psize in entries:
+                if kind == "PTX":
+                    has_ptx = True
+                elif kind == "SASS":
+                    sass.append((arch, p, hsize, psize))
+        if has_ptx:
+            return "fatbin", None, "use_ptx", "the fatbinary carries PTX, which the driver should use"
+        for arch, p, hsize, psize in sass:
+            if arch in SUPPORTED_SM:
+                try:
+                    return "fatbin", fb.decode_entry(image, p, hsize, psize), "", ""
+                except Exception as e:  # noqa: BLE001
+                    return "fatbin", None, "refused", f"cannot decompress the sm_{arch} entry: {e}"
+        archs = sorted({a for a, *_ in sass})
+        return ("fatbin", None, "refused",
+                f"no sm_86 SASS entry (has {['sm_%d' % a for a in archs]})")
+    if _looks_like_ptx(image):
+        return "ptx", None, "use_ptx", "the image is PTX, which the driver should use"
+    return "unknown", None, "unknown", "not a CUDA ELF, fatbinary or PTX image"
+
+
+def entry_names(elf: bytes) -> list[str]:
+    """Kernel entry points: functions with their own `.nv.info.<name>` section, in file order."""
+    shoff = struct.unpack_from("<Q", elf, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x3A)
+    strtab_off = struct.unpack_from("<Q", elf, shoff + shstrndx * shentsize + 24)[0]
+    names = []
+    for i in range(shnum):
+        nm = struct.unpack_from("<I", elf, shoff + i * shentsize)[0]
+        end = elf.index(b"\0", strtab_off + nm)
+        name = elf[strtab_off + nm:end].decode()
+        if name.startswith(".nv.info."):
+            names.append(name[len(".nv.info."):])
+    return names
+
+
+# -- translation -----------------------------------------------------------------------------
+
+_HEADER_PREFIXES = ("//", ".version", ".target", ".address_size")
+
+
+def _body(ptx: str) -> list[str]:
+    """A lifted single-kernel module without its header, ready to join with others."""
+    lines = ptx.splitlines()
+    i = 0
+    while i < len(lines) and (not lines[i].strip() or lines[i].startswith(_HEADER_PREFIXES)):
+        i += 1
+    return lines[i:]
+
+
+def join_modules(results: list[lift.LiftResult], arch: str = "sm_86") -> str:
+    out = ["// Translated from sm_86 SASS at load time by compat/sasslift.",
+           f".version {lift.PTX_VERSION}", f".target {arch}", ".address_size 64", ""]
+    for r in results:
+        out += _body(r.ptx)
+        out.append("")
+    return "\n".join(out)
+
+
+def translate(image: bytes, nvdisasm: Path | None = None) -> Translation:
+    t0 = time.perf_counter()
+    tr = Translation(status="unknown", sha256=hashlib.sha256(image).hexdigest())
+    kind, elf, status, reason = select_sass(image)
+    tr.image_kind = kind
+    if elf is None:
+        tr.status, tr.reason = status, reason
+        tr.seconds = time.perf_counter() - t0
+        return tr
+    tr.sm = elf_sm(elf)
+    if tr.sm not in SUPPORTED_SM:
+        tr.status = "refused"
+        tr.reason = f"sm_{tr.sm} SASS: only sm_86 has been validated"
+        tr.seconds = time.perf_counter() - t0
+        return tr
+    try:
+        sass = disassemble_with(nvdisasm or fetch_nvdisasm(), elf)
+        parsed = {k.name: k for k in sassir.parse_sass(sass)}
+    except Exception as e:  # noqa: BLE001
+        tr.status = "refused"
+        tr.reason = f"cannot disassemble or parse: {type(e).__name__}: {e}"
+        tr.seconds = time.perf_counter() - t0
+        return tr
+    layouts = kernel_params(elf)
+    lifted = []
+    for name in entry_names(elf):
+        k = parsed.get(name)
+        if k is None:
+            tr.kernels.append(KernelReport(name, False, "no code section for this entry"))
+            continue
+        try:
+            r = lift.lift_kernel(k, layouts.get(name), f"sm_{tr.sm}", shared_size(elf, name),
+                                 frame_size(elf, name))
+        except Exception as e:  # noqa: BLE001
+            tr.kernels.append(KernelReport(name, False, f"lifter error: {type(e).__name__}: {e}",
+                                           len(k.instrs)))
+            continue
+        tr.kernels.append(KernelReport(name, r.ok, r.error, len(k.instrs), r.device_specific))
+        if r.ok:
+            lifted.append(r)
+    if not tr.kernels:
+        tr.status, tr.reason = "refused", "the cubin has no kernel entry points"
+    elif not lifted:
+        tr.status, tr.reason = "refused", "no kernel could be translated"
+    else:
+        tr.ptx = join_modules(lifted, f"sm_{tr.sm}")
+        tr.status = "translated" if len(lifted) == len(tr.kernels) else "partial"
+    tr.seconds = time.perf_counter() - t0
+    return tr
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image", nargs="?", help="module image (cubin, fatbinary or PTX)")
+    ap.add_argument("--stdin", action="store_true", help="driver protocol: image on stdin")
+    ap.add_argument("--out", default="", help="write the PTX here (default: stdout)")
+    ap.add_argument("--report", default="", help="also write the JSON report here")
+    ap.add_argument("--nvdisasm", default="", help="nvdisasm to use (default: pinned download)")
+    a = ap.parse_args()
+    if a.stdin == bool(a.image):
+        ap.error("give an IMAGE path or --stdin, not both")
+    image = sys.stdin.buffer.read() if a.stdin else Path(a.image).read_bytes()
+    tr = translate(image, Path(a.nvdisasm) if a.nvdisasm else None)
+    report = tr.report()
+    print(json.dumps(report, separators=(",", ":")), file=sys.stderr)
+    if a.report:
+        Path(a.report).write_text(json.dumps(report, indent=1))
+    if tr.ptx:
+        if a.out:
+            Path(a.out).write_text(tr.ptx)
+        else:
+            sys.stdout.write(tr.ptx)
+            sys.stdout.flush()
+    return tr.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
