@@ -320,5 +320,6 @@
  "The folder holding NVAudioEffects.dll and its models folder, from NVIDIA's public Audio Effects download.": "Der Ordner mit NVAudioEffects.dll und seinem models-Ordner, aus NVIDIAs öffentlichem Audio-Effects-Download.",
  "The folder holding NVVideoEffects.dll, NVCVImage.dll and its models folder, from NVIDIA's public Video Effects download.": "Der Ordner mit NVVideoEffects.dll, NVCVImage.dll und seinem models-Ordner, aus NVIDIAs öffentlichem Video-Effects-Download.",
  "Video effects engine": "Engine für Videoeffekte",
- "With the NVIDIA video engine, auto frame and eye contact use NVIDIA's face box detection and gaze redirection from this folder (nvARPose.dll and its models folder).": "Mit NVIDIAs Video-Engine nutzen automatische Bildausschnitte und Augenkontakt NVIDIAs Gesichtserkennung und Blickkorrektur aus diesem Ordner (nvARPose.dll und sein models-Ordner)."
+ "With the NVIDIA video engine, auto frame and eye contact use NVIDIA's face box detection and gaze redirection from this folder (nvARPose.dll and its models folder).": "Mit NVIDIAs Video-Engine nutzen automatische Bildausschnitte und Augenkontakt NVIDIAs Gesichtserkennung und Blickkorrektur aus diesem Ordner (nvARPose.dll und sein models-Ordner).",
+ "Files are processed with OpenBroadcast's own models. NVIDIA's engine, chosen in Settings, applies to live effects only.": "Dateien werden mit den eigenen Modellen von OpenBroadcast verarbeitet. NVIDIAs Engine, in den Einstellungen gewählt, gilt nur für Live-Effekte."
 }

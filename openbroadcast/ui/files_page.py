@@ -102,6 +102,14 @@ class JobRow(QFrame):
 
 
 class FilesPage(QWidget):
+    def _update_engine_note(self) -> None:
+        st = self.engine.state
+        self.engine_note.setVisible("nvidia" in (st.setting("audio_engine", ""), st.setting("video_engine", "")))
+
+    def showEvent(self, e):  # noqa: N802
+        self._update_engine_note()
+        super().showEvent(e)
+
     def __init__(self, engine, bridge, colors: dict):
         super().__init__()
         self.setObjectName("Page")
@@ -130,6 +138,11 @@ class FilesPage(QWidget):
         left.addWidget(label("Files", "H1"))
         left.addWidget(label(tr("Apply effects to recordings. Supported: {formats}",
                                 formats=", ".join(sorted(SUPPORTED_EXT))), "Muted", wrap=True))
+        # file processing always uses OpenBroadcast's models; say so when NVIDIA's are chosen for live
+        self.engine_note = label(tr("Files are processed with OpenBroadcast's own models. NVIDIA's engine, "
+                                    "chosen in Settings, applies to live effects only."), "EngineFallback", wrap=True)
+        left.addWidget(self.engine_note)
+        self._update_engine_note()
         drop = QFrame()
         drop.setObjectName("Card")
         drop.setMinimumHeight(120)

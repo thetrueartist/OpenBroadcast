@@ -712,8 +712,8 @@ class Background(VideoEffect):
             except Exception as e:  # noqa: BLE001
                 log.warning("NVIDIA compositing failed (%s); using OpenBroadcast's", e)
                 err = e
-        matte = ("NVIDIA GreenScreen matte, " if ctx.hub.maxine is not None else
-                 f"{ctx.hub.segmenter_backend} matte, ")
+        seg = {"rvm": "RVM", "modnet": "MODNet"}.get(ctx.hub.segmenter_backend, ctx.hub.segmenter_backend)
+        matte = "NVIDIA GreenScreen matte, " if ctx.hub.maxine is not None else f"{seg} matte, "
         self.used(engines.OPEN, matte + "OpenBroadcast compositing",
                   self.why_not_nvidia(ctx.hub, err))
         if self.effect_id == "background_blur":

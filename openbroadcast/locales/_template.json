@@ -105,6 +105,7 @@
  "File processing completed. Audio/video effects resumed.": "",
  "File processing started. Audio/video effects paused.": "",
  "Files": "",
+ "Files are processed with OpenBroadcast's own models. NVIDIA's engine, chosen in Settings, applies to live effects only.": "",
  "Fill colour": "",
  "First time walkthrough": "",
  "Frame rate multiplier.": "",
