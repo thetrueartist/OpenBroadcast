@@ -5,8 +5,16 @@
  *
  *   vfx_harness.exe <runtime dir> <effect> [--mode N] [--strength F] [--width W] [--height H]
  *                   [--scale S] [--frames N] [--input image.ppm] [--save out_prefix]
+ *                   [--composite 1]
  *
  * effect: GreenScreen | BackgroundBlur | Denoising | SuperRes | ArtifactReduction | Upscale
+ *
+ * --composite 1 (GreenScreen): after segmentation, composite the frame over a background picture
+ * (NvCVImage_Composite, background replacement) and over a constant colour
+ * (NvCVImage_CompositeOverConstant, background removal) with NVIDIA's own compositing, and check
+ * each result against the same composite computed here. Three mattes: a synthetic soft-edged one
+ * through NVIDIA's CPU code (which runs anywhere, so it checks this harness's formula) and through
+ * the GPU code, and NVIDIA's own matte from the segmentation through the GPU code.
  *
  * Output: one JSON object per line on stdout, {"step": ..., "status": ..., ...}, ending with
  * {"step": "result", ...}. Image formats and parameters follow NVIDIA's own sample apps.
@@ -39,6 +47,8 @@ typedef NvCV_Status (*pAlloc)(NvCVImage *, unsigned, unsigned, NvCVImage_PixelFo
 typedef void (*pDealloc)(NvCVImage *);
 typedef NvCV_Status (*pTransfer)(const NvCVImage *, NvCVImage *, float, CUstream, NvCVImage *);
 typedef const char *(*pErrStr)(NvCV_Status);
+typedef NvCV_Status (*pComposite)(const NvCVImage *, const NvCVImage *, const NvCVImage *, NvCVImage *, CUstream);
+typedef NvCV_Status (*pCompositeConst)(const NvCVImage *, const NvCVImage *, const void *, NvCVImage *, CUstream);
 typedef NvCV_Status (*pAllocState)(NvVFX_Handle, NvVFX_StateObjectHandle *);
 typedef NvCV_Status (*pDeallocState)(NvVFX_Handle, NvVFX_StateObjectHandle);
 typedef NvCV_Status (*pSetStateArray)(NvVFX_Handle, NvVFX_ParameterSelector, NvVFX_StateObjectHandle *);
@@ -47,7 +57,7 @@ static struct {
   pCreate create; pDestroy destroy; pSetString setString; pSetU32 setU32; pSetF32 setF32;
   pSetImage setImage; pSetStream setStream; pLoad load; pRun run; pStreamCreate streamCreate;
   pStreamSync streamSync; pGetVersion getVersion; pAlloc alloc; pDealloc dealloc;
-  pTransfer transfer; pErrStr errStr;
+  pTransfer transfer; pErrStr errStr; pComposite composite; pCompositeConst compositeConst;
   pAllocState allocState; pDeallocState deallocState; pSetStateArray setStateArray;
 } F;
 
@@ -147,6 +157,81 @@ static void stats(const NvCVImage *im, const char *name, const char *save) {
   }
 }
 
+/* Compare a GPU composite with the same composite computed here from the inputs and NVIDIA's matte:
+   out = (fg * m + bg * (255 - m)) / 255 per component, where bg is an image or a constant colour.
+   Rounding inside NVIDIA's kernels is not documented, so a difference of up to 2 is accepted.
+   "partial" counts soft-edge matte pixels (0 < m < 255): with none, the check says little. */
+static void check_composite(const char *name, const NvCVImage *fg, const NvCVImage *bg,
+                            const unsigned char *color, const NvCVImage *mat, const NvCVImage *out) {
+  if (!out->pixels) return;
+  const int tol = 2;
+  int maxd = 0;
+  long long over = 0, partial = 0, fore = 0;
+  for (unsigned y = 0; y < out->height; ++y) {
+    const unsigned char *f = (const unsigned char *)fg->pixels + (size_t)y * fg->pitch;
+    const unsigned char *m = (const unsigned char *)mat->pixels + (size_t)y * mat->pitch;
+    const unsigned char *o = (const unsigned char *)out->pixels + (size_t)y * out->pitch;
+    const unsigned char *b = bg ? (const unsigned char *)bg->pixels + (size_t)y * bg->pitch : NULL;
+    for (unsigned x = 0; x < out->width; ++x) {
+      int a = m[x];
+      partial += a > 0 && a < 255;
+      fore += a >= 128;
+      for (unsigned c = 0; c < 3; ++c) {
+        int bv = b ? b[3 * x + c] : color[c];
+        double e = (f[3 * x + c] * (double)a + bv * (double)(255 - a)) / 255.0;
+        int d = abs((int)o[3 * x + c] - (int)lround(e));
+        maxd = d > maxd ? d : maxd;
+        over += d > tol;
+      }
+    }
+  }
+  printf("{\"step\": \"check %s\", \"ok\": true, \"match\": %s, \"max_abs_diff\": %d, "
+         "\"over_tolerance\": %lld, \"tolerance\": %d, \"matte_partial\": %lld, \"matte_foreground\": %lld}\n",
+         name, over ? "false" : "true", maxd, over, tol, partial, fore);
+  fflush(stdout);
+}
+
+/* Largest difference between two images of the same size and format (u8 chunky). */
+static void check_same(const char *name, const NvCVImage *a, const NvCVImage *b) {
+  const int tol = 2;
+  int maxd = 0;
+  long long over = 0;
+  for (unsigned y = 0; y < a->height; ++y) {
+    const unsigned char *p = (const unsigned char *)a->pixels + (size_t)y * a->pitch;
+    const unsigned char *q = (const unsigned char *)b->pixels + (size_t)y * b->pitch;
+    for (unsigned x = 0; x < a->width * a->numComponents; ++x) {
+      int d = abs((int)p[x] - (int)q[x]);
+      maxd = d > maxd ? d : maxd;
+      over += d > tol;
+    }
+  }
+  printf("{\"step\": \"check %s\", \"ok\": true, \"match\": %s, \"max_abs_diff\": %d, "
+         "\"over_tolerance\": %lld, \"tolerance\": %d}\n", name, over ? "false" : "true", maxd, over, tol);
+  fflush(stdout);
+}
+
+/* A matte with a wide soft edge, every value from 0 to 255, around the synthetic subject. */
+static void synth_matte(unsigned char *px, unsigned w, unsigned h, int pitch) {
+  for (unsigned y = 0; y < h; ++y)
+    for (unsigned x = 0; x < w; ++x) {
+      double dx = ((double)x - w * 0.5) / (w * 0.22), dy = ((double)y - h * 0.55) / (h * 0.38);
+      double v = 255.0 * (1.3 - sqrt(dx * dx + dy * dy)) / 0.6;
+      px[(size_t)y * pitch + x] = (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+}
+
+/* The background picture for replacement: diagonal stripes, unlike anything in the input. */
+static void synth_background(unsigned char *px, unsigned w, unsigned h, int pitch) {
+  for (unsigned y = 0; y < h; ++y)
+    for (unsigned x = 0; x < w; ++x) {
+      unsigned char *p = px + (size_t)y * pitch + 3 * x;
+      int stripe = ((x + y) / 24) & 1;
+      p[0] = (unsigned char)(stripe ? 230 : 25);
+      p[1] = (unsigned char)(40 + 170 * y / h);
+      p[2] = (unsigned char)(200 - 150 * x / w);
+    }
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: vfx_harness <runtime dir> <effect> [options]\n");
@@ -155,6 +240,7 @@ int main(int argc, char **argv) {
   const char *rt = argv[1], *effect = argv[2], *input = NULL, *save = NULL;
   unsigned mode = 0, w = 640, h = 360, frames = 3;
   float strength = 0.5f, scale = 2.0f;
+  int composite = 0;
   for (int i = 3; i + 1 < argc; i += 2) {
     if (!strcmp(argv[i], "--mode")) mode = (unsigned)atoi(argv[i + 1]);
     else if (!strcmp(argv[i], "--strength")) strength = (float)atof(argv[i + 1]);
@@ -164,6 +250,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--frames")) frames = (unsigned)atoi(argv[i + 1]);
     else if (!strcmp(argv[i], "--input")) input = argv[i + 1];
     else if (!strcmp(argv[i], "--save")) save = argv[i + 1];
+    else if (!strcmp(argv[i], "--composite")) composite = atoi(argv[i + 1]);
   }
   SetDllDirectoryA(rt);
   HMODULE cv = LoadLibraryA("NVCVImage.dll"), vfx = LoadLibraryA("NVVideoEffects.dll");
@@ -187,6 +274,8 @@ int main(int argc, char **argv) {
   F.dealloc = (pDealloc)need(cv, "NvCVImage_Dealloc");
   F.transfer = (pTransfer)need(cv, "NvCVImage_Transfer");
   F.errStr = (pErrStr)need(cv, "NvCV_GetErrorStringFromCode");
+  F.composite = (pComposite)need(cv, "NvCVImage_Composite");
+  F.compositeConst = (pCompositeConst)need(cv, "NvCVImage_CompositeOverConstant");
   F.allocState = (pAllocState)need(vfx, "NvVFX_AllocateState");
   F.deallocState = (pDeallocState)need(vfx, "NvVFX_DeallocateState");
   F.setStateArray = (pSetStateArray)need(vfx, "NvVFX_SetStateObjectHandleArray");
@@ -204,10 +293,15 @@ int main(int argc, char **argv) {
   int is_sr = !strcmp(effect, "SuperRes") || !strcmp(effect, "Upscale");
   unsigned ow = is_sr ? (unsigned)lroundf(w * scale) : w, oh = is_sr ? (unsigned)lroundf(h * scale) : h;
 
-  NvCVImage srcCpu, srcGpu, maskGpu, dstGpu, dstCpu, tmp;
+  NvCVImage srcCpu, srcGpu, maskGpu, dstGpu, dstCpu, tmp, bgCpu, bgGpu, compGpu, compCpu, colorCpu, colorGpu;
+  NvCVImage softCpu, softGpu, refCpu;
   memset(&srcCpu, 0, sizeof srcCpu); memset(&srcGpu, 0, sizeof srcGpu);
   memset(&maskGpu, 0, sizeof maskGpu); memset(&dstGpu, 0, sizeof dstGpu);
   memset(&dstCpu, 0, sizeof dstCpu); memset(&tmp, 0, sizeof tmp);
+  memset(&bgCpu, 0, sizeof bgCpu); memset(&bgGpu, 0, sizeof bgGpu);
+  memset(&compGpu, 0, sizeof compGpu); memset(&compCpu, 0, sizeof compCpu);
+  memset(&colorCpu, 0, sizeof colorCpu); memset(&colorGpu, 0, sizeof colorGpu);
+  memset(&softCpu, 0, sizeof softCpu); memset(&softGpu, 0, sizeof softGpu); memset(&refCpu, 0, sizeof refCpu);
   NvVFX_Handle eff = NULL;
   NvVFX_StateObjectHandle state[1] = {NULL};
   CUstream stream = NULL;
@@ -301,11 +395,56 @@ int main(int argc, char **argv) {
   stats(&srcCpu, "input", save);
   stats(&dstCpu, "output", save);
 
+  if (composite && !strcmp(effect, "GreenScreen")) {
+    static const unsigned char removal_color[3] = {64, 177, 0};  /* BGR */
+    STEP("alloc CPU background", F.alloc(&bgCpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    synth_background((unsigned char *)bgCpu.pixels, w, h, bgCpu.pitch);
+    STEP("alloc CPU soft matte", F.alloc(&softCpu, w, h, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    synth_matte((unsigned char *)softCpu.pixels, w, h, softCpu.pitch);
+    STEP("alloc CPU composite", F.alloc(&compCpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    STEP("alloc CPU reference", F.alloc(&refCpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    /* NVIDIA's CPU code: no GPU involved, so this checks the formula check_composite uses */
+    STEP("NvCVImage_Composite (CPU, soft matte)", F.composite(&srcCpu, &bgCpu, &softCpu, &refCpu, NULL));
+    check_composite("composite cpu", &srcCpu, &bgCpu, NULL, &softCpu, &refCpu);
+    STEP("alloc GPU background", F.alloc(&bgGpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("alloc GPU soft matte", F.alloc(&softGpu, w, h, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("alloc GPU composite", F.alloc(&compGpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("upload background", F.transfer(&bgCpu, &bgGpu, 1.0f, stream, &tmp));
+    STEP("upload soft matte", F.transfer(&softCpu, &softGpu, 1.0f, stream, &tmp));
+    STEP("NvCVImage_Composite (GPU, soft matte)", F.composite(&srcGpu, &bgGpu, &softGpu, &compGpu, stream));
+    STEP("download composite", F.transfer(&compGpu, &compCpu, 1.0f, stream, &tmp));
+    F.streamSync(stream);
+    check_composite("composite gpu", &srcCpu, &bgCpu, NULL, &softCpu, &compCpu);
+    check_same("composite gpu vs cpu", &compCpu, &refCpu);
+    /* background replacement as the application does it: NVIDIA's matte from the segmentation */
+    STEP("NvCVImage_Composite (GPU, segmentation matte)", F.composite(&srcGpu, &bgGpu, &dstGpu, &compGpu, stream));
+    STEP("download composite", F.transfer(&compGpu, &compCpu, 1.0f, stream, &tmp));
+    F.streamSync(stream);
+    check_composite("composite", &srcCpu, &bgCpu, NULL, &dstCpu, &compCpu);
+    stats(&compCpu, "composite", save);
+    /* background removal: a constant colour, which acts as a 1x1 background in the buffers' memory */
+    STEP("NvCVImage_CompositeOverConstant (CPU, soft matte)",
+         F.compositeConst(&srcCpu, &softCpu, removal_color, &refCpu, NULL));
+    check_composite("removal cpu", &srcCpu, NULL, removal_color, &softCpu, &refCpu);
+    STEP("alloc CPU colour", F.alloc(&colorCpu, 1, 1, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
+    memcpy(colorCpu.pixels, removal_color, 3);
+    STEP("alloc GPU colour", F.alloc(&colorGpu, 1, 1, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+    STEP("upload colour", F.transfer(&colorCpu, &colorGpu, 1.0f, stream, &tmp));
+    STEP("NvCVImage_CompositeOverConstant (GPU, segmentation matte)",
+         F.compositeConst(&srcGpu, &dstGpu, colorGpu.pixels, &compGpu, stream));
+    STEP("download removal", F.transfer(&compGpu, &compCpu, 1.0f, stream, &tmp));
+    F.streamSync(stream);
+    check_composite("removal", &srcCpu, NULL, removal_color, &dstCpu, &compCpu);
+    stats(&compCpu, "removal", save);
+  }
+
 done:
   printf("{\"step\": \"result\", \"ok\": %s, \"effect\": \"%s\"}\n", g_failed ? "false" : "true", effect);
   if (eff && state[0]) F.deallocState(eff, state[0]);
   if (eff) F.destroy(eff);
   F.dealloc(&srcCpu); F.dealloc(&srcGpu); F.dealloc(&maskGpu); F.dealloc(&dstGpu);
-  F.dealloc(&dstCpu); F.dealloc(&tmp);
+  F.dealloc(&dstCpu); F.dealloc(&tmp); F.dealloc(&bgCpu); F.dealloc(&bgGpu);
+  F.dealloc(&compGpu); F.dealloc(&compCpu); F.dealloc(&colorCpu); F.dealloc(&colorGpu);
+  F.dealloc(&softCpu); F.dealloc(&softGpu); F.dealloc(&refCpu);
   return g_failed;
 }

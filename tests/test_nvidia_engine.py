@@ -198,6 +198,19 @@ int NvCVImage_Transfer(const Img *s, Img *d, float scale, void *stream, Img *tmp
   for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x)
     for (int c = 0; c < s->numComponents; ++c) put(d, x, y, c, get(s, x, y, c) * scale);
   return 0; }
+/* NVIDIA's compositing arithmetic (its CPU code computes exactly this) */
+int NvCVImage_Composite(const Img *fg, const Img *bg, const Img *mat, Img *dst, void *stream) {
+  (void)stream; if (!fg->gpuMem || fg->gpuMem != bg->gpuMem || bg->gpuMem != mat->gpuMem) return 2;
+  for (unsigned y = 0; y < fg->height; ++y) for (unsigned x = 0; x < fg->width; ++x) {
+    float m = get(mat, x, y, 0);
+    for (int c = 0; c < 3; ++c) put(dst, x, y, c, (get(fg, x, y, c) * m + get(bg, x, y, c) * (255 - m)) / 255); }
+  return 0; }
+int NvCVImage_CompositeOverConstant(const Img *src, const Img *mat, const void *color, Img *dst, void *stream) {
+  (void)stream; const unsigned char *col = color;
+  for (unsigned y = 0; y < src->height; ++y) for (unsigned x = 0; x < src->width; ++x) {
+    float m = get(mat, x, y, 0);
+    for (int c = 0; c < 3; ++c) put(dst, x, y, c, (get(src, x, y, c) * m + col[c] * (255 - m)) / 255); }
+  return 0; }
 typedef struct { char name[32]; int has_dir, has_state; unsigned mode; float strength;
                  Img *src, *src1, *dst; } Fx;
 int NvVFX_CreateEffect(const char *n, void **h) {
@@ -285,6 +298,40 @@ def test_video_engine_feeds_the_camera_effects(vfx_runtime):
     assert mv._fx == {}
 
 
+def _composite(f, m, bg):
+    m = m.astype(np.float64)[..., None]
+    return np.floor((f * m + np.asarray(bg, np.float64) * (255 - m)) / 255 + 0.5).astype(np.uint8)
+
+
+def test_nvidia_compositing_replaces_and_removes_the_background(vfx_runtime, tmp_path):
+    import cv2
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    from openbroadcast.video import effects as fx
+    from openbroadcast.video.vision import VisionHub
+    mv = MaxineVideo(vfx_runtime)
+    f, bg = _frame(), _frame(seed=9)
+    soft = np.linspace(0, 1, f.shape[1], dtype=np.float32)[None, :].repeat(f.shape[0], 0)
+    m8 = np.clip(soft * 255 + 0.5, 0, 255).astype(np.uint8)
+    np.testing.assert_array_equal(mv.composite(f, soft, bg), _composite(f, m8, bg))
+    np.testing.assert_array_equal(mv.remove(f, soft, (64, 177, 0)), _composite(f, m8, (64, 177, 0)))
+    np.testing.assert_array_equal(mv.remove(f, m8, (1, 2, 3)), _composite(f, m8, (1, 2, 3)))
+    # the camera effects use it with NVIDIA's matte when the NVIDIA engine is on
+    hub = VisionHub()
+    hub.set_maxine(mv)
+    matte = (f[..., 1] > 100).astype(np.uint8) * 255
+    cv2.imwrite(str(tmp_path / "bg.png"), bg)
+    rep = fx.create_effect("background_replace")
+    rep.configure({"imagePath": str(tmp_path / "bg.png"), "mode": "quality"})
+    np.testing.assert_array_equal(rep.process(f, hub.context(f)), _composite(f, matte, bg))
+    rem = fx.create_effect("background_remove")
+    rem.configure({"fillColor": "#00b140"})
+    ctx = hub.context(f)
+    np.testing.assert_array_equal(rem.process(f, ctx), _composite(f, matte, (64, 177, 0)))
+    assert ctx.alpha is not None
+    mv.close()
+    assert mv._comp is None
+
+
 def test_vfx_command_line_matches_its_own_output(vfx_runtime, tmp_path):
     import json
     import sys
@@ -303,6 +350,13 @@ def test_vfx_command_line_matches_its_own_output(vfx_runtime, tmp_path):
         r2 = subprocess.run(base + ["--effect", effect, "--out", str(tmp_path / ("2" + out)),
                                     "--compare", str(tmp_path / out)] + extra, capture_output=True, text=True, cwd=root)
         assert json.loads(r2.stdout.strip().splitlines()[-1])["compare"]["identical"] is True
+    from openbroadcast.nvidia.vfx import HARNESS_COLOR, harness_background
+    for effect, out, bgr in (("Composite", "c.ppm", harness_background(40, 30)), ("Remove", "r.ppm", HARNESS_COLOR)):
+        r = subprocess.run(base + ["--effect", effect, "--out", str(tmp_path / out), "--mode", "0"],
+                           capture_output=True, text=True, cwd=root)
+        assert json.loads(r.stdout.strip().splitlines()[-1])["status"] == "ok", r.stdout + r.stderr
+        matte = (f[..., 1] > 100).astype(np.uint8) * 255
+        np.testing.assert_array_equal(_read_ppm(tmp_path / out), _composite(f, matte, bgr))
     blur = _read_ppm(tmp_path / "b.ppm")
     np.testing.assert_array_equal(blur, np.where(harness_mask(40, 30)[..., None] > 127, f, 0))
     np.testing.assert_array_equal(_read_ppm(tmp_path / "d.ppm"), 255 - f)

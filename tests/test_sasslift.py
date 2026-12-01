@@ -1133,6 +1133,7 @@ def test_peephole_leaves_every_corpus_kernel_bit_identical():
 
     import peephole
     import ptxinterp
+    import validate
     corpus = SL / "corpus.zip"
     if not corpus.is_file():
         pytest.skip("corpus.zip not built")
@@ -1166,9 +1167,7 @@ def test_peephole_leaves_every_corpus_kernel_bit_identical():
                         params[declared.name] = int(addrs[pname]).to_bytes(8, "little")
                     else:
                         s = scalars[pname]
-                        dt = np.int32 if s["dtype"] == "int32" else (
-                            np.uint32 if s["dtype"] == "uint32" else np.float32)
-                        params[declared.name] = np.array(s["value"], dtype=dt).tobytes()
+                        params[declared.name] = np.array(s["value"], dtype=validate.DTYPE[s["dtype"]]).tobytes()
                 runner = (ptxinterp.run_kernel_block if entry.get("warp_lockstep")
                           else ptxinterp.run_kernel)
                 runner(text, params, mem, tuple(entry["grid"]), tuple(entry["block"]))

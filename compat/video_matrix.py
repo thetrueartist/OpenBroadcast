@@ -59,6 +59,9 @@ CONFIGS = [
     ("vfx", "greenscreen_m1", "GreenScreen", ["--mode", "1", "--frames", "5"]),
     ("vfx", "greenscreen_m2", "GreenScreen", ["--mode", "2", "--frames", "5"]),
     ("vfx", "greenscreen_m3", "GreenScreen", ["--mode", "3", "--frames", "5"]),
+    # background replacement and removal: NVCVImage's own GPU compositing over NVIDIA's matte,
+    # checked against the same composite computed on the CPU
+    ("vfx", "greenscreen_composite", "GreenScreen", ["--mode", "0", "--frames", "5", "--composite", "1"]),
     ("vfx", "bgblur", "BackgroundBlur", ["--strength", "0.5", "--frames", "5"]),
     ("vfx", "denoise_s0", "Denoising", ["--strength", "0", "--frames", "5"]),
     ("vfx", "denoise_s1", "Denoising", ["--strength", "1", "--frames", "5"]),
@@ -246,10 +249,21 @@ def run_one(cmd: list[str], env: dict, log_dir: Path, name: str, timeout: float)
     result = next((s for s in steps if s.get("step") == "result"), {})
     run_step = next((s for s in steps if s.get("step") in ("NvVFX_Run", "NvAR_Run")), {})
     failed = next((s for s in steps if s.get("ok") is False), None)
-    return {"name": name, "exit_code": rc, "ok": bool(result.get("ok")), "seconds": round(time.perf_counter() - t0, 2),
+    ok = bool(result.get("ok"))
+    # checks of a GPU result against the same computation on the CPU (compositing)
+    checks = [s for s in steps if str(s.get("step", "")).startswith("check ")]
+    bad = next((c for c in checks if c.get("match") is False), None)
+    if ok and bad:
+        ok, failed = False, {"step": bad["step"], "error": f"differs from the CPU result by up to "
+                             f"{bad.get('max_abs_diff')} ({bad.get('over_tolerance')} components over "
+                             f"{bad.get('tolerance')})"}
+    elif ok and "--composite" in cmd and not checks:
+        ok, failed = False, {"step": "check composite",
+                             "error": "the harness did not composite: rebuild it from this checkout"}
+    return {"name": name, "exit_code": rc, "ok": ok, "seconds": round(time.perf_counter() - t0, 2),
             "ms_per_frame": run_step.get("ms_mean"), "ms_best": run_step.get("ms_best"),
             "first_failure": failed, "outputs": next((s for s in steps if s.get("step") == "outputs"), None),
-            "stats": [s for s in steps if str(s.get("step", "")).startswith("stats")]}
+            "stats": [s for s in steps if str(s.get("step", "")).startswith("stats")], "checks": checks}
 
 
 # -- comparison ----------------------------------------------------------------------------------
@@ -323,6 +337,9 @@ def compare(out_dir: Path, ref_dir: Path) -> dict:
             if (mine / f"{name}_{suffix}").exists() and (ref / f"{name}_{suffix}").exists():
                 entry["image"] = compare_images(ref / f"{name}_{suffix}", mine / f"{name}_{suffix}",
                                                 mask=effect == "GreenScreen")
+        for extra in ("composite", "removal"):
+            if (mine / f"{name}_{extra}.ppm").exists() and (ref / f"{name}_{extra}.ppm").exists():
+                entry[extra] = compare_images(ref / f"{name}_{extra}.ppm", mine / f"{name}_{extra}.ppm", mask=False)
         if (mine / f"{name}_outputs.json").exists() and (ref / f"{name}_outputs.json").exists():
             entry["ar"] = compare_ar(ref / f"{name}_outputs.json", mine / f"{name}_outputs.json")
         res[name] = entry or {"error": "no output to compare (one of the runs did not produce it)"}
@@ -334,7 +351,11 @@ def compare(out_dir: Path, ref_dir: Path) -> dict:
 #: configurations OpenBroadcast's own VFX binding repeats, with the harness's arguments
 APP_CHECKS = [("greenscreen_m0", "GreenScreen", ["--mode", "0", "--frames", "5"]),
               ("bgblur", "BackgroundBlur", ["--strength", "0.5", "--frames", "5"]),
-              ("denoise_s1", "Denoising", ["--strength", "1", "--frames", "5"])]
+              ("denoise_s1", "Denoising", ["--strength", "1", "--frames", "5"]),
+              ("greenscreen_composite", "Composite", ["--mode", "0", "--frames", "5"]),
+              ("greenscreen_composite", "Remove", ["--mode", "0", "--frames", "5"])]
+#: the harness output each app check is compared with
+APP_REFERENCE = {"Composite": "composite", "Remove": "removal"}
 #: AR features OpenBroadcast's binding repeats: (configuration, feature, output kind)
 AR_APP_CHECKS = [("facebox", "FaceBoxDetection", "json"), ("gaze", "GazeRedirection", "ppm")]
 
@@ -418,11 +439,13 @@ def main() -> int:
     # outputs should equal the harness's, since both drive the same effect the same way
     record["app_engine"] = []
     if picture and not only:
-        for name, effect, args in APP_CHECKS:
+        for config, effect, args in APP_CHECKS:
             ext = "pgm" if effect == "GreenScreen" else "ppm"
+            ref = APP_REFERENCE.get(effect, "output")
+            name = config if ref == "output" else f"{config}_{ref}"
             cmd = prefix + [sys.executable, "-m", "openbroadcast.nvidia.vfx", "--runtime", str(rts["vfx"]),
                             "--effect", effect, "--input", str(picture), "--out", str(outputs / f"{name}_app.{ext}"),
-                            "--compare", str(outputs / f"{name}_output.{ext}")] + args
+                            "--compare", str(outputs / f"{config}_{ref}.{ext}")] + args
             print(f"  app engine: {name}", flush=True)
             r = run_one(cmd, dict(env, PYTHONPATH=str(HERE.parent)), root / "logs", f"app_{name}", a.timeout)
             log_ = (root / "logs" / f"app_{name}.stdout.txt").read_text(encoding="utf-8", errors="replace")

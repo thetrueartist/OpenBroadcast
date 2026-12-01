@@ -69,3 +69,28 @@ def test_harness_lookup_prefers_an_explicit_folder(tmp_path):
         (tmp_path / f"{k}_harness.exe").write_bytes(b"MZ")
     found = vm.harnesses(tmp_path / "work", str(tmp_path))
     assert found == {"vfx": tmp_path / "vfx_harness.exe", "ar": tmp_path / "ar_harness.exe"}
+
+
+def _fake_harness(lines: list[dict]) -> list[str]:
+    body = "\n".join(f"print({json.dumps(json.dumps(x))})" for x in lines)
+    return [sys.executable, "-c", body]
+
+
+def test_a_gpu_result_that_differs_from_the_cpu_check_fails_the_configuration(tmp_path):
+    good = {"step": "check composite gpu", "ok": True, "match": True, "max_abs_diff": 1,
+            "over_tolerance": 0, "tolerance": 2}
+    bad = dict(good, step="check removal", match=False, max_abs_diff=40, over_tolerance=12)
+    result = {"step": "result", "ok": True, "effect": "GreenScreen"}
+    r = vm.run_one(_fake_harness([good, result]) + ["--composite"], {}, tmp_path, "a", 60)
+    assert r["ok"] and len(r["checks"]) == 1
+    r = vm.run_one(_fake_harness([good, bad, result]), {}, tmp_path, "b", 60)
+    assert not r["ok"] and r["first_failure"]["step"] == "check removal"
+    assert "up to 40" in r["first_failure"]["error"]
+    # an older harness ignores --composite: no checks at all must not pass as a composite run
+    r = vm.run_one(_fake_harness([result]) + ["--composite"], {}, tmp_path, "c", 60)
+    assert not r["ok"] and "rebuild" in r["first_failure"]["error"]
+
+
+def test_compositing_has_its_own_configuration():
+    comp = [a for _k, n, e, a in vm.CONFIGS if n == "greenscreen_composite"]
+    assert comp and "--composite" in comp[0] and vm.FEATURE["greenscreen"].startswith("background")

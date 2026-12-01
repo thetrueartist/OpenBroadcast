@@ -639,6 +639,18 @@ class Background(VideoEffect):
                 return maxine.blur(frame, m, self.strength)
             except Exception as e:  # noqa: BLE001
                 log.warning("NVIDIA BackgroundBlur failed (%s); using OpenBroadcast's blur", e)
+        if maxine is not None and self.effect_id != "background_blur":
+            # NVIDIA's own compositing (NVCVImage) with NVIDIA's matte; no light wrap
+            try:
+                if self.effect_id == "background_replace":
+                    b = self._background(w, h)
+                    if b is not None:
+                        return maxine.composite(frame, m, b)
+                    return maxine.blur(frame, m, self.strength)
+                ctx.alpha = m
+                return maxine.remove(frame, m, self.fill)
+            except Exception as e:  # noqa: BLE001
+                log.warning("NVIDIA compositing failed (%s); using OpenBroadcast's", e)
         if self.effect_id == "background_blur":
             bg = np.clip(self._blur(frame, m), 0, 255).astype(np.uint8)
         elif self.effect_id == "background_replace":

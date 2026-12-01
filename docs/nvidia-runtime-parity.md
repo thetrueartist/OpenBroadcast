@@ -54,8 +54,8 @@ and SASS-only kernels translated out of those the run used.
 | Noise and echo removal | AFX dereverb_denoiser_48k | whole file processed | 44/44; 31/31 | not tested | |
 | Studio Voice | none public | - | - | - | **not available**: no Studio Voice model in any public AFX package |
 | Audio super resolution (not a Broadcast feature) | AFX superres_16kto48k | stops in initialisation (NULL call after the driver's integrity check) | 34/34 of what loaded; 18/18 kernels | not tested | the crash needs a backtrace; the 10 kernels refused before were `__sinf` misread as a MUFU refinement and the `-ftz` division slow path, both handled now |
-| Background removal | VFX GreenScreen, modes 0-3 | runs | mode 0 52/52, 14/14; mode 1 67/67, 22/22; mode 2 53/53, 14/14; mode 3 65/65, 20/20 | not tested | |
-| Background replacement | GreenScreen + compositing (NvCVImage) | segmentation runs | as above | not tested | compositing path not exercised by the harness |
+| Background removal | VFX GreenScreen, modes 0-3, + NvCVImage_CompositeOverConstant | runs, compositing included | mode 0 52/52, 14/14; mode 1 67/67, 22/22; mode 2 53/53, 14/14; mode 3 65/65, 20/20; with compositing 53/53, 14/14 | not tested | |
+| Background replacement | GreenScreen + NvCVImage_Composite | runs, compositing included | 53/53, 14/14 (the compositing kernel, `CompositeRGBu8Gpu`, ships as PTX in its own module) | not tested | NVIDIA's CPU compositing computes exactly round((frame·m + background·(255 − m)) / 255): 0 difference from the harness's formula over 70,622 soft-edge pixels under the mock. On hardware the GPU kernel is checked against that formula and against NVIDIA's CPU result |
 | Background blur | VFX BackgroundBlur (+ GreenScreen mask) | runs | 4/4 (PTX only) | not tested | |
 | Video noise removal | VFX Denoising | runs | strength 0: 23/23, 9/9; strength 1: 24/24, 10/10 | not tested | |
 | Video super resolution | VFX SuperRes / Upscale | runs | SuperRes mode 0: 18/18, 10/10; mode 1: 18/18, 10/10; Upscale: 2/2 (PTX only; its `wmma` and `tld4`, see below) | not tested | Broadcast 2.3's "RTX Video Super Resolution" may use a different (NGX) model; Upscale's texture gather is not checked numerically offline |
@@ -95,9 +95,10 @@ implementing NvAFX's API (`tests/test_nvidia_engine.py`), not yet against NVIDIA
 
 Video works the same way ("Video effects engine", `openbroadcast/nvidia/vfx.py`): NVIDIA's
 GreenScreen supplies the person matte for background removal, replacement and blur, BackgroundBlur
-produces the blurred background, and Denoising replaces video noise removal. Compositing a
-replacement background, and the camera effects with no public NVIDIA model (virtual key light,
-low-light enhancement, frame generation), stay OpenBroadcast's; the camera status reports
+produces the blurred background, NVCVImage's GPU compositing puts the person over the replacement
+picture or removal colour (without OpenBroadcast's light wrap), and Denoising replaces video noise
+removal. The camera effects with no public NVIDIA model (virtual key light, low-light enhancement,
+frame generation) stay OpenBroadcast's; the camera status reports
 `engine: nvidia-maxine` while NVIDIA's models are in use. With an AR runtime folder as well
 (`openbroadcast/nvidia/ar.py`), auto frame follows NVIDIA's FaceBoxDetection boxes (the framing and
 smoothing stay OpenBroadcast's) and eye contact is NVIDIA's GazeRedirection output frame; the camera
