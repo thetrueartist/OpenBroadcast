@@ -535,12 +535,12 @@ class LivePage(QWidget):
             out = e.mic_route.output_device
             self.microphone_route_label.setText(
                 tr("Processed audio → {device}", device=out.name) if out
-                else tr("Virtual microphone not found — see Settings › Devices"))
+                else tr("Virtual microphone not found — see Settings › Virtual devices"))
         if e.speaker_route is not None:
             inp = e.speaker_route.input_device
             self.speaker_route_label.setText(
                 tr("Listening on {device}", device=inp.name) if inp
-                else tr("No virtual speaker device — see Settings › Devices"))
+                else tr("No virtual speaker device — see Settings › Virtual devices"))
         if e.video is not None:
             st = e.video.stats
             cap = e.video.capture

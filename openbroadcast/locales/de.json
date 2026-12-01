@@ -151,7 +151,6 @@
  "No device found": "Kein Gerät gefunden",
  "No higher resolution available: the camera already matches or exceeds the selected Video super resolution output.": "Keine höhere Auflösung verfügbar: Die Kamera erreicht oder übertrifft bereits die gewählte Ausgabe der Video-Superauflösung.",
  "No speaker effect is on, previewing with Noise removal + Room echo removal.": "Kein Lautsprechereffekt aktiv – Vorschau mit Rauschentfernung + Raumhallentfernung.",
- "No virtual speaker device — see Settings › Devices": "Kein virtuelles Lautsprechergerät – siehe Einstellungen › Geräte",
  "Noise removal": "Rauschentfernung",
  "Noise removal / Studio voice": "Rauschentfernung / Studiostimme",
  "None": "Keine",
@@ -278,7 +277,6 @@
  "Virtual camera registration was cancelled.": "Die Registrierung der virtuellen Kamera wurde abgebrochen.",
  "Virtual devices": "Virtuelle Geräte",
  "Virtual key light": "Virtuelles Führungslicht",
- "Virtual microphone not found — see Settings › Devices": "Virtuelles Mikrofon nicht gefunden – siehe Einstellungen › Geräte",
  "Virtual microphone not found.": "Virtuelles Mikrofon nicht gefunden.",
  "Virtual microphone output": "Ausgabe für virtuelles Mikrofon",
  "Virtual speaker input": "Eingang für virtuelle Lautsprecher",
@@ -321,5 +319,7 @@
  "The folder holding NVVideoEffects.dll, NVCVImage.dll and its models folder, from NVIDIA's public Video Effects download.": "Der Ordner mit NVVideoEffects.dll, NVCVImage.dll und seinem models-Ordner, aus NVIDIAs öffentlichem Video-Effects-Download.",
  "Video effects engine": "Engine für Videoeffekte",
  "With the NVIDIA video engine, auto frame and eye contact use NVIDIA's face box detection and gaze redirection from this folder (nvARPose.dll and its models folder).": "Mit NVIDIAs Video-Engine nutzen automatische Bildausschnitte und Augenkontakt NVIDIAs Gesichtserkennung und Blickkorrektur aus diesem Ordner (nvARPose.dll und sein models-Ordner).",
- "Files are processed with OpenBroadcast's own models. NVIDIA's engine, chosen in Settings, applies to live effects only.": "Dateien werden mit den eigenen Modellen von OpenBroadcast verarbeitet. NVIDIAs Engine, in den Einstellungen gewählt, gilt nur für Live-Effekte."
+ "Files are processed with OpenBroadcast's own models. NVIDIA's engine, chosen in Settings, applies to live effects only.": "Dateien werden mit den eigenen Modellen von OpenBroadcast verarbeitet. NVIDIAs Engine, in den Einstellungen gewählt, gilt nur für Live-Effekte.",
+ "Virtual microphone not found — see Settings › Virtual devices": "Virtuelles Mikrofon nicht gefunden – siehe Einstellungen › Virtuelle Geräte",
+ "No virtual speaker device — see Settings › Virtual devices": "Kein virtuelles Lautsprechergerät – siehe Einstellungen › Virtuelle Geräte"
 }

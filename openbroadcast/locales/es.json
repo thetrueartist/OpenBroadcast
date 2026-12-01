@@ -151,7 +151,6 @@
  "No device found": "No se encontró ningún dispositivo",
  "No higher resolution available: the camera already matches or exceeds the selected Video super resolution output.": "No hay una resolución mayor disponible: la cámara ya iguala o supera la salida seleccionada de superresolución de vídeo.",
  "No speaker effect is on, previewing with Noise removal + Room echo removal.": "No hay efectos de altavoz activos; vista previa con Eliminación de ruido + Eliminación de eco de la sala.",
- "No virtual speaker device — see Settings › Devices": "No hay altavoz virtual — consulta Configuración › Dispositivos",
  "Noise removal": "Eliminación de ruido",
  "Noise removal / Studio voice": "Eliminación de ruido / Voz de estudio",
  "None": "Ninguno",
@@ -278,7 +277,6 @@
  "Virtual camera registration was cancelled.": "Se canceló el registro de la cámara virtual.",
  "Virtual devices": "Dispositivos virtuales",
  "Virtual key light": "Luz principal virtual",
- "Virtual microphone not found — see Settings › Devices": "No se encontró el micrófono virtual — consulta Configuración › Dispositivos",
  "Virtual microphone not found.": "No se encontró el micrófono virtual.",
  "Virtual microphone output": "Salida del micrófono virtual",
  "Virtual speaker input": "Entrada de altavoz virtual",
@@ -321,5 +319,7 @@
  "The folder holding NVVideoEffects.dll, NVCVImage.dll and its models folder, from NVIDIA's public Video Effects download.": "La carpeta con NVVideoEffects.dll, NVCVImage.dll y su carpeta models, de la descarga pública Video Effects de NVIDIA.",
  "Video effects engine": "Motor de efectos de vídeo",
  "With the NVIDIA video engine, auto frame and eye contact use NVIDIA's face box detection and gaze redirection from this folder (nvARPose.dll and its models folder).": "Con el motor de vídeo de NVIDIA, el encuadre automático y el contacto visual usan la detección de caras y la corrección de mirada de NVIDIA de esta carpeta (nvARPose.dll y su carpeta models).",
- "Files are processed with OpenBroadcast's own models. NVIDIA's engine, chosen in Settings, applies to live effects only.": "Los archivos se procesan con los modelos propios de OpenBroadcast. El motor de NVIDIA, elegido en Ajustes, solo se aplica a los efectos en directo."
+ "Files are processed with OpenBroadcast's own models. NVIDIA's engine, chosen in Settings, applies to live effects only.": "Los archivos se procesan con los modelos propios de OpenBroadcast. El motor de NVIDIA, elegido en Ajustes, solo se aplica a los efectos en directo.",
+ "Virtual microphone not found — see Settings › Virtual devices": "No se encontró el micrófono virtual — consulta Configuración › Dispositivos virtuales",
+ "No virtual speaker device — see Settings › Virtual devices": "No hay altavoz virtual — consulta Configuración › Dispositivos virtuales"
 }
