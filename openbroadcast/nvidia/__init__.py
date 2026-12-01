@@ -16,6 +16,7 @@ from typing import Optional
 ENGINE = "nvidia-maxine"
 ENV_DIR = "OPENBROADCAST_NVIDIA_AFX"
 ENV_VFX_DIR = "OPENBROADCAST_NVIDIA_VFX"
+ENV_AR_DIR = "OPENBROADCAST_NVIDIA_AR"
 
 
 def afx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
@@ -51,4 +52,28 @@ def video_engine(setting_engine: str, setting_dir: Optional[str]):
     except Exception as e:  # noqa: BLE001
         import logging
         logging.getLogger("openbroadcast.nvidia").warning("NVIDIA video engine unavailable (%s)", e)
+        return None
+
+
+def ar_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
+    """The AR runtime folder: nvARPose.dll and NVCVImage.dll with models/."""
+    for cand in (setting, os.environ.get(ENV_AR_DIR)):
+        if cand and (Path(cand) / "models").is_dir():
+            return Path(cand)
+    return None
+
+
+def ar_engine(setting_engine: str, setting_dir: Optional[str]):
+    """NVIDIA's AR features (auto frame, eye contact) with the NVIDIA video engine, else None."""
+    if setting_engine != "nvidia":
+        return None
+    runtime = ar_runtime_dir(setting_dir)
+    if runtime is None:
+        return None
+    try:
+        from .ar import MaxineAR
+        return MaxineAR(runtime)
+    except Exception as e:  # noqa: BLE001
+        import logging
+        logging.getLogger("openbroadcast.nvidia").warning("NVIDIA AR engine unavailable (%s)", e)
         return None

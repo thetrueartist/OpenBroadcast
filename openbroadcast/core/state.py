@@ -50,6 +50,8 @@ DEFAULT_SETTINGS = {
     # and the Video Effects runtime: background matte, background blur, video noise removal
     "video_engine": "openbroadcast",
     "nvidia_vfx_dir": "",
+    # the AR runtime, used with the video engine for auto frame and eye contact
+    "nvidia_ar_dir": "",
 }
 
 

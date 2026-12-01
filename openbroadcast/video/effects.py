@@ -137,9 +137,19 @@ class AutoFrame(VideoEffect):
 
     def process(self, frame, ctx):
         h, w = frame.shape[:2]
-        faces = ctx.faces()
+        face = None
+        ar = getattr(ctx.hub, "maxine_ar", None)
+        if ar is not None:
+            try:   # NVIDIA's FaceBoxDetection, largest face first
+                boxes = sorted(ar.face_boxes(frame), key=lambda b: -b[2] * b[3])
+                face = Face(np.array(boxes[0], np.float32), np.zeros((5, 2), np.float32), 1.0) if boxes else None
+            except Exception as e:  # noqa: BLE001
+                log.warning("NVIDIA FaceBoxDetection failed (%s); using OpenBroadcast's", e)
+                ar = None
+        if ar is None:
+            faces = ctx.faces()
+            face = faces[0] if faces else None
         now = time.monotonic()
-        face = faces[0] if faces else None
         if face is not None:
             self.last_seen = now
         tgt = self.target(face, w, h)
@@ -310,6 +320,14 @@ class EyeContact(VideoEffect):
         frame[y0:y1, x0:x1] = np.clip(out, 0, 255).astype(np.uint8)
 
     def process(self, frame, ctx):
+        ar = getattr(ctx.hub, "maxine_ar", None)
+        if ar is not None:
+            try:   # NVIDIA's GazeRedirection returns the corrected frame
+                out = ar.eye_contact(frame)
+                ctx.rebind(out)
+                return out
+            except Exception as e:  # noqa: BLE001
+                log.warning("NVIDIA GazeRedirection failed (%s); using OpenBroadcast's", e)
         face = ctx.primary_face(with_mesh=True)
         if face is None or face.mesh is None:
             self.fade = max(0.0, self.fade - 0.2)

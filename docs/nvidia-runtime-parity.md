@@ -98,8 +98,11 @@ GreenScreen supplies the person matte for background removal, replacement and bl
 produces the blurred background, and Denoising replaces video noise removal. Compositing a
 replacement background, and the camera effects with no public NVIDIA model (virtual key light,
 low-light enhancement, frame generation), stay OpenBroadcast's; the camera status reports
-`engine: nvidia-maxine` while NVIDIA's models are in use. The AR features (auto frame, eye contact)
-are not wired into the app yet.
+`engine: nvidia-maxine` while NVIDIA's models are in use. With an AR runtime folder as well
+(`openbroadcast/nvidia/ar.py`), auto frame follows NVIDIA's FaceBoxDetection boxes (the framing and
+smoothing stay OpenBroadcast's) and eye contact is NVIDIA's GazeRedirection output frame; the camera
+status reports `arEngine`. The AR binding is tested against a stand-in library only; the hardware
+test does not yet run it.
 
 The hardware test checks both bindings against NVIDIA's own code path on the same runtime: part B
 runs the audio binding under ZLUDA and compares its output with the NvAFX probe's, and part C runs

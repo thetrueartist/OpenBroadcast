@@ -265,5 +265,6 @@ class VideoPipeline:
                 "segmenter": self.runner.hub.segmenter_backend,
                 # "nvidia-maxine" when NVIDIA's video models run the matte, blur and denoising
                 "engine": "nvidia-maxine" if self.runner.hub.maxine is not None else "openbroadcast",
+                "arEngine": "nvidia-maxine" if self.runner.hub.maxine_ar is not None else "openbroadcast",
                 "virtualCamera": self.vcam.device_name,
                 "virtualCameraError": self.vcam.error, "error": self.capture.error}

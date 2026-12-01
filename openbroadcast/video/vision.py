@@ -311,6 +311,8 @@ class VisionHub:
         #: NVIDIA's original video models (openbroadcast.nvidia.vfx.MaxineVideo), when the user has
         #: chosen that engine; the matte then comes from NVIDIA's GreenScreen
         self.maxine = None
+        #: NVIDIA's AR features (openbroadcast.nvidia.ar.MaxineAR): face boxes and eye contact
+        self.maxine_ar = None
         self._retired: list = []
 
     def set_maxine(self, maxine) -> None:
@@ -320,6 +322,12 @@ class VisionHub:
             if self.maxine is not None and self.maxine is not maxine:
                 self._retired.append(self.maxine)
             self.maxine = maxine
+
+    def set_maxine_ar(self, maxine_ar) -> None:
+        with self._lock:
+            if self.maxine_ar is not None and self.maxine_ar is not maxine_ar:
+                self._retired.append(self.maxine_ar)
+            self.maxine_ar = maxine_ar
 
     @property
     def matte_backend(self) -> str:

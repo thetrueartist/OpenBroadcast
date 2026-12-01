@@ -306,3 +306,98 @@ def test_vfx_command_line_matches_its_own_output(vfx_runtime, tmp_path):
     blur = _read_ppm(tmp_path / "b.ppm")
     np.testing.assert_array_equal(blur, np.where(harness_mask(40, 30)[..., None] > 127, f, 0))
     np.testing.assert_array_equal(_read_ppm(tmp_path / "d.ppm"), 255 - f)
+
+
+# -- AR -----------------------------------------------------------------------------------------
+AR_STUB = VFX_STUB.split("typedef struct { char name[32]")[0] + r"""
+typedef struct { float x, y, width, height; } Rect;
+typedef struct { Rect *boxes; unsigned char num_boxes, max_boxes; } BBoxes;
+typedef struct { char name[32]; int has_dir, loaded, temporal, w, h; Img *src, *dst; BBoxes *bb;
+                 float *gaze; void *points; } Ar;
+int NvAR_Create(const char *n, void **h) {
+  if (strcmp(n, "FaceBoxDetection") && strcmp(n, "GazeRedirection")) return 1;
+  Ar *a = calloc(1, sizeof(Ar)); strncpy(a->name, n, 31); *h = a; return 0; }
+int NvAR_Destroy(void *h) { free(h); return 0; }
+int NvAR_SetString(void *h, const char *p, const char *v) { (void)v;
+  if (strcmp(p, "NvAR_Parameter_Config_ModelDir")) return 1; ((Ar *)h)->has_dir = 1; return 0; }
+int NvAR_SetCudaStream(void *h, const char *p, void *s) { (void)h; (void)s; return strcmp(p, "NvAR_Parameter_Config_CUDAStream") != 0; }
+int NvAR_SetU32(void *h, const char *p, unsigned v) { Ar *a = h;
+  if (!strcmp(p, "NvAR_Parameter_Config_Temporal")) { a->temporal = v; return 0; }
+  if (!strcmp(a->name, "GazeRedirection") && (!strcmp(p, "NvAR_Parameter_Config_Landmarks_Size") ||
+      !strcmp(p, "NvAR_Parameter_Config_GazeRedirect"))) return 0;
+  return 1; }
+int NvAR_SetS32(void *h, const char *p, int v) { Ar *a = h;
+  if (!strcmp(p, "NvAR_Parameter_Input_Width")) a->w = v; else if (!strcmp(p, "NvAR_Parameter_Input_Height")) a->h = v; else return 1;
+  return 0; }
+int NvAR_GetU32(void *h, const char *p, unsigned *v) { (void)h; if (strcmp(p, "NvAR_Parameter_Config_Landmarks_Size")) return 1; *v = 126; return 0; }
+int NvAR_SetObject(void *h, const char *p, void *ptr, unsigned long size) { Ar *a = h;
+  if (!strcmp(p, "NvAR_Parameter_Input_Image")) { if (size != sizeof(Img) || !a->loaded) return 1; a->src = ptr; }
+  else if (!strcmp(p, "NvAR_Parameter_Output_Image")) { if (size != sizeof(Img)) return 1; a->dst = ptr; }
+  else if (!strcmp(p, "NvAR_Parameter_Output_BoundingBoxes")) { if (size != sizeof(BBoxes)) return 1; a->bb = ptr; }
+  else if (!strcmp(p, "NvAR_Parameter_Output_Landmarks")) a->points = ptr;
+  else if (strcmp(p, "NvAR_Parameter_Output_HeadPose")) return 1;
+  return 0; }
+int NvAR_SetF32Array(void *h, const char *p, float *v, int n) { Ar *a = h;
+  if (!strcmp(p, "NvAR_Parameter_Output_OutputGazeVector") && n == 2) a->gaze = v;
+  else if (strcmp(p, "NvAR_Parameter_Output_LandmarksConfidence") && strcmp(p, "NvAR_Parameter_Output_OutputHeadTranslation")) return 1;
+  return 0; }
+int NvAR_Load(void *h) { Ar *a = h; if (!a->has_dir) return 1; a->loaded = 1; return 0; }
+int NvAR_CudaStreamCreate(void **s) { *s = (void *)1; return 0; }
+int NvAR_CudaStreamDestroy(void *s) { (void)s; return 0; }
+int NvAR_Run(void *h) { Ar *a = h; Img *s = a->src;
+  if (!s || !a->bb) return 1;
+  a->bb->num_boxes = 1; a->bb->boxes[0].x = 4; a->bb->boxes[0].y = 3; a->bb->boxes[0].width = 12; a->bb->boxes[0].height = 16;
+  if (!strcmp(a->name, "GazeRedirection")) {
+    if (!a->dst || !a->gaze || !a->points || a->w != (int)s->width || a->h != (int)s->height) return 1;
+    for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x)
+      for (int c = 0; c < 3; ++c) put(a->dst, x, y, c, get(s, x, y, 2 - c));
+    a->gaze[0] = 0.1f; a->gaze[1] = -0.2f; }
+  return 0; }
+"""
+
+
+@pytest.fixture(scope="module")
+def ar_runtime(tmp_path_factory):
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if cc is None:
+        pytest.skip("no C compiler")
+    d = tmp_path_factory.mktemp("ar-runtime")
+    (d / "stub.c").write_text(AR_STUB)
+    for name in ("libNVCVImage.so", "libnvARPose.so"):
+        subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(d / name), str(d / "stub.c")], check=True)
+    (d / "models").mkdir()
+    return d
+
+
+def test_ar_features_marshal_frames(ar_runtime):
+    from openbroadcast.nvidia.ar import MaxineAR
+    ar = MaxineAR(ar_runtime)
+    f = _frame()
+    assert ar.face_boxes(f) == [(4.0, 3.0, 12.0, 16.0)]
+    np.testing.assert_array_equal(ar.eye_contact(f), f[:, :, ::-1])
+    g = _frame(20, 30, 6)
+    np.testing.assert_array_equal(ar.eye_contact(g), g[:, :, ::-1])
+    ar.close()
+
+
+def test_ar_engine_feeds_auto_frame_and_eye_contact(ar_runtime):
+    from openbroadcast.nvidia import ar_engine
+    from openbroadcast.video import effects as fx
+    from openbroadcast.video.vision import VisionHub
+    assert ar_engine("openbroadcast", str(ar_runtime)) is None
+    ar = ar_engine("nvidia", str(ar_runtime))
+    hub = VisionHub()
+    hub.set_maxine_ar(ar)
+    f = _frame(72, 128)
+    ec = fx.create_effect("eye_contact")
+    np.testing.assert_array_equal(ec.process(f, hub.context(f)), f[:, :, ::-1])
+    af = fx.create_effect("auto_frame")
+    af.configure({"zoom": 1.0})
+    af.process(f, hub.context(f))
+    # the crop follows NVIDIA's box (4, 3, 12, 16): centred on it horizontally
+    x0, y0, cw, ch = af.last_rect
+    assert abs((x0 + cw / 2) - 10.0) < 1e-3 or x0 == 0.0
+    assert af.state is not None and abs(af.state[0] - 10.0) < 1e-3
+    hub.set_maxine_ar(None)
+    hub.context(f)
+    assert ar._f == {}

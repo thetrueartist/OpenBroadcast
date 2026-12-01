@@ -150,6 +150,11 @@ class SettingsPage(QWidget):
         p.row("NVIDIA Video Effects folder", self.vfx_btn, "The folder holding NVVideoEffects.dll, NVCVImage.dll "
                                                          "and its models folder, from NVIDIA's public Video "
                                                          "Effects download.")
+        self.ar_btn = QPushButton(s.get("nvidia_ar_dir") or tr("Choose folder…"))
+        self.ar_btn.clicked.connect(self._choose_ar)
+        p.row("NVIDIA AR folder", self.ar_btn, "With the NVIDIA video engine, auto frame and eye contact use "
+                                               "NVIDIA's face box detection and gaze redirection from this "
+                                               "folder (nvARPose.dll and its models folder).")
         mb = QPushButton(tr("Manage models…"))
         mb.clicked.connect(self.showModels.emit)
         ready = sum(1 for m in models.status() if m.available)
@@ -338,6 +343,17 @@ class SettingsPage(QWidget):
                 return
             self.engine.state.update_settings(nvidia_vfx_dir=d)
             self.vfx_btn.setText(d)
+
+    def _choose_ar(self):
+        d = QFileDialog.getExistingDirectory(self, tr("Select the NVIDIA AR folder"))
+        if d:
+            from ..nvidia import ar_runtime_dir
+            if ar_runtime_dir(d) is None:
+                self.engine.notify(tr("That folder has no models folder; pick the folder that holds "
+                                      "nvARPose.dll and models."), "warning")
+                return
+            self.engine.state.update_settings(nvidia_ar_dir=d)
+            self.ar_btn.setText(d)
 
     def _choose_out(self):
         d = QFileDialog.getExistingDirectory(self, tr("Select output folder"))

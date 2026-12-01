@@ -147,7 +147,10 @@ that reproduces the pattern from source, or with synthetic SASS where ptxas 12.6
   with `FMUL.RZ` first), but were lifted as PTX `sin`/`cos.approx`, which take radians. No earlier
   kernel used `__sinf`/`__cosf`. The pair is now lifted as `sin.approx` of the original argument,
   saved at the `FMUL.RZ` because ptxas may reuse its register before the `MUFU`
-  (`sin_after_division`); a lone `MUFU.SIN` converts revolutions to radians.
+  (`sin_after_division`); a lone `MUFU.SIN` converts revolutions to radians. Of the 361 kernels
+  NVIDIA's runtimes used in the mock runs, only the audio super-resolution's six `__sinf` kernels
+  contain these instructions, and they were refused until this fix, so no earlier translation was
+  affected.
 * Registers written as pairs or quads (`IMAD.WIDE`, 64- and 128-bit loads, double operations) were
   counted as one register in two analyses. A 128-bit load did not clear the MUFU taint of the
   three upper registers, and a 64-bit result looked like a read of a slow path's output.
