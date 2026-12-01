@@ -106,6 +106,26 @@ status reports `arEngine`. Like the others, the AR binding is tested against a s
 here, and part C of the hardware test runs it on the same photo as the AR harness (face boxes and the
 gaze-redirected frame) and compares the results.
 
+### Effects together
+
+Broadcast runs several effects on every frame with all their models loaded, and the microphone and
+speaker routes at once. `openbroadcast/nvidia/stack.py` does the same through the app's bindings:
+the camera stack runs video noise removal, eye contact, the background effect (blur, or
+replacement through NVIDIA's compositing) and auto frame's face detection on every frame in one
+process; the audio stack runs the microphone's noise and echo removal and the speaker's noise
+removal hop by hop. Afterwards each stage is replayed alone, in a fresh instance, on the inputs it
+saw in the stack, and must give identical output, so effects that disturb each other (shared
+state, streams, one CUDA context) are caught rather than averaged away. It also reports each
+stage's time and the whole frame's against the 30 fps (33.3 ms) and 10 ms audio-hop budgets. Parts
+B and C of the hardware test run both camera stacks and the audio stack (offline, the stacks are
+tested against stand-in libraries, including one whose effects interfere).
+
+The Video Effects and AR runtimes each ship an NVCVImage.dll and one process binds that name once,
+so with both loaded, nvARPose.dll uses whichever copy loaded first. The two builds differ by a few
+hundred bytes but export the same 35 functions and carry the same version (0.8.1.0), so either
+serves both [S]; every other DLL the two runtimes share (TensorRT 10, cuBLAS, NPP, CUDA runtime) is
+byte-identical.
+
 The hardware test checks both bindings against NVIDIA's own code path on the same runtime: part B
 runs the audio binding under ZLUDA and compares its output with the NvAFX probe's, and part C runs
 the video binding on the same photo as the VFX harness and compares the images.
@@ -189,7 +209,8 @@ python compat\amd_validation.py --dir C:\maxine --input C:\path\to\a\photo-of-yo
 ```
 
 It builds the patched ZLUDA, runs the translator corpus on the GPU (part A), NVIDIA's audio
-denoiser end to end (part B), and every Video Effects and AR configuration (part C), then writes
+effects end to end with both audio routes together (part B), and every Video Effects and AR
+configuration, compositing and the camera stacks (part C), then writes
 `report.md` and `amd_validation.zip`. For numerical comparison of the video outputs, run
 `python compat\video_matrix.py --dir C:\maxine\video-ref --native` once on any NVIDIA RTX 30/40
 machine with the same photo, and pass that folder with `--video-reference`.

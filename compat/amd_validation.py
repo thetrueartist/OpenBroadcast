@@ -191,6 +191,21 @@ def criteria(part_b: Path) -> list[tuple[str, str, str]]:
                else "FAIL" if cmp_ else "pass (not compared)")
         rows.append(("OpenBroadcast's NVIDIA engine runs the model", res,
                      app.get("error") or f"same output as the probe: max difference {cmp_.get('max_abs_diff', '?')}"))
+    # both audio routes at once (run_matrix: zluda_app_stack_cc86)
+    stack = None
+    stack_log = part_b / "runs" / "zluda_app_stack_cc86.stdout.txt"
+    if stack_log.exists():
+        lines_ = [ln for ln in stack_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.startswith("{")]
+        stack = json.loads(lines_[-1]) if lines_ else None
+    if stack is None:
+        rows.append(("Microphone and speaker effects together", "not reached", "no output from the stack run"))
+    else:
+        differ = [k for k, v in (stack.get("replay") or {}).items() if not v.get("identical")]
+        res = "pass" if stack.get("status") == "ok" else "FAIL"
+        rows.append(("Microphone and speaker effects together", res,
+                     stack.get("error") or f"{stack.get('hops')} hops, p99 {(stack.get('hop_ms') or {}).get('p99', '?')} ms "
+                     f"for both routes per 10 ms hop; each route alone gives the same output"
+                     + (f" (differs: {', '.join(differ)})" if differ else "")))
     rt = _step(main, "real time")
     det = rt.get("detail", {}) if rt else {}
     rows.append(("Real-time performance", verdict(rt),
@@ -333,10 +348,15 @@ def main() -> int:
                     shutil.copy2(root / "video" / f, dest / f)
             if (root / "video" / "logs").exists():
                 shutil.copytree(root / "video" / "logs", dest / "logs", dirs_exist_ok=True)
-            runs = _load(res).get("runs", [])
-            record["part_c"] = {"completed": sum(1 for r in runs if r.get("ok")), "total": len(runs)}
+            vres = _load(res)
+            runs, stacks = vres.get("runs", []), vres.get("stacks", [])
+            record["part_c"] = {"completed": sum(1 for r in runs if r.get("ok")), "total": len(runs),
+                                "stacks_ok": sum(1 for r in stacks if r.get("status") == "ok"),
+                                "stacks": len(stacks)}
+        pc = record.get("part_c", {})
         record["steps"].append(("part C: NVIDIA's video and AR runtimes",
-                                f"{record['part_c']['completed']}/{record['part_c']['total']} configurations completed"
+                                f"{pc['completed']}/{pc['total']} configurations completed; "
+                                f"{pc['stacks_ok']}/{pc['stacks']} effect stacks ran and matched each effect alone"
                                 if res.exists() else f"no results (exit {rc})"))
 
     record["finished"] = dt.datetime.now().isoformat(timespec="seconds")

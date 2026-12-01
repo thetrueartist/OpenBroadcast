@@ -356,6 +356,8 @@ APP_CHECKS = [("greenscreen_m0", "GreenScreen", ["--mode", "0", "--frames", "5"]
               ("greenscreen_composite", "Remove", ["--mode", "0", "--frames", "5"])]
 #: the harness output each app check is compared with
 APP_REFERENCE = {"Composite": "composite", "Remove": "removal"}
+#: background effects the camera stack is run with (denoise, eye contact, background, auto frame)
+STACK_BACKGROUNDS = ("blur", "replace")
 #: AR features OpenBroadcast's binding repeats: (configuration, feature, output kind)
 AR_APP_CHECKS = [("facebox", "FaceBoxDetection", "json"), ("gaze", "GazeRedirection", "ppm")]
 
@@ -382,6 +384,18 @@ def report(record: dict) -> str:
             same = ("identical" if c.get("identical") else
                     f"max difference {c.get('max_abs_diff')}" if c else "not compared")
             lines.append(f"| {r['name']} | {r.get('status', 'no output')} {r.get('error', '')} | {same} |")
+    if record.get("stacks"):
+        lines += ["", "## Effects together", "",
+                  "Video noise removal, eye contact, the background effect and auto frame's face detection "
+                  "on every frame with all models loaded in one process; afterwards each stage is replayed "
+                  "alone on its recorded inputs and must give identical output.", "",
+                  "| stack | result | ms per frame (median) | 30 fps | stages that differ alone |", "|---|---|---|---|---|"]
+        for r in record["stacks"]:
+            differ = [k for k, v in (r.get("replay") or {}).items() if not v.get("identical")]
+            lines.append(f"| {r['name']} | {r.get('status', 'no output')} {r.get('error', '')} | "
+                         f"{(r.get('frame_ms') or {}).get('median', '-')} | "
+                         f"{'yes' if r.get('realtime_30fps') else 'no' if 'realtime_30fps' in r else '-'} | "
+                         f"{', '.join(differ) or ('none' if r.get('replay') else '-')} |")
     if record.get("translator"):
         t = record["translator"]
         lines += ["", "## Load-time translation", "", "```", json.dumps(t, indent=1)[:4000], "```"]
@@ -461,6 +475,20 @@ def main() -> int:
             log_ = (root / "logs" / f"app_{name}.stdout.txt").read_text(encoding="utf-8", errors="replace")
             rec_ = next((json.loads(ln) for ln in reversed(log_.splitlines()) if ln.startswith("{")), {})
             record["app_engine"].append({"name": name, "exit_code": r["exit_code"], **rec_})
+    # NVIDIA's effects stacked as Broadcast stacks them, all loaded in one process: every stage on
+    # every frame, then each stage replayed alone on its recorded inputs (openbroadcast/nvidia/stack.py)
+    record["stacks"] = []
+    if picture and not only:
+        for background in STACK_BACKGROUNDS:
+            name = f"stack_camera_{background}"
+            cmd = prefix + [sys.executable, "-m", "openbroadcast.nvidia.stack", "camera", "--vfx", str(rts["vfx"]),
+                            "--ar", str(rts["ar"]), "--input", str(picture), "--background", background,
+                            "--frames", "10", "--out", str(outputs / f"{name}.ppm")]
+            print(f"  {name}", flush=True)
+            r = run_one(cmd, dict(env, PYTHONPATH=str(HERE.parent)), root / "logs", name, a.timeout)
+            log_ = (root / "logs" / f"{name}.stdout.txt").read_text(encoding="utf-8", errors="replace")
+            rec_ = next((json.loads(ln) for ln in reversed(log_.splitlines()) if ln.startswith("{")), {})
+            record["stacks"].append({"name": name, "exit_code": r["exit_code"], **rec_})
     if not a.native:
         sys.path.insert(0, str(HERE))
         from run_matrix import translator_summary

@@ -231,12 +231,16 @@ int NvVFX_Load(void *h) { Fx *f = h; return f->has_dir && f->src && f->dst ? 0 :
 int NvVFX_CudaStreamCreate(void **s) { *s = (void *)1; return 0; }
 int NvVFX_CudaStreamDestroy(void *s) { (void)s; return 0; }
 int NvVFX_CudaStreamSynchronize(void *s) { (void)s; return 0; }
+/* STUB_INTERFERE: Denoising's output shifts when another effect ran since its last run, the kind
+   of cross-effect disturbance the stack test's replay has to catch */
+static void *g_last;
 int NvVFX_Run(void *h, int async) { Fx *f = h; (void)async; Img *s = f->src, *d = f->dst;
+  float shift = getenv("STUB_INTERFERE") && g_last && g_last != h ? 1.0f / 255 : 0; g_last = h;
   for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x) {
     if (!strcmp(f->name, "GreenScreen")) put(d, x, y, 0, get(s, x, y, 1) > 100 ? 255 : 0);
     else if (!strcmp(f->name, "BackgroundBlur")) { float m = get(f->src1, x, y, 0);
       for (int c = 0; c < 3; ++c) put(d, x, y, c, m > 127 ? get(s, x, y, c) : 0); }
-    else { if (!f->has_state) return 1; for (int c = 0; c < 3; ++c) put(d, x, y, c, 1.0f - get(s, x, y, c)); } }
+    else { if (!f->has_state) return 1; for (int c = 0; c < 3; ++c) put(d, x, y, c, 1.0f - get(s, x, y, c) - shift); } }
   return 0; }
 """
 
@@ -477,3 +481,60 @@ def test_ar_command_line_compares_with_a_reference(ar_runtime, tmp_path):
     rec = json.loads(r.stdout.strip().splitlines()[-1])
     assert rec["status"] == "ok" and rec["compare"]["identical"] is True, r.stdout + r.stderr
     np.testing.assert_array_equal(_read_ppm(tmp_path / "g.ppm"), f[:, :, ::-1])
+
+
+def test_camera_stack_runs_every_stage_and_replays_each_alone(vfx_runtime, ar_runtime, tmp_path, monkeypatch):
+    import json
+    import sys
+    from openbroadcast.nvidia.stack import camera_stack
+    from openbroadcast.nvidia.vfx import HARNESS_COLOR, _read_ppm, _write_pnm, harness_background
+    f = _frame(24, 32, 3)
+    res, last = camera_stack(vfx_runtime, ar_runtime, f, 4, "replace")
+    assert res["stages"] == ["denoise", "eye_contact", "matte", "background", "auto_frame"]
+    assert all(r["identical"] for r in res["replay"].values()), res["replay"]
+    assert set(res["timing"]) == set(res["stages"]) and res["frame_ms"]["median"] > 0
+    # the stand-ins: denoise inverts, eye contact swaps B and R, the matte thresholds green
+    x = (255 - f)[..., ::-1]
+    m = (x[..., 1] > 100).astype(np.uint8) * 255
+    np.testing.assert_array_equal(last, _composite(x, m, harness_background(32, 24)))
+    res, last = camera_stack(vfx_runtime, None, f, 2, "remove")
+    assert res["stages"] == ["denoise", "matte", "background"]
+    m = ((255 - f)[..., 1] > 100).astype(np.uint8) * 255
+    np.testing.assert_array_equal(last, _composite(255 - f, m, HARNESS_COLOR))
+    # a stage disturbed by the others is caught by its replay alone, and fails the command
+    monkeypatch.setenv("STUB_INTERFERE", "1")
+    res, _ = camera_stack(vfx_runtime, None, f, 3, "blur")
+    assert not res["replay"]["denoise"]["identical"] and res["replay"]["matte"]["identical"]
+    src = tmp_path / "in.ppm"
+    _write_pnm(src, f)
+    root = Path(__file__).resolve().parents[1]
+    cmd = [sys.executable, "-m", "openbroadcast.nvidia.stack", "camera", "--vfx", str(vfx_runtime),
+           "--ar", str(ar_runtime), "--input", str(src), "--frames", "3", "--out", str(tmp_path / "o.ppm")]
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=root)
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert r.returncode == 1 and out["status"] == "differs" and not out["replay"]["denoise"]["identical"]
+    monkeypatch.delenv("STUB_INTERFERE")
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=root)
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert r.returncode == 0 and out["status"] == "ok", r.stdout + r.stderr
+    assert _read_ppm(tmp_path / "o.ppm").shape == f.shape
+
+
+def test_audio_stack_runs_both_routes_together(runtime, tmp_path):
+    import json
+    import sys
+    from openbroadcast.nvidia.afx import _write_wav
+    from openbroadcast.nvidia.stack import audio_stack
+    rng = np.random.default_rng(1)
+    mic, spk = rng.standard_normal(4800).astype(np.float32) * 0.1, rng.standard_normal(5000).astype(np.float32) * 0.1
+    res, outs = audio_stack(runtime, mic, spk)
+    assert res["hops"] == 10 and set(res["replay"]) == {"microphone", "speaker"}
+    assert all(r["identical"] for r in res["replay"].values())
+    np.testing.assert_array_equal(outs["microphone"], mic)       # the stand-in passes audio through
+    np.testing.assert_array_equal(outs["speaker"], spk[:4800])
+    _write_wav(tmp_path / "in.wav", mic, 48000)
+    r = subprocess.run([sys.executable, "-m", "openbroadcast.nvidia.stack", "audio", "--afx", str(runtime),
+                        "--input", str(tmp_path / "in.wav")], capture_output=True, text=True,
+                       cwd=Path(__file__).resolve().parents[1])
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert r.returncode == 0 and out["status"] == "ok" and out["hops"] == 10, r.stdout + r.stderr

@@ -279,6 +279,11 @@ def main() -> int:
                                       "--input", a.input, "--out", str(out / "probes" / "app_engine_cc86.wav"),
                                       "--compare", str(probe_out)],
         {"ZLUDA_CC": "8.6", "PYTHONPATH": str(HERE.parent)})
+    # the microphone (noise and echo removal) and speaker (noise removal) routes together in one
+    # process, hop by hop, each then replayed alone (openbroadcast/nvidia/stack.py)
+    add("zluda_app_stack_cc86", Z + [sys.executable, "-m", "openbroadcast.nvidia.stack", "audio",
+                                     "--afx", a.runtime, "--input", a.input],
+        {"ZLUDA_CC": "8.6", "PYTHONPATH": str(HERE.parent)})
     add("zluda_driver_only_nvafx_ampere_cc86",
         Z_DRIVER_ONLY + probe_cmd("nvafx", a, a.runtime, "driver_only_cc86", nv), {"ZLUDA_CC": "8.6"},
         "driver_only_cc86", "nvafx")

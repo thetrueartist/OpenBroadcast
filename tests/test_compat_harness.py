@@ -152,5 +152,18 @@ def test_amd_validation_scores_the_success_criteria(tmp_path):
     assert rows["Genuine inference denoises (quality_pink_5db)"] == "pass"
     assert rows["Genuine inference denoises (quality_fan_0db)"] == "not reached"
     assert rows["Real-time performance"] == "FAIL"
+    assert rows["Microphone and speaker effects together"] == "not reached"
+    (tmp_path / "runs").mkdir()
+    stack_log = tmp_path / "runs" / "zluda_app_stack_cc86.stdout.txt"
+    stack = {"status": "ok", "hops": 500, "hop_ms": {"p99": 4.2},
+             "replay": {"microphone": {"identical": True}, "speaker": {"identical": True}}}
+    stack_log.write_text("loading\n" + json.dumps(stack) + "\n")
+    rows = {c: (r, d) for c, r, d in amd_validation.criteria(tmp_path)}
+    assert rows["Microphone and speaker effects together"][0] == "pass"
+    assert "p99 4.2 ms" in rows["Microphone and speaker effects together"][1]
+    stack.update(status="differs", replay={"microphone": {"identical": False}, "speaker": {"identical": True}})
+    stack_log.write_text(json.dumps(stack))
+    row = {c: (r, d) for c, r, d in amd_validation.criteria(tmp_path)}["Microphone and speaker effects together"]
+    assert row[0] == "FAIL" and "differs: microphone" in row[1]
     empty = {c: r for c, r, _ in amd_validation.criteria(tmp_path / "nothing")}
     assert set(empty.values()) == {"not reached"}

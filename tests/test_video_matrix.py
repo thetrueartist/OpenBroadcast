@@ -94,3 +94,15 @@ def test_a_gpu_result_that_differs_from_the_cpu_check_fails_the_configuration(tm
 def test_compositing_has_its_own_configuration():
     comp = [a for _k, n, e, a in vm.CONFIGS if n == "greenscreen_composite"]
     assert comp and "--composite" in comp[0] and vm.FEATURE["greenscreen"].startswith("background")
+
+
+def test_report_lists_the_effect_stacks():
+    stacks = [{"name": "stack_camera_blur", "status": "ok", "frame_ms": {"median": 21.5}, "realtime_30fps": True,
+               "replay": {"denoise": {"identical": True}, "matte": {"identical": True}}},
+              {"name": "stack_camera_replace", "status": "differs", "error": "a stage alone gave different output",
+               "frame_ms": {"median": 40.0}, "realtime_30fps": False,
+               "replay": {"denoise": {"identical": False}, "matte": {"identical": True}}}]
+    text = vm.report({"native": False, "input": "x.ppm", "runs": [], "stacks": stacks})
+    assert "## Effects together" in text
+    assert "| stack_camera_blur | ok  | 21.5 | yes | none |" in text
+    assert "| stack_camera_replace | differs a stage alone gave different output | 40.0 | no | denoise |" in text
