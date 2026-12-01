@@ -550,7 +550,8 @@ spec(KernelSpec(
     name="precise_math",
     source=r"""
 extern "C" __global__ void precise_math(const float *x, const float *y, float *q, float *q2,
-                                        float *r, float *s, float *q3, int n) {
+                                        float *r, float *s, float *q3, float *q4, float *q5,
+                                        float *q6, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float a = x[i], b = y[i];
@@ -559,10 +560,14 @@ extern "C" __global__ void precise_math(const float *x, const float *y, float *q
     r[i] = 1.0f / b;
     s[i] = sqrtf(a);
     q3[i] = -a / b;
+    q4[i] = a / 3.0f;
+    q5[i] = 2.5f / b;
+    q6[i] = a / a;
 }
 """,
     params=[Buf("x", F32), Buf("y", F32), Buf("q", F32, out=True), Buf("q2", F32, out=True),
             Buf("r", F32, out=True), Buf("s", F32, out=True), Buf("q3", F32, out=True),
+            Buf("q4", F32, out=True), Buf("q5", F32, out=True), Buf("q6", F32, out=True),
             Scalar("n", I32, 2048)],
     n=2048,
     exercises=("FCHK", "MUFU"),
@@ -577,7 +582,8 @@ def _precise_math_model(x, y):
     with np.errstate(all="ignore"):
         x, y = x.astype(np.float32), y.astype(np.float32)
         return {"q": x / y, "q2": y / (x * np.float32(0.5)), "r": np.float32(1.0) / y,
-                "s": np.sqrt(x), "q3": -x / y}
+                "s": np.sqrt(x), "q3": -x / y, "q4": x / np.float32(3.0),
+                "q5": np.float32(2.5) / y, "q6": x / x}
 
 
 spec(KernelSpec(

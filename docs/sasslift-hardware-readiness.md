@@ -39,7 +39,7 @@ device and driver details, and any crash output.
 ## What it tests
 
 The corpus has 61 kernels: 31 written by hand to cover specific instruction semantics and 30 produced by
-the fuzzer. Together they use 141 distinct opcode-and-modifier forms across 3,632 SASS instructions. Five
+the fuzzer. Together they use 141 distinct opcode-and-modifier forms across 3,688 SASS instructions. Five
 use shared memory (one of them sized at launch) and one uses local memory. Each kernel comes with its lifted PTX, NVIDIA's own PTX for
 the same source, the input buffers and the expected outputs.
 

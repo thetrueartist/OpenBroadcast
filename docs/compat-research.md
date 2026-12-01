@@ -457,10 +457,14 @@ NVIDIA's estimate. The lifter used to refuse these kernels.
 The result of each of these operations is unique (IEEE 754 defines exactly one correctly rounded
 value), so the lifter now replaces the construct with the PTX instruction that has that meaning:
 
-- the slow-path call becomes `div.rn.f32`, `rcp.rn.f32` or `sqrt.rn.f32`. Its input and result
-  registers are found by data flow (the routine's live-in registers, minus the return address; the
-  register the caller reads after the call), and a division's numerator and denominator are told apart
-  by tracing the operands of its `FCHK` through the copies made before the call;
+- the slow-path call becomes `div.rn.f32`, `rcp.rn.f32` or `sqrt.rn.f32`, written to the register
+  the caller reads after the call. For reciprocal and square root the input is the routine's live-in
+  register (minus the return address). For division the operands are taken from the `FCHK` that guards
+  the call, which tests exactly the numerator and denominator, as registers, negated registers
+  (`FCHK P0, -R0, R7` for `-a / b`) or constants (`FCHK P0, R0, 0x3` for `a / 3.0f`, where ptxas bakes
+  the constant into the routine). Their values are saved at the `FCHK` and divided at the call. The
+  `FCHK` must be the nearest one before the call, with no other call between them, and its predicate
+  must guard the call;
 - `FCHK` is lifted as always set, so every division takes the now exact path. Its undocumented
   condition no longer matters;
 - for the reciprocal and square root, the fast path also had to go. Measured here: with an estimate
@@ -470,12 +474,16 @@ value), so the lifter now replaces the construct with the PTX instruction that h
 
 Any other shape is refused. The routines recognised are the non-flush-to-zero f32 ones.
 
-Validation: kernel `precise_math` (two divisions, a reciprocal and a square root) over 2,048 operand
-pairs covering every combination of signed zeros, infinities, NaN, subnormals, the smallest and largest
-normals and overflowing or underflowing quotients, plus random magnitudes across the whole range:
-bit-identical to NVIDIA's PTX for the same source and to NumPy. Swapping numerator and denominator in
-the lifter changes 1,949 of the 2,048 quotients; dropping the join overwrite brings back 28 wrong
-reciprocals. Writing this test also found an interpreter bug: 0/0 gave infinity instead of NaN.
+Validation: kernel `precise_math` computes `a / b`, `b / (a * 0.5f)`, `-a / b`, `a / 3.0f`, `2.5f / b`,
+`a / a`, `1.0f / b` and `sqrtf(a)` over 2,048 operand pairs covering every combination of signed zeros,
+infinities, NaN, subnormals, the smallest and largest normals and overflowing or underflowing quotients,
+plus random magnitudes across the whole range. All eight outputs are bit-identical to NVIDIA's PTX for
+the same source and to NumPy. Swapping numerator and denominator in the lifter changes 1,949 of the
+2,048 quotients; dropping the join overwrite brings back 28 wrong reciprocals. Writing this test found
+an interpreter bug (0/0 gave infinity instead of NaN), and differential fuzzing found two lifter bugs
+in the first version, both kept as regressions: the fast path's estimate was saved from the wrong
+register when the caller copies the operand before the call (`sqrtf(c / b)`,
+`fmaf(__frcp_rn(a), __frcp_rn(b), a)`).
 
 ### ZLUDA's parser on NVIDIA's real PTX (measured)
 

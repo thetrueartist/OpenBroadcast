@@ -148,8 +148,12 @@ EXACT_SLOWPATHS = [
 class ExactCall:
     """A call to a recognised slow path, replaced by one exact PTX instruction."""
     op: str
-    inputs: list[int]      # registers; for division, numerator then denominator
+    inputs: list[int]      # registers (reciprocal and sqrt); empty for division
     output: int
+    #: For division: the FCHK that guards it. FCHK tests exactly the division's operands
+    #: (registers, possibly negated, or a constant), so their values are saved there and the
+    #: division is computed from them at the call.
+    fchk: int | None = None
     #: For reciprocal and sqrt: the fast path's MUFU, the label where both paths join, and the
     #: register that holds the result there. The fast path refines NVIDIA's own MUFU estimate
     #: and rounds wrongly from any other estimate (even an exact one), so the exact value is
@@ -186,12 +190,20 @@ def _fast_path_join(kernel: Kernel, call: int, ec: ExactCall, label: str) -> Non
     # inside it, or one before it whose result it reads before overwriting (ptxas hoists the
     # sqrt estimate above the range check).
     block = range(j + 1, kernel.labels[ec.join_label])
+    # The fast block is entered by the guard branch that targets it, skipping the slow-path
+    # call, so only writes on the way to that branch can clobber the estimate.
+    entry_labels = {name for name, at in kernel.labels.items() if at == block.start}
+    guard = next((g for g in range(call - 1, max(call - 48, -1), -1)
+                  if kernel.instrs[g].op == "BRA"
+                  and any(isinstance(o, sassir.Label) and o.name in entry_labels
+                          for o in kernel.instrs[g].operands)), None)
+    path_end = guard + 1 if guard is not None else block.start
 
     def feeds_block(n: int) -> bool:
         if n in block:
             return True
         dst = _reg_def_use(kernel.instrs[n])[0]
-        if any(_reg_def_use(kernel.instrs[m])[0] == dst for m in range(n + 1, block.start)):
+        if any(_reg_def_use(kernel.instrs[m])[0] == dst for m in range(n + 1, path_end)):
             return False
         for m in block:
             d, uses = _reg_def_use(kernel.instrs[m])
@@ -308,63 +320,27 @@ def _copy_source(instr) -> int | None:
     return None
 
 
-def _negating_copy(instr) -> tuple[int, bool] | None:
-    """`FADD Rd, [-]Rs, -RZ`: (Rs, negated). Adding -0 returns its other operand exactly, signed
-    zeros included, so this is a copy (of Rs or of -Rs). Adding +0 is not: it turns -0 into +0."""
-    if instr.op != "FADD" or instr.mods or (instr.pred is not None and not instr.pred.is_true):
-        return None
-    ops = list(instr.operands)
-    if len(ops) != 3 or not all(isinstance(o, Reg) for o in ops):
-        return None
-    src, zero = ops[1], ops[2]
-    if zero.num != RZ_NUM or not zero.neg or zero.absolute or src.absolute or src.num == RZ_NUM:
-        return None
-    return src.num, src.neg
-
-
-def _division_operands(kernel: Kernel, call: int, inputs: list[int], label: str) -> list[int]:
-    """Order a division slow path's two input registers as [numerator, denominator].
-
-    FCHK checks (numerator, denominator) and guards every division ptxas expands this way. The
-    caller then copies the operands into the routine's input registers, in any order, so each
-    register's value is traced from the FCHK through those copies to the call.
-    """
-    fchk_at = next((j for j in range(call - 1, max(call - 64, -1), -1)
-                    if kernel.instrs[j].op == "FCHK"), None)
+def _guarding_fchk(kernel: Kernel, call: int, label: str) -> int:
+    """The FCHK that guards a division slow-path call: the nearest one before it, with no other
+    call in between, whose predicate a branch between them tests (`@!P0 BRA` around the call)."""
+    fchk_at = None
+    for j in range(call - 1, max(call - 64, -1), -1):
+        if kernel.instrs[j].op == "CALL":
+            break
+        if kernel.instrs[j].op == "FCHK":
+            fchk_at = j
+            break
     if fchk_at is None:
-        raise LiftError(f"{label}: no FCHK before the call, so numerator and denominator cannot "
-                        "be told apart")
-    ops = [o for o in kernel.instrs[fchk_at].operands if isinstance(o, Reg)]
-    regs = [o.num for o in ops]
-    if len(ops) != 2 or any(o.absolute for o in ops):
+        raise LiftError(f"{label}: no FCHK guards this call, so the division's operands are unknown")
+    dst = next((o for o in kernel.instrs[fchk_at].operands if isinstance(o, Pred)), None)
+    guarded = dst is not None and any(
+        kernel.instrs[j].op == "BRA" and kernel.instrs[j].pred is not None
+        and kernel.instrs[j].pred.num == dst.num for j in range(fchk_at + 1, call))
+    if not guarded:
+        raise LiftError(f"{label}: the nearest FCHK's predicate does not guard the call")
+    if len([o for o in kernel.instrs[fchk_at].operands if not isinstance(o, Pred)]) != 2:
         raise LiftError(f"FCHK form not modelled: {kernel.instrs[fchk_at]}")
-    # (role, sign): the register holds sign * the value FCHK checked for that role. FCHK may
-    # check a negated operand (`FCHK P0, -R0, R7` for `-a / b`), which ptxas then materialises
-    # for the call with `FADD R3, -R0, -RZ`, an exact negated copy.
-    holds = {o.num: (role, -1 if o.neg else 1) for o, role in zip(ops, ("num", "den"))}
-    for instr in kernel.instrs[fchk_at + 1:call]:
-        if instr.op == "BRA":
-            continue
-        dst = _reg_def_use(instr)[0]
-        if dst is None:
-            continue
-        src = _copy_source(instr)
-        if src is not None:
-            holds[dst] = holds.get(src)
-            continue
-        neg = _negating_copy(instr)
-        if neg is not None and holds.get(neg[0]) is not None:
-            role, sign = holds[neg[0]]
-            holds[dst] = (role, -sign if neg[1] else sign)
-        else:
-            holds[dst] = None
-    role = {r: holds.get(r) for r in inputs}
-    num = [r for r, v in role.items() if v == ("num", 1)]
-    den = [r for r, v in role.items() if v == ("den", 1)]
-    if len(num) != 1 or len(den) != 1:
-        raise LiftError(f"{label}: cannot trace the FCHK operands {regs} to the routine's inputs "
-                        f"{inputs}, so numerator and denominator cannot be told apart")
-    return [num[0], den[0]]
+    return fchk_at
 
 
 def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set[int]]:
@@ -386,7 +362,7 @@ def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set
         later = [x for x in starts if x > lo]
         hi = later[0] if later else len(kernel.instrs)
         inputs = _routine_inputs(kernel, lo, hi)
-        if len(inputs) != n_inputs:
+        if not op.startswith("div") and len(inputs) != n_inputs:
             raise LiftError(f"{label}: expected {n_inputs} input register(s), found {inputs}")
         written = {d for d in (_reg_def_use(i)[0] for i in kernel.instrs[lo:hi])
                    if d is not None and d != RZ_NUM}
@@ -394,9 +370,9 @@ def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set
         if len(outs) != 1:
             raise LiftError(f"{label}: cannot tell which register returns the result "
                             f"(the caller reads {outs} after the call)")
+        ec = ExactCall(op, [] if op.startswith("div") else inputs, outs[0])
         if op.startswith("div"):
-            inputs = _division_operands(kernel, idx, inputs, label)
-        ec = ExactCall(op, inputs, outs[0])
+            ec.fchk = _guarding_fchk(kernel, idx, label)
         if op in _FAST_MUFU:
             _fast_path_join(kernel, idx, ec, label)
             body.add(ec.mufu)      # its estimate no longer reaches any result
@@ -613,11 +589,16 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     joins: dict[str, list[ExactCall]] = {}
     save_at: dict[int, ExactCall] = {}
     saved: dict[int, str] = {}
+    fchk_save: dict[int, ExactCall] = {}
+    div_operands: dict[int, tuple[str, str]] = {}
     for ec in exact_calls.values():
         if ec.mufu is not None:
             joins.setdefault(ec.join_label, []).append(ec)
             save_at[ec.mufu] = ec
             saved[id(ec)] = b.tmp_b32()
+        if ec.fchk is not None:
+            fchk_save[ec.fchk] = ec
+            div_operands[id(ec)] = (b.tmp_f32(), b.tmp_f32())
 
     def emit_range(lo: int, hi: int, depth: int) -> None:
         if depth > 4:
@@ -633,6 +614,12 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     r = b.tmp_f32()
                     b.emit(f"{ec.op} {r}, {t};")
                     b.write_b32(Reg(ec.join_reg), r)
+            if idx in fchk_save:
+                # the division's operands, exactly as FCHK tests them
+                ec = fchk_save[idx]
+                vals = [o for o in instr.operands if not isinstance(o, Pred)]
+                for tmp, val in zip(div_operands[id(ec)], vals):
+                    b.emit(f"mov.f32 {tmp}, {b.read_f32(val)};")
             if idx in save_at:
                 # x as the fast path's MUFU sees it, which may be in a different register from
                 # the one the slow-path call is given
@@ -651,7 +638,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     ec = exact_calls[idx]
                     if ec.mufu is not None:
                         b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.inputs[0]))};")
-                    vals = [b.read_f32(Reg(r)) for r in ec.inputs]
+                    vals = (list(div_operands[id(ec)]) if ec.fchk is not None
+                            else [b.read_f32(Reg(r)) for r in ec.inputs])
                     t = b.tmp_f32()
                     b.comment(f"{target} replaced by its exact meaning")
                     b.emit(f"{ec.op} {t}, {', '.join(vals)};")

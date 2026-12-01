@@ -631,7 +631,7 @@
   ],
   "status": "ok",
   "detail": "",
-  "sass_instructions": 288,
+  "sass_instructions": 344,
   "opcodes": [
    "BRA",
    "BSSY",
@@ -656,6 +656,7 @@
    "IMAD.MOV",
    "IMAD.MOV.U32",
    "IMAD.SHL.U32",
+   "IMAD.U32",
    "IMAD.WIDE",
    "ISETP.GE.AND",
    "ISETP.GE.U32.AND",
@@ -678,7 +679,8 @@
    "SHF.L.U32",
    "SHF.R.U32.HI",
    "STG.E",
-   "ULDC.64"
+   "ULDC.64",
+   "UMOV"
   ],
   "notes": [
    "3 local subroutine(s) inlined at 0 call site(s)",
@@ -691,16 +693,16 @@
    "rcp.rn.f32: ptxas slow path replaced by the exact PTX instruction",
    "sqrt.rn.f32: ptxas slow path replaced by the exact PTX instruction"
   ],
-  "lifted_lines": 453,
+  "lifted_lines": 672,
   "reassembles": true,
   "instruction_selection_reproduced": false,
-  "instruction_selection_detail": "BRA: 31->33, BSSY: 8->10, BSYNC: 8->10, CALL.REL.NOINC: 5->7, IADD3: 13->16, IMAD.IADD: 3->4, IMAD.MOV.U32: 24->28, IMAD.SHL.U32: 2->3",
+  "instruction_selection_detail": "BRA: 34->36, BSSY: 11->13, BSYNC: 11->13, CALL.REL.NOINC: 8->10, IADD3: 15->18, IMAD: 3->2, IMAD.IADD: 1->3, IMAD.MOV: 3->2",
   "equivalent_to_nvidia_ptx": true,
   "matches_model": true,
   "contraction_bit_identical_to_uncontracted": true,
   "contraction_max_rel_error_vs_uncontracted": 0.0,
   "contraction_instruction_selection_reproduced": false,
-  "contraction_instruction_selection_detail": "BRA: 31->33, BSSY: 8->10, BSYNC: 8->10, CALL.REL.NOINC: 5->7, IADD3: 13->16, IMAD.IADD: 3->4, IMAD.MOV.U32: 24->28, IMAD.SHL.U32: 2->3"
+  "contraction_instruction_selection_detail": "BRA: 34->36, BSSY: 11->13, BSYNC: 11->13, CALL.REL.NOINC: 8->10, IADD3: 15->18, IMAD: 3->2, IMAD.IADD: 1->3, IMAD.MOV: 3->2"
  },
  {
   "kernel": "half2_convert",

@@ -83,7 +83,7 @@ The `dec` column marks mnemonics found by source 2.
 | `IADD32I` | absent | -- |  |  |
 | `IDP` | absent | -- | y | integer dot product; reachable only through __dp4a-style intrinsics |
 | `IDP4A` | absent | -- |  | integer dot product, as IDP |
-| `IMAD` | validated | 118 | y |  |
+| `IMAD` | validated | 119 | y |  |
 | `IMMA` | absent | -- | y | tensor core, as HMMA |
 | `IMNMX` | validated | 3 | y | `.S32`, `.U32` |
 | `IMUL` | absent | -- |  |  |
@@ -185,7 +185,7 @@ The `dec` column marks mnemonics found by source 2.
 | `ULOP` | absent | -- |  |  |
 | `ULOP3` *(uniform alias)* | alias | -- |  | `.LUT` |
 | `ULOP32I` | absent | -- |  |  |
-| `UMOV` *(uniform alias)* | validated | 3 | y | `.32I` |
+| `UMOV` *(uniform alias)* | validated | 4 | y | `.32I` |
 | `UP2UR` | absent | -- |  |  |
 | `UPLOP3` *(uniform alias)* | alias | -- | y | `.LUT` |
 | `UPOPC` *(uniform alias)* | alias | -- |  | `.S32`, `.U32` |
