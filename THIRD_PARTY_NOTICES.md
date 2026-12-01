@@ -21,6 +21,12 @@ metadata folder (`_internal\<package>-<version>.dist-info`).
 | imageio-ffmpeg | BSD-2-Clause | ships an FFmpeg executable under the GPL; its licence is in the bundle |
 | cv2-enumerate-cameras | MIT | |
 | Unity Capture DirectShow filter | MIT | the "Camera (OpenBroadcast)" virtual camera; its licence is in `vcam\` |
+| ZLUDA (patched, `compat\zluda\`) | MIT OR Apache-2.0 | built in CI from ZLUDA `eb89ae3` with `compat/zluda-patches`; statically links ZLUDA's LLVM fork (Apache-2.0 WITH LLVM-exception); its licences are in `compat\zluda\licenses\`; `_build.txt` records the commit and patch hashes |
+| NvidiaTranslator executable (`compat\sasslift\`) | MIT | built in CI from the pinned revision in `vendor/nvidiatranslator`; it bundles Python (PSF), NumPy (BSD-3-Clause), lz4 (BSD-3-Clause) and zstandard (BSD-3-Clause) through PyInstaller (bootloader GPL-2.0-or-later with its exception); its own notices are in `compat\sasslift\THIRD_PARTY_NOTICES.md` |
+
+Not in the build, by licence: NVIDIA's runtimes and models and `nvdisasm` (see
+[docs/licensing.md](docs/licensing.md)); AMD's HIP runtime, which the setup downloads instead
+because of its size.
 
 ## AI models
 

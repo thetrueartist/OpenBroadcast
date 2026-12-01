@@ -43,8 +43,11 @@ class LaunchSpec:
 
 
 def default_command() -> list[str]:
+    """How to run the worker: the installed app's console executable (its output goes to the
+    worker log; the windowed one has no standard streams), or this Python from a checkout."""
     if getattr(sys, "frozen", False):
-        return [sys.executable, "--nvidia-worker"]
+        cli = Path(sys.executable).with_name("OpenBroadcastCLI.exe" if sys.platform == "win32" else "OpenBroadcastCLI")
+        return [str(cli if cli.is_file() else sys.executable), "--nvidia-worker"]
     return [sys.executable, "-m", "openbroadcast.nvidia.worker"]
 
 

@@ -24,6 +24,15 @@ if os.path.isdir("vcam"):
     datas.append(("vcam", "vcam"))
 if os.path.isdir("skills"):
     datas.append(("skills", "skills"))
+# the compatibility layer for NVIDIA's runtimes on AMD GPUs: the patched ZLUDA (CI's zluda-windows
+# build) and the translator executable (built from vendor/nvidiatranslator). The app finds them in
+# compat/ (openbroadcast/nvidia/runtime_env.py); CI fails the build if either is missing.
+for sub in ("zluda", "sasslift"):
+    src = os.path.join("build", "compat", sub)
+    if os.path.isdir(src):
+        datas.append((src, os.path.join("compat", sub)))
+    elif os.environ.get("OPENBROADCAST_REQUIRE_COMPAT"):
+        raise SystemExit(f"{src} is missing: the installer must carry the compatibility layer")
 # licences: ours, the notices, and each bundled package's metadata folder, which holds its licence files
 datas += [("LICENSE", "."), ("THIRD_PARTY_NOTICES.md", ".")]
 for dist in ("numpy", "scipy", "PySide6", "PySide6-Essentials", "PySide6-Addons", "shiboken6", "pyvirtualcam",

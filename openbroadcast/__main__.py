@@ -47,6 +47,20 @@ def _selftest() -> int:
         "audio_runtime": str(nvidia.afx_runtime_dir() or ""),
         "video_runtime": str(nvidia.vfx_runtime_dir() or ""),
         "ar_runtime": str(nvidia.ar_runtime_dir() or "")}
+    # the bundled compatibility layer: ZLUDA and the translator executable, and whether the latter runs
+    from .nvidia import runtime_env
+    tr = runtime_env.translator_exe()
+    comp = {"compat_dir": str(runtime_env.compat_dir()),
+            "zluda": (runtime_env.zluda_dir() / "zluda.exe").is_file(),
+            "translator": tr.is_file(), "gpu_vendor": runtime_env.gpu_vendor()}
+    if tr.is_file():
+        import subprocess
+        try:
+            r = subprocess.run([str(tr), "version"], capture_output=True, text=True, timeout=60)
+            comp["translator_version"] = r.stdout.strip() or r.stderr.strip()[-200:]
+        except Exception as e:  # noqa: BLE001
+            comp["translator_version"] = f"failed: {type(e).__name__}: {e}"
+    rep["compatibility_layer"] = comp
     print(json.dumps(rep, indent=2))
     return 0
 

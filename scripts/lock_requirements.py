@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCKS = ROOT / "locks"
 PYTHONS = ("3.11", "3.12", "3.13", "3.14")
 BUILD_PYTHON = "3.12"
-BUILD_EXTRA = ["pyinstaller==6.22.3"]
+#: the build also freezes the translator executable, which needs its "fatbin" extra (LZ4, zstd)
+BUILD_EXTRA = ["pyinstaller==6.22.3", "lz4==4.4.5", "zstandard==0.25.0"]
 
 
 def resolve(python: str, extra: list[str]) -> list[str]:

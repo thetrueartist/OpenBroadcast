@@ -41,18 +41,16 @@ jobs:
             echo "tag v$VERSION already exists"; exit 1
           fi
 
+  # the app build includes the patched ZLUDA build, whose zip is also published
   app:
     needs: check
     uses: ./.github/workflows/build-windows.yml
-  zluda:
-    needs: check
-    uses: ./.github/workflows/zluda-windows.yml
   harness:
     needs: check
     uses: ./.github/workflows/maxine-harness.yml
 
   publish:
-    needs: [app, zluda, harness]
+    needs: [app, harness]
     runs-on: ubuntu-latest
     permissions:
       contents: write

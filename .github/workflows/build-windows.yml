@@ -14,7 +14,12 @@ permissions:
   contents: read
 
 jobs:
+  # the patched ZLUDA the installer carries (cached: only a change to the patches rebuilds it)
+  zluda:
+    uses: ./.github/workflows/zluda-windows.yml
+
   build:
+    needs: zluda
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -44,12 +49,49 @@ jobs:
             Copy-Item "uc\Install\$f" vcam\
           }
           Copy-Item installer\vcam\UnityCapture-LICENSE.txt vcam\LICENSE.txt
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: zluda-openbroadcast-win64
+          path: zluda-dl
+      - name: Patched ZLUDA into the bundle (checksum and build stamp checked)
+        shell: pwsh
+        run: |
+          $want = ((Get-Content zluda-dl\zluda-openbroadcast-win64.zip.sha256 -Raw).Trim() -split '\s+')[0]
+          $got = (Get-FileHash zluda-dl\zluda-openbroadcast-win64.zip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $want) { throw "ZLUDA zip SHA-256 $got does not match $want" }
+          New-Item -ItemType Directory -Force build\compat | Out-Null
+          Expand-Archive zluda-dl\zluda-openbroadcast-win64.zip -DestinationPath build\compat\zluda -Force
+          foreach ($f in "zluda.exe", "nvcuda.dll", "_build.txt") {
+            if (-not (Test-Path "build\compat\zluda\$f")) { throw "ZLUDA bundle lacks $f" }
+          }
+          # the build must come from this checkout's patches (a stale cache or artifact is refused)
+          python -c "import sys; sys.path.insert(0, 'compat'); from build_zluda_windows import build_stamp; open('expected_stamp.txt', 'w', newline='\n').write(build_stamp())"
+          $exp = ((Get-Content expected_stamp.txt -Raw) -replace "`r", "").Trim()
+          $act = ((Get-Content build\compat\zluda\_build.txt -Raw) -replace "`r", "").Trim()
+          if ($exp -ne $act) { throw "ZLUDA build stamp does not match this checkout's patches:`n$act`nexpected:`n$exp" }
+          Get-Content build\compat\zluda\_build.txt
+      - name: Translator executable from the pinned NvidiaTranslator (checked against its source)
+        shell: pwsh
+        run: |
+          $nvd = (python -c "import sys; sys.path.insert(0, 'vendor/nvidiatranslator/src'); from sasslift.toolchain import fetch_nvdisasm; print(fetch_nvdisasm())").Trim()
+          python vendor\nvidiatranslator\packaging\build_exe.py --out build\compat --work build\sasslift-work --smoke-nvdisasm "$nvd"
+          if (-not (Test-Path build\compat\sasslift\sasslift.exe)) { throw "no sasslift.exe" }
       - name: DirectML check
         run: python -c "import onnxruntime as o; print(o.__version__, o.get_available_providers())"
       - name: PyInstaller
+        env:
+          OPENBROADCAST_REQUIRE_COMPAT: "1"
         run: pyinstaller --noconfirm openbroadcast.spec
-      - name: Smoke test packaged app
-        run: dist\OpenBroadcast\OpenBroadcastCLI.exe --selftest
+      - name: Smoke test packaged app (the compatibility layer is bundled and the translator runs)
+        shell: pwsh
+        run: |
+          $out = dist\OpenBroadcast\OpenBroadcastCLI.exe --selftest
+          $out
+          $rep = ($out -join "`n") | ConvertFrom-Json
+          $c = $rep.compatibility_layer
+          if (-not $c.zluda) { throw "zluda.exe is not in the bundle" }
+          if (-not $c.translator) { throw "sasslift.exe is not in the bundle" }
+          if ($c.translator_version -notmatch "^0\.") { throw "the bundled translator did not run: $($c.translator_version)" }
       - name: Installer (Inno Setup)
         shell: pwsh
         run: |
