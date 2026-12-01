@@ -3,7 +3,7 @@
     python compat\\build_zluda_windows.py --dir C:\\maxine\\zluda-build
 
 Steps: check the build tools, clone vosen/ZLUDA at the pinned commit with submodules and Git LFS
-files, apply compat/zluda-patches/0*.patch in order (0001: PTX coverage including tld4, private
+files (into <dir>\\src\\ZLUDA), apply compat/zluda-patches/0*.patch in order (0001: PTX coverage including tld4, private
 tables, NVAPI, cuBLASLt; 0002: load-time translation of SASS-only modules and rewriting of PTX that
 ZLUDA cannot parse, wmma and red), install the rebuilt GPU library bitcode from
 compat/zluda-patches/bc/ (ZLUDA's build embeds the committed .bc files rather than compiling the
@@ -64,6 +64,36 @@ def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
 
+def layout(root: Path) -> tuple[Path, Path]:
+    """(source checkout, output folder). Windows paths are case-insensitive, so the two must differ
+    by more than case: an earlier version cloned into <dir>\\ZLUDA and wrote to <dir>\\zluda, the same
+    folder, and clearing the output then deleted the checkout."""
+    return root / "src" / "ZLUDA", root / "zluda"
+
+
+def migrate_legacy_checkout(root: Path, src: Path) -> None:
+    """Move a checkout left at <dir>\\ZLUDA by an earlier version to where it now lives, instead of
+    cloning again (and so that it is never mistaken for the output folder)."""
+    legacy = root / "ZLUDA"
+    if (legacy / ".git").exists() and not (src / ".git").exists():
+        src.parent.mkdir(parents=True, exist_ok=True)
+        print(f"  moving the earlier checkout {legacy} to {src}")
+        shutil.move(str(legacy), str(src))
+
+
+def remove_output(path: Path) -> None:
+    """Delete an earlier build output. Never a Git checkout: if one is there, stop and say so."""
+    if not path.exists():
+        return
+    if (path / ".git").exists():
+        sys.exit(f"{path} is a Git checkout, not a build output; not deleting it. Move it elsewhere and re-run.")
+
+    def writable(func, p, _exc):   # read-only files (as Windows marks some) are made writable, then retried
+        os.chmod(p, 0o700)
+        func(p)
+    shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
+
+
 def build_stamp() -> str:
     """What a build was made from: the ZLUDA commit and the hash of every patch and bitcode file.
     A folder whose _build.txt equals this can be reused instead of rebuilt."""
@@ -88,8 +118,9 @@ def main() -> int:
     if not patches:
         sys.exit(f"no patches found in {PATCH_DIR}")
     root = Path(a.dir)
-    src = root / "ZLUDA"
+    src, out = layout(root)
     root.mkdir(parents=True, exist_ok=True)
+    migrate_legacy_checkout(root, src)
     if not (src / ".git").exists():
         run(["git", "clone", ZLUDA_REPO, str(src)])
     run(["git", "fetch", "origin", ZLUDA_COMMIT], cwd=src)
@@ -117,9 +148,8 @@ def main() -> int:
               f"{RUST_TOOLCHAIN} fails in ZLUDA's llvm_zluda build script.")
     run(["cargo", "xtask", "zip", "--profile", "release"], cwd=src, env=env)  # honours CARGO_BUILD_JOBS
     zpath = src / "target" / "release" / "zluda.zip"
-    out = root / "zluda"
-    if out.exists():
-        shutil.rmtree(out)
+    remove_output(out)
+    remove_output(root / "_unpacked")
     with zipfile.ZipFile(zpath) as z:
         z.extractall(root / "_unpacked")
     exe = next((p for p in (root / "_unpacked").rglob("zluda.exe")), None)

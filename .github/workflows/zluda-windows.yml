@@ -31,6 +31,15 @@ jobs:
         with:
           python-version: "3.12"
       - uses: mozilla-actions/sccache-action@v0.0.9
+      # The ZLUDA checkout with its compiled LLVM (target\), so that a later build, the release's
+      # included, recompiles only what the patches touch: a cold build takes about two hours. If the
+      # cache is too large to save, the next build is simply a full one again.
+      - uses: actions/cache@v4
+        with:
+          path: zb/src
+          key: zluda-src-${{ runner.os }}-eb89ae3-rust1.97.0-${{ hashFiles('compat/zluda-patches/**', 'compat/build_zluda_windows.py') }}
+          restore-keys: |
+            zluda-src-${{ runner.os }}-eb89ae3-rust1.97.0-
       - name: Build patched ZLUDA
         run: python compat/build_zluda_windows.py --dir "${{ github.workspace }}\zb"
       - name: Check the build output

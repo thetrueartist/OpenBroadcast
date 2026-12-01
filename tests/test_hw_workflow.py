@@ -210,3 +210,28 @@ def test_harness_download_is_checked_against_its_published_hash(tmp_path, monkey
     with pytest.raises(SystemExit, match="does not match the published"):
         video_matrix.harnesses(tmp_path / "bad", "")
     assert not (tmp_path / "bad" / "harness" / video_matrix.HARNESS_ASSET).exists()
+
+
+def test_zluda_build_never_writes_its_output_over_its_source(tmp_path):
+    """Windows paths are case-insensitive: <dir>\\ZLUDA and <dir>\\zluda are one folder, and an earlier
+    layout cleared its output by deleting the source checkout."""
+    src, out = build_zluda_windows.layout(tmp_path)
+    assert str(src).lower() != str(out).lower()
+    assert out.resolve() not in src.resolve().parents and src.resolve() not in out.resolve().parents
+    # a checkout left at the old place is moved, not deleted
+    legacy = tmp_path / "ZLUDA"
+    (legacy / ".git").mkdir(parents=True)
+    (legacy / "keep.txt").write_text("source")
+    build_zluda_windows.migrate_legacy_checkout(tmp_path, src)
+    assert (src / "keep.txt").read_text() == "source" and not legacy.exists()
+    # the output is cleared (read-only files too), but a checkout in its place never is
+    out.mkdir()
+    ro = out / "nvcuda.dll"
+    ro.write_bytes(b"MZ")
+    ro.chmod(0o444)
+    build_zluda_windows.remove_output(out)
+    assert not out.exists()
+    (out / ".git").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="Git checkout"):
+        build_zluda_windows.remove_output(out)
+    assert (out / ".git").exists()
