@@ -41,7 +41,7 @@ not show that anything will run.
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on an RX 9070 XT |
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; three blockers in ZLUDA found, two fixed, the third is the engine's SASS-only kernels |
-| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 57/57 self-authored kernels bit-exact against NVIDIA's own PTX; 87/87 corpus kernels compile to `gfx1201` with this project's ZLUDA patch |
+| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 60/60 self-authored kernels bit-exact against NVIDIA's own PTX (with unwritten registers poisoned); 90/90 corpus kernels compile to `gfx1201` with this project's ZLUDA patch; about 23,000 fuzzed kernels ([sasslift-hardware-readiness.md](sasslift-hardware-readiness.md)) |
 | 5 | Lifting the denoiser engine's SASS-only kernels | section 5c: all 37 lift, assemble and compile to `gfx1201` code objects. Not executed |
 | 6 | Load-time translation inside ZLUDA | `compat/sasslift/translate_module.py` plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`), which also rewrites PTX ZLUDA cannot parse (`wmma`, `red`); tested here with the real translator, not yet inside ZLUDA on a GPU |
 | 7 | One command for the hardware test | `compat/amd_validation.py` (section 7); rehearsed here with `--simulate` |
@@ -637,8 +637,9 @@ python compat\amd_validation.py --dir C:\maxine
 ```
 
 That is the whole hardware test. It builds ZLUDA at the pinned commit with patches 0001 and 0002,
-self-tests the load-time translator, runs the translator's 61-kernel corpus on the GPU (part A), then
-runs the matrix below with the patched ZLUDA and load-time translation switched on (part B), and
+self-tests the load-time translator, runs the translator's corpus (90 kernels now) on the GPU
+(part A), then runs the matrix below with the patched ZLUDA and load-time translation switched on
+(part B), then the Video Effects and AR runtimes (part C, [nvidia-runtime-parity.md](nvidia-runtime-parity.md)), and
 writes `C:\maxine\report.md`, scored against the success criteria, and `C:\maxine\amd_validation.zip`.
 Add `--nvidia-files <folder>` to use NVIDIA installers you already have instead of downloading them.
 `--simulate` rehearses the parts that need no GPU; it was run here and completes, with part A all correct
