@@ -587,6 +587,37 @@ def test_i2f_honours_directed_rounding():
     assert any("cvt.rp.f32.u32" in line for line in b.body)
 
 
+def test_f2f_keeps_its_rounding_mode():
+    """F2F.F16.F32.RP/.RM (__float2half_ru/_rd) and F2F.F32.F64.RZ were lifted rounding to
+    nearest: the modifier was accepted and then ignored."""
+    for sass, want in (("F2F.F16.F32.RP R0, R2 ;", "cvt.rp.f16.f32"), ("F2F.F16.F32.RM R0, R2 ;", "cvt.rm.f16.f32"),
+                       ("F2F.F16.F32 R0, R2 ;", "cvt.rn.f16.f32"), ("F2F.F32.F64.RZ R0, R2 ;", "cvt.rz.f32.f64"),
+                       ("F2F.F32.F64.RM R0, R2 ;", "cvt.rm.f32.f64")):
+        b = _builder()
+        isa.lift_instruction(b, sassir.parse_instruction(f"   /*0000*/ {sass}"))
+        assert any(want in line for line in b.body), (sass, b.body)
+
+
+def test_f2i_to_64_bits_and_from_double():
+    for sass, want in (("F2I.S64.TRUNC R2, R4 ;", "cvt.rzi.s64.f32"), ("F2I.S64.CEIL R2, R4 ;", "cvt.rpi.s64.f32"),
+                       ("F2I.U64.TRUNC R2, R4 ;", "cvt.rzi.u64.f32"), ("F2I.S64 R2, R4 ;", "cvt.rni.s64.f32"),
+                       ("F2I.S64.F64.TRUNC R2, R4 ;", "cvt.rzi.s64.f64"), ("F2I.F64.TRUNC R2, R4 ;", "cvt.rzi.s32.f64")):
+        b = _builder()
+        isa.lift_instruction(b, sassir.parse_instruction(f"   /*0000*/ {sass}"))
+        assert any(want in line for line in b.body), (sass, b.body)
+
+
+def test_f2fp_merge_c_puts_the_conversion_low_and_c_low_half_high():
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ F2FP.MERGE_C.RZ R0, 2, R0 ;"))
+    lines = [line.strip() for line in b.body]
+    conv = next(line for line in lines if line.startswith("cvt.rz.f16.f32"))
+    h = conv.split()[1].rstrip(",")
+    unpack = next(line for line in lines if line.startswith("mov.b32 {"))   # C as {lo, hi}
+    lo = unpack.split("{")[1].split(",")[0]
+    assert f"{{{h}, {lo}}};" in "\n".join(lines), lines                    # {conversion, C.lo}
+
+
 def test_interpreter_integral_rounding_keeps_the_sign_of_zero():
     """trunc(-0.125) is -0.0; Python's math.trunc returns an int and loses that."""
     prog = ptxinterp.parse_ptx("""
@@ -616,6 +647,81 @@ def test_interpreter_min_max_follow_ptx_nan_rule():
     assert ptxinterp._fmax(2.0, nan) == 2.0
     import math
     assert math.isnan(ptxinterp._fmin(nan, nan))
+
+
+def _run_f32_unary(op_lines: str, x_bits: int) -> int:
+    prog = ptxinterp.parse_ptx(f"""
+.visible .entry k(.param .u64 k_param_0) {{
+	.reg .f32 %f<4>;
+	.reg .b16 %h<2>;
+	.reg .b32 %r<2>;
+	.reg .b64 %rd<2>;
+	ld.param.u64 %rd1, [k_param_0];
+	mov.b32 %f1, {x_bits};
+{op_lines}
+	st.b32 [%rd1], %r1;
+	ret;
+}}
+""")
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4)
+    it = ptxinterp.Interpreter(prog, mem, {"k_param_0": base.to_bytes(8, "little")})
+    it.run_thread(ptxinterp.Thread((0, 0, 0), (0, 0, 0), (1, 1, 1), (1, 1, 1)))
+    return int.from_bytes(mem.read(base, 4), "little")
+
+
+def test_interpreter_cvt_sat_clamps_and_zeroes_nan():
+    """cvt.sat.f32.f32 is __saturatef, which ptxas compiles to FADD.SAT x + 0: NaN and -0.0 give
+    +0.0 and everything is clamped to [0, 1]. The .sat was ignored before."""
+    sat = "\tcvt.sat.f32.f32 %f2, %f1;\n\tmov.b32 %r1, %f2;"
+    assert _run_f32_unary(sat, 0x7FC00000) == 0             # NaN
+    assert _run_f32_unary(sat, 0x80000000) == 0             # -0.0
+    assert _run_f32_unary(sat, 0xC2C80000) == 0             # -100
+    assert _run_f32_unary(sat, 0x40000000) == 0x3F800000    # 2.0 -> 1.0
+    assert _run_f32_unary(sat, 0x3F000000) == 0x3F000000    # 0.5
+
+
+def test_interpreter_f16_directed_rounding_keeps_the_sign_of_zero():
+    """Rounding -3.1e-8 up to f16 gives -0.0 (bits 0x8000), not +0.0; down gives -2^-24."""
+    rp = "\tcvt.rp.f16.f32 %h1, %f1;\n\tcvt.u32.u16 %r1, %h1;"
+    rm = rp.replace("rp", "rm")
+    x = 0xB3069B76    # -3.1349831e-08
+    assert _run_f32_unary(rp, x) == 0x8000
+    assert _run_f32_unary(rm, x) == 0x8001
+    assert _run_f32_unary(rp, 0x33069B76) == 0x0001         # +3.1e-8 up: the smallest subnormal
+    assert _run_f32_unary(rm, 0x33069B76) == 0x0000
+
+
+def test_interpreter_div_approx_is_a_reciprocal_times_the_dividend():
+    """div.approx.f32 as ptxas builds it (MUFU.RCP and FMUL, with both operands scaled by 2^24
+    for a subnormal divisor): two roundings, so it can differ from a correctly rounded a / b."""
+    f32 = lambda v: ptxinterp._bits_f32(ptxinterp._f32_bits(v))  # noqa: E731
+    approx = lambda a, b: f32(ptxinterp._div_approx_f32(f32(a), f32(b), False))  # noqa: E731
+    differs = 0
+    for a, b in ((1.0, 3.0), (7.0, 0.1), (2.0, 3e38), (-9.433606147766113, 1.3304044008255005)):
+        a, b = f32(a), f32(b)
+        assert approx(a, b) == f32(a * f32(1 / b))
+        differs += approx(a, b) != f32(a / b)
+    assert differs, "no case where two roundings differ from one: the test would prove nothing"
+    # a subnormal divisor: 1 / 1.7e-39 overflows f32, so both are scaled by 2^24 first and the
+    # in-range quotient comes out finite
+    small, tiny = f32(1.7e-39), f32(1e-39)
+    assert f32(1 / small) == float("inf")
+    assert approx(tiny, small) == f32(f32(tiny * 16777216.0) * f32(1 / (small * 16777216.0)))
+    assert 0.5 < approx(tiny, small) < 0.7
+
+
+def test_interpreter_models_ptxas_range_fixups_of_approx_functions():
+    """lg2/rsqrt.approx of a subnormal and ex2.approx below -126 are built by ptxas from MUFU with
+    a fix-up and an extra rounding; the plain functions are used everywhere else."""
+    f32 = lambda v: ptxinterp._bits_f32(ptxinterp._f32_bits(v))  # noqa: E731
+    import math
+    x = f32(2.5e-39)
+    assert ptxinterp._approx_f32("lg2", x) == f32(f32(math.log2(x * 2.0 ** 24)) - 24)
+    assert ptxinterp._approx_f32("rsqrt", x) == f32(f32(1 / math.sqrt(x * 2.0 ** 24)) * 4096)
+    assert ptxinterp._approx_f32("ex2", -130.3) == f32(f32(2.0 ** f32(-65.15)) ** 2)
+    assert ptxinterp._approx_f32("lg2", 1.5) is None and ptxinterp._approx_f32("ex2", -100.0) is None
+    assert math.isnan(ptxinterp._approx_f32("lg2", -x))
 
 
 def test_f32_overflow_becomes_infinity_not_an_exception():
@@ -864,27 +970,40 @@ _DIV_TAINT = ["I2F.U32.RP R5, R9", "MUFU.RCP R4, R5", "ISETP.GE.AND P0, PT, R8, 
 
 
 @pytest.mark.parametrize("body, refused", [
-    # the load under @!P0 replaces R4 for every reader guarded by @!P0 (__sinf after a division)
-    (["@!P0 LDG.E R4, [R2.64]", "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], False),
+    # the load under @!P0 replaces R4 for every reader guarded by @!P0 (a directed FFMA after a division)
+    (["@!P0 LDG.E R4, [R2.64]", "@!P0 FFMA.RZ R6, R4, R5, R7", "EXIT"], False),
     # a reader under the opposite predicate still sees the MUFU-derived value
-    (["@P0 LDG.E R4, [R2.64]", "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], True),
+    (["@P0 LDG.E R4, [R2.64]", "@!P0 FFMA.RZ R6, R4, R5, R7", "EXIT"], True),
     # rewriting P0 in between ends what the load's predicate tells
     (["@!P0 LDG.E R4, [R2.64]", "ISETP.GE.AND P0, PT, R7, R9, PT",
-      "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], True),
+      "@!P0 FFMA.RZ R6, R4, R5, R7", "EXIT"], True),
     # writing another predicate does not
     (["@!P0 LDG.E R4, [R2.64]", "ISETP.GE.AND P1, PT, R7, R9, PT",
-      "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], False),
+      "@!P0 FFMA.RZ R6, R4, R5, R7", "EXIT"], False),
     # past `@P0 BRA`, !P0 holds, so the load happened and an unguarded reader is clean
-    (["@!P0 LDG.E R4, [R2.64]", "@P0 BRA `(.L_x_1)", "FMUL.RZ R6, R4, 0.15915493667125701904",
+    (["@!P0 LDG.E R4, [R2.64]", "@P0 BRA `(.L_x_1)", "FFMA.RZ R6, R4, R5, R7",
       ".L_x_1:", "EXIT"], False),
     # past `@!P0 BRA`, P0 holds: the load did not happen
-    (["@!P0 LDG.E R4, [R2.64]", "@!P0 BRA `(.L_x_1)", "FMUL.RZ R6, R4, 0.15915493667125701904",
+    (["@!P0 LDG.E R4, [R2.64]", "@!P0 BRA `(.L_x_1)", "FFMA.RZ R6, R4, R5, R7",
       ".L_x_1:", "EXIT"], True),
 ])
 def test_predicated_writes_and_branches_in_the_mufu_taint_analysis(body, refused):
     import lift
     reason = lift.hardware_dependent_refinement(_taint_kernel(_DIV_TAINT + body))
     assert bool(reason) == refused, reason
+
+
+def test_trig_argument_scaling_of_a_mufu_result_is_not_a_refinement():
+    """`FMUL.RZ y, x, +-1/2pi` before MUFU.SIN/COS is the argument scaling, not a step of a
+    correctly-rounded sequence, even when x comes from a MUFU (`__sinf(__expf(a))`); any other
+    directed-rounding multiply of that value is still refused."""
+    import lift
+    base = ["MUFU.EX2 R4, R2"]
+    for const in ("0.15915493667125701904", "-0.15915493667125701904"):
+        kern = _taint_kernel(base + [f"FMUL.RZ R6, R4, {const}", "MUFU.SIN R7, R6", "EXIT"])
+        assert lift.hardware_dependent_refinement(kern) == ""
+    kern = _taint_kernel(base + ["FMUL.RZ R6, R4, 0.5", "EXIT"])
+    assert lift.hardware_dependent_refinement(kern)
 
 
 def test_directed_rounding_without_mufu_is_not_refused():
@@ -2312,3 +2431,33 @@ def test_parameter_block_with_a_leading_gap_is_accepted_and_reported():
         toolchain.Param(ordinal=0, offset=0, size=8), toolchain.Param(ordinal=1, offset=16, size=8)])
     ptx2 = ".visible .entry k(\n.param .align 8 .b8 k_param_0[8],\n.param .align 8 .b8 k_param_1[8]\n)\n{\n}"
     assert "differs" in tm.param_layout_problem(ptx2, "k", shifted)
+
+
+@pytest.mark.parametrize("expr", [
+    "__sinf(-a)",                                         # ptxas folds the negation into -1/2pi
+    "__cosf(-(a * b))",
+    "sqrtf(((__cosf(b) != (0.5f)) ? (__sinf(b)) : (a)))",  # one FMUL.RZ, the MUFU.SIN behind a branch
+    "__sinf(__expf(a))",                                  # trig scaling of a MUFU result: not a refinement
+    "__saturatef((b * a))",                               # FMUL.SAT of -0.0
+    "__saturatef(a)",
+    "__fdividef(a, b)",
+    "fz_hrd(((-b) / (a + a)))",                           # directed f16 rounding of a division
+    "__logf(a * 1e-30f)",                                 # lg2.approx of a subnormal: scaled, then -24
+    "exp2f(a * 60.0f)",                                   # ex2.approx below -126: ex2(x/2) squared
+    "rsqrtf(fabsf(a) * 1e-30f)",                          # rsqrt.approx of a subnormal: *2^24, *4096
+    # ptxas reuses the select's join as the join of __frcp_rn's fast and slow paths: the exact
+    # value must not be written over the 1.0 on the other path
+    "((c <= a) ? (__frcp_rn(fz_hru((-0.125f)))) : ((1.0f)))",
+])
+def test_conversion_fuzz_findings_stay_fixed(expr):
+    """Cases the fuzzer's conv family found, each lifted and compared with NVIDIA's PTX."""
+    import numpy as np
+    import fuzz
+    import validate
+    tc = _toolchain_or_skip()
+    rng = np.random.default_rng(11)
+    inputs = fuzz.make_pool_inputs(rng, "conv", 128, 0.5)
+    spec = fuzz.spec_for("k", "conv", fuzz.Node("var", "a"), inputs, 128, None)
+    spec.source = fuzz.kernel_source("k", "conv", expr)
+    rec = validate.validate_one(tc, spec, "sm_86", verbose=False, quick=True)
+    assert rec["status"] == "ok", (expr, rec["status"], rec.get("detail", "")[:200])

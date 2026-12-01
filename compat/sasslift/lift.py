@@ -105,8 +105,27 @@ def _emit_params(b: PtxBuilder, kernel: str, layout: ParamLayout) -> list[str]:
 #: I2F and F2I are not included. Integer division also starts from a MUFU.RCP estimate, but
 #: it corrects the quotient exactly with integer arithmetic, so the result does not depend on
 #: the estimate's bits. The fuzzer checks integer division against NVIDIA's PTX and NumPy.
-_DIRECTED_FP = {"FFMA", "FADD", "FMUL", "F2F", "DADD", "DFMA", "DMUL"}
+#:
+#: Nor is F2F: none of those sequences converts with a directed rounding (checked over the f32
+#: divide, reciprocal and sqrt slow paths in every rounding mode, with and without -ftz, and
+#: the f64 ones), while user code does (__float2half_rd, __double2float_rz). With F2F included,
+#: rounding the result of an ordinary division down to f16 was refused.
+_DIRECTED_FP = {"FFMA", "FADD", "FMUL", "DADD", "DFMA", "DMUL"}
 _DIRECTED_MODS = ("RM", "RP", "RZ")
+
+
+def _directed_refinement(ins) -> bool:
+    """A directed-rounding float operation of the kind the correctly-rounded sequences use.
+    `FMUL.RZ y, x, +-1/2pi` is excluded: it is the argument scaling ptxas puts before MUFU.SIN
+    and MUFU.COS (lifted as sin/cos.approx of x), and is refused needlessly when x itself comes
+    from a MUFU (`__sinf(__expf(a))`)."""
+    if ins.op not in _DIRECTED_FP or not ins.mod(*_DIRECTED_MODS):
+        return False
+    if ins.op == "FMUL" and ins.mod("RZ"):
+        imm = next((o for o in ins.operands if isinstance(o, sassir.Imm)), None)
+        if imm is not None and imm.is_float and abs(imm.value) == _INV_2PI_F32:
+            return False
+    return True
 
 
 def _def_use(instr) -> tuple[int | None, list[int]]:
@@ -194,6 +213,10 @@ def _fast_path_join(kernel: Kernel, call: int, ec: ExactCall, label: str) -> Non
     if ec.join_label not in kernel.labels:
         raise LiftError(f"{label}: join label {ec.join_label!r} not found")
     want = _FAST_MUFU[ec.op]
+    last = kernel.instrs[kernel.labels[ec.join_label] - 1]
+    if last.op in ("BRA", "EXIT", "RET") and (last.pred is None or last.pred.is_true):
+        raise LiftError(f"{label}: the fast path does not fall through into the join; this shape "
+                        "of fast/slow path is not recognised")
     # The fast block runs from just after that branch to the join label. Its estimate is a MUFU
     # inside it, or one before it whose result it reads before overwriting (ptxas hoists the
     # sqrt estimate above the range check).
@@ -632,7 +655,7 @@ def _flow_taint_hit(kernel: Kernel, exclude: set[int]):
                 list(range(dst_op.num, dst_op.num + max(_dst_width(ins), len(_taint_regs(dst_op)))))
             srcs = [r for o in ins.operands[1 if dsts else 0:] for r in _taint_regs(o)]
             live = {r for r in tainted if guard is None or clean.get(r) != guard}
-            if ins.op in _DIRECTED_FP and ins.mod(*_DIRECTED_MODS) and live & set(srcs):
+            if _directed_refinement(ins) and live & set(srcs):
                 return ins
             if ins.op == "MUFU" or live & set(srcs):
                 tainted |= set(dsts)
@@ -757,7 +780,7 @@ def hardware_dependent_refinement(kernel: Kernel, exclude: set[int] = frozenset(
     if not tainted:
         return ""
     for instr in instrs:
-        if instr.op not in _DIRECTED_FP or not instr.mod(*_DIRECTED_MODS):
+        if not _directed_refinement(instr):
             continue
         if any(r in tainted for r in _def_use(instr)[1]):
             return (f"{instr.key} at 0x{instr.addr:x} rounds a value derived from MUFU with a "
@@ -835,11 +858,29 @@ def _stack_below(kernel: Kernel, functions: dict[str, Kernel], frames: dict[str,
 _INV_2PI_F32 = 0.15915493667125701904    # 1/(2 pi) rounded to f32, as ptxas writes it
 
 
+def _single_predecessors(kernel: Kernel) -> dict[int, int | None]:
+    """Each instruction's only predecessor (an instruction index), or None when it has several
+    (a join) or none (the entry). Inside a block that is simply the previous instruction."""
+    preds: dict[int, list[int]] = {}
+    n = len(kernel.instrs)
+    for i, ins in enumerate(kernel.instrs):
+        uncond = ins.pred is None or ins.pred.is_true
+        if ins.op == "BRA":
+            tgt = next((o.name for o in ins.operands if isinstance(o, sassir.Label)), None)
+            if tgt in kernel.labels:
+                preds.setdefault(kernel.labels[tgt], []).append(i)
+        if not (uncond and ins.op in ("BRA", "EXIT", "RET")) and i + 1 < n:
+            preds.setdefault(i + 1, []).append(i)
+    return {k: (v[0] if len(v) == 1 else None) for k, v in preds.items()}
+
+
 def _trig_sources(kernel: Kernel) -> dict:
-    """MUFU.SIN/COS fed by `FMUL.RZ y, x, 1/2pi` in the same basic block, with y not rewritten
-    in between and the same guard: {id(MUFU instr): (id(FMUL instr), the x operand)}."""
+    """MUFU.SIN/COS fed by `FMUL.RZ y, x, +-1/2pi` with y not rewritten in between and the same
+    guard: {id(MUFU instr): (id(FMUL instr), the x operand)}. The FMUL is searched backwards
+    through the MUFU's block and on through blocks with a single predecessor, so it dominates
+    the MUFU: ptxas shares one FMUL between a MUFU.COS and a MUFU.SIN behind a branch."""
     out = {}
-    starts = set(kernel.labels.values())
+    single = _single_predecessors(kernel)
     for m, ins in enumerate(kernel.instrs):
         if ins.op != "MUFU" or not ins.mod("SIN", "COS"):
             continue
@@ -847,23 +888,30 @@ def _trig_sources(kernel: Kernel) -> dict:
         if len(ops) < 2 or not isinstance(ops[1], Reg) or ops[1].neg or ops[1].absolute:
             continue
         y = ops[1].num
-        for j in range(m - 1, -1, -1):
+        # walk back from the MUFU along the only predecessor of each instruction: the
+        # previous one inside a block, a lone branch or fall-through into a block start
+        j, seen = single.get(m), set()
+        while j is not None and j not in seen:
+            seen.add(j)
             prev = kernel.instrs[j]
-            if prev.op in ("BRA", "EXIT", "RET", "CALL"):
+            if prev.op in ("RET", "CALL"):
                 break
-            d = _reg_def_use(prev)[0]
+            d = _reg_def_use(prev)[0] if prev.op not in ("BRA", "EXIT") else None
             if d == y:
                 pops = _drop_preds(prev)
                 if (prev.op == "FMUL" and prev.mod("RZ") and len(pops) == 3
                         and isinstance(pops[1], Reg) and isinstance(pops[2], sassir.Imm)
-                        and pops[2].is_float and pops[2].value == _INV_2PI_F32
+                        and pops[2].is_float and abs(pops[2].value) == _INV_2PI_F32
                         and _same_guard(prev, ins)):
                     # x may be overwritten before the MUFU, so its value is saved when the
-                    # FMUL is lifted (keyed by the FMUL) and read back at the MUFU
-                    out[id(ins)] = (id(prev), pops[1])
+                    # FMUL is lifted (keyed by the FMUL) and read back at the MUFU. ptxas folds
+                    # the negation of __sinf(-x) into the constant (-1/2pi), so x is negated.
+                    x = pops[1]
+                    if pops[2].value < 0:
+                        x = Reg(x.num, x.size, not x.neg, x.absolute, x.invert, x.sel)
+                    out[id(ins)] = (id(prev), x)
                 break
-            if j in starts:
-                break
+            j = single.get(j)
     return out
 
 
@@ -1070,15 +1118,20 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
         k = fn.k
         for idx in range(lo, hi):
             instr = k.instrs[idx]
+            # The exact value replaces the fast path's result on the fast block's fall-through
+            # into the join, before the label: the label may also join unrelated paths (ptxas
+            # reuses it for `c ? __frcp_rn(x) : 1.0f`), which must keep their own value. The
+            # slow path already gets the exact value at its call.
             for lbl in fn.index_to_labels.get(idx, []):
-                b.label(lbl)
                 for ec in (joins.get(lbl, []) if is_main else []):
                     t = b.tmp_f32()
-                    b.comment(f"exact {ec.op} at the join of its fast and slow paths")
+                    b.comment(f"exact {ec.op} where its fast path reaches the join")
                     b.emit(f"mov.b32 {t}, {saved[id(ec)]};")
                     r = b.tmp_f32()
                     b.emit(f"{ec.op} {r}, {t};")
                     b.write_b32(Reg(ec.join_reg), r)
+            for lbl in fn.index_to_labels.get(idx, []):
+                b.label(lbl)
             if is_main and idx in fchk_save:
                 # the division's operands, exactly as FCHK tests them
                 ec = fchk_save[idx]

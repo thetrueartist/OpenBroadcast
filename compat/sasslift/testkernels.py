@@ -2556,3 +2556,128 @@ extern "C" __global__ void ftz_slowpaths(const float *a, const float *b, float *
     notes="division, reciprocal and square root built with -ftz=true, whose slow paths are the "
           "*_ftz_f32_slowpath routines; inputs include subnormals and the extremes of the range",
 ))
+
+
+# -- directed-rounding conversions -----------------------------------------------------------
+# f32 to f16 rounding up, down and toward zero (F2F.F16.F32.RP/.RM, F2FP.MERGE_C.RZ), f32 and
+# f64 to 64-bit integers (F2I.S64, F2I.U64, F2I.S64.F64), f64 to f32 in each mode (F2F.F32.F64)
+# and __saturatef (FADD.SAT). Found by the fuzzer's "conv" family: the lifter used to ignore
+# F2F's rounding modifier and refused the 64-bit F2I forms.
+def _directed_conv_inputs():
+    rng = np.random.default_rng(69)
+    n = 256
+    x = (rng.uniform(1, 2, n) * np.where(rng.random(n) < 0.5, -1, 1)
+         * 2.0 ** rng.integers(-30, 66, n)).astype(np.float32)
+    x[:24] = rng.uniform(-70000, 70000, 24).astype(np.float32)       # f16 range and its edges
+    x[24:40] = rng.uniform(-2, 2, 16).astype(np.float32) * np.float32(2.0 ** -14)  # f16 subnormals
+    x[40:56] = np.array([np.nan, np.inf, -np.inf, 0.0, -0.0, 65504, 65519.996, 65520, -65520, 0.5,
+                         -0.5, 1.5, 2.5, -2.5, 9.3e18, -9.3e18], np.float32)
+    x[56:72] = rng.uniform(-1.5, 1.5, 16).astype(np.float32)          # around the saturation bounds
+    d = (rng.uniform(1, 2, n) * np.where(rng.random(n) < 0.5, -1, 1) * 2.0 ** rng.integers(-160, 140, n))
+    d[:12] = [np.nan, np.inf, -np.inf, 0.0, -0.0, 3.5e38, -3.5e38, 1e-46, -1e-46, 2.0 ** -149 * 1.5,
+              9.3e18, -9.3e18]
+    return {"x": x, "dx": d.view(np.uint32).copy(), "h": np.zeros(2 * n, np.uint32),
+            "l": np.zeros(6 * n * 2, np.uint32), "f": np.zeros(5 * n, np.float32)}
+
+
+def _f16_directed(v: np.float32, mode: str) -> np.float16:
+    """f32 -> f16 rounded up ("ru"), down ("rd") or toward zero ("rz"), from NumPy's correctly
+    rounded conversion and one step of nextafter."""
+    if np.isnan(v):
+        return np.float16(np.nan)
+    if mode == "rz":
+        return _f16_rz(v)
+    r = np.float16(v)
+    if mode == "rd" and float(r) > float(v):
+        r = np.nextafter(r, np.float16(-np.inf))
+    if mode == "ru" and float(r) < float(v):
+        r = np.nextafter(r, np.float16(np.inf))
+    return r
+
+
+def _f2i(v: float, rnd, lo: int, hi: int) -> int:
+    """Float to integer as PTX's cvt does: NaN gives 0, everything else saturates."""
+    if v != v:
+        return 0
+    if v in (float("inf"), float("-inf")):
+        return hi if v > 0 else lo
+    return max(lo, min(hi, int(rnd(v))))
+
+
+def _directed_conv_model(b):
+    import math
+    from fractions import Fraction
+    from exactmath import round_to
+    n = 256
+    x, d = b["x"], b["dx"].view(np.float64)
+    bits = lambda h: int(np.array(h, np.float16).view(np.uint16))  # noqa: E731
+    h = np.zeros(2 * n, np.uint32)
+    l = np.zeros(6 * n, np.int64)
+    f = np.zeros(5 * n, np.float32)
+    k_lo = np.float32(_f16_directed(np.float32(0.3), "rz"))
+    k_hi = np.float32(_f16_directed(np.float32(-1.7), "rz"))
+    s64, u64 = (-2 ** 63, 2 ** 63 - 1), (0, 2 ** 64 - 1)
+    rne = lambda v: round(v)  # noqa: E731  (Python rounds halves to even, as cvt.rni does)
+    for t in range(n):
+        v, y = x[t], x[(t + 1) % n]
+        h[t] = bits(_f16_directed(v, "ru")) | bits(_f16_directed(v, "rd")) << 16
+        h[n + t] = bits(_f16_directed(v, "rz")) | bits(_f16_directed(y, "rz")) << 16
+        fv = float(v)
+        l[6 * t] = _f2i(fv, math.ceil, *s64)
+        l[6 * t + 1] = _f2i(fv, math.floor, *s64)
+        l[6 * t + 2] = _f2i(fv, math.trunc, *s64)
+        l[6 * t + 3] = _f2i(fv, rne, *s64)
+        l[6 * t + 4] = np.uint64(_f2i(fv, math.trunc, *u64)).view(np.int64)
+        l[6 * t + 5] = _f2i(float(d[t]), math.trunc, *s64)
+        f[4 * t] = 0.0 if v != v else min(max(fv + 0.0, 0.0), 1.0)
+        for k, mode in enumerate(("rm", "rp", "rz"), start=1):
+            dv = float(d[t])
+            f[4 * t + k] = (dv if dv != dv or math.isinf(dv) or dv == 0
+                            else round_to(Fraction(dv), "f32", mode))
+    with np.errstate(all="ignore"):
+        f[4 * n:] = (k_lo * x).astype(np.float32) - k_hi    # two roundings: built with --fmad=false
+    return {"h": h, "l": l.view(np.uint32), "f": f}
+
+
+spec(KernelSpec(
+    name="directed_conversions",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void directed_conversions(const float *x, const double *dx, unsigned *h,
+        long long *l, float *f, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    float v = x[t], y = x[(t + 1) % n];
+    h[t] = __half_as_ushort(__float2half_ru(v)) | (unsigned)__half_as_ushort(__float2half_rd(v)) << 16;
+    __half2 m = __halves2half2(__float2half_rz(v), __float2half_rz(y));
+    h[n + t] = *(unsigned *)&m;
+    // two constants whose halves are used in arithmetic: ptxas packs them with F2FP.MERGE_C.RZ,
+    // one conversion per instruction (stored as a whole, they become F2FP.PACK_AB.RZ)
+    __half2 k = __halves2half2(__float2half_rz(0.3f), __float2half_rz(-1.7f));
+    f[4 * n + t] = __low2float(k) * v - __high2float(k);
+    l[6 * t] = __float2ll_ru(v);
+    l[6 * t + 1] = __float2ll_rd(v);
+    l[6 * t + 2] = __float2ll_rz(v);
+    l[6 * t + 3] = __float2ll_rn(v);
+    l[6 * t + 4] = (long long)__float2ull_rz(v);
+    l[6 * t + 5] = __double2ll_rz(dx[t]);
+    f[4 * t] = __saturatef(v);
+    f[4 * t + 1] = __double2float_rd(dx[t]);
+    f[4 * t + 2] = __double2float_ru(dx[t]);
+    f[4 * t + 3] = __double2float_rz(dx[t]);
+}
+""",
+    params=[Buf("x", F32), Buf("dx", U32), Buf("h", U32, out=True), Buf("l", U32, out=True),
+            Buf("f", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("F2F.F16.F32.RP", "F2F.F16.F32.RM", "F2FP.MERGE_C.RZ", "F2I.S64.CEIL", "F2I.S64.FLOOR", "F2I.S64.TRUNC",
+               "F2I.S64", "F2I.U64.TRUNC", "F2I.S64.F64.TRUNC", "F2F.F32.F64.RM", "F2F.F32.F64.RP",
+               "F2F.F32.F64.RZ", "FADD.SAT"),
+    oracle=lambda b, s, n: _directed_conv_model(b),
+    seed=69,
+    extra={"inputs": _directed_conv_inputs()},
+    notes="f32 to f16 rounding up, down and toward zero (a pair of constants packed with "
+          "F2FP.MERGE_C), f32 and f64 to 64-bit integers in every "
+          "rounding mode with saturation, f64 to f32 rounding down, up and toward zero, and "
+          "__saturatef; the model rounds with NumPy and exact fractions",
+))

@@ -98,6 +98,38 @@ def _fdiv(a: float, b: float) -> float:
     return a / b
 
 
+def _approx_f32(op: str, x: float) -> float | None:
+    """lg2, ex2 and rsqrt .approx.f32 without .ftz, the way ptxas builds them from MUFU, for the
+    inputs where it adds a range fix-up: a subnormal operand of lg2 or rsqrt is scaled by 2^24
+    first and the result corrected (-24, *4096); ex2 of an argument below -126 is computed as the
+    square of ex2(x/2). Each step rounds to f32, so the result can differ from a correctly
+    rounded one by an ulp, and NVIDIA's PTX and the lifted SASS must agree on it. None means no
+    fix-up applies."""
+    r32 = lambda v: _bits_f32(_f32_bits(v))  # noqa: E731
+    if op in ("lg2", "rsqrt") and x == x and 0 < abs(x) < 2.0 ** -126:
+        y = x * 16777216.0
+        if op == "lg2":
+            return math.nan if y < 0 else r32(r32(math.log2(y)) - 24.0)
+        return math.nan if y < 0 else r32(r32(1.0 / math.sqrt(y)) * 4096.0)
+    if op == "ex2" and x == x and x < -126.0:
+        h = r32(2.0 ** r32(x * 0.5))
+        return r32(h * h)
+    return None
+
+
+def _div_approx_f32(a: float, b: float, ftz: bool) -> float:
+    """div.approx.f32 the way ptxas implements it, so that NVIDIA's PTX and the lifted SASS of
+    the same program agree: a times the reciprocal approximation of b, after scaling both by
+    2^24 when |b| is below the smallest normal (without .ftz), so that the reciprocal of a
+    subnormal divisor does not overflow. The reciprocal is the same model as rcp.approx's."""
+    if not ftz and abs(b) < 2.0 ** -126:
+        a, b = _bits_f32(_f32_bits(a * 16777216.0)), b * 16777216.0
+    r = _bits_f32(_f32_bits(_fdiv(1.0, b)))
+    if ftz:
+        r = _flush_subnormal(r)
+    return a * r
+
+
 def _fmax(x: float, y: float) -> float:
     if math.isnan(x):
         return y
@@ -106,24 +138,6 @@ def _fmax(x: float, y: float) -> float:
     if x == 0.0 and y == 0.0:
         return 0.0 if (math.copysign(1, x) > 0 or math.copysign(1, y) > 0) else -0.0
     return x if x > y else y
-
-
-def _int_to_f32_bits(x: int, rounding: str) -> int:
-    """Integer to float32 under a directed rounding mode.
-
-    Python floats are binary64, which represents any 32-bit integer exactly, so the direction is
-    decided by comparing the nearest float32 back against the exact integer.
-    """
-    nearest = struct.unpack("<f", struct.pack("<f", float(x)))[0]
-    if nearest == x:
-        return _f32_bits(nearest)
-    if rounding == "rz":
-        rounding = "rm" if x >= 0 else "rp"
-    if rounding == "rp" and nearest < x:
-        return _f32_bits(math.nextafter(nearest, math.inf))
-    if rounding == "rm" and nearest > x:
-        return _f32_bits(math.nextafter(nearest, -math.inf))
-    return _f32_bits(nearest)
 
 
 def _f16_bits_of(x: float) -> int:
@@ -151,7 +165,11 @@ def _f16_directed_bits(x: float, mode: str) -> int:
         order += 1
     elif mode == "rm" and v > x:
         order -= 1
-    return order if order >= 0 else 0x8000 | -order
+    else:
+        return bits         # nearest was already on the right side, -0.0 included
+    if order == 0:          # rounded to zero: the zero keeps the sign of x
+        return 0x8000 if x < 0 else 0
+    return order if order > 0 else 0x8000 | -order
 
 
 def _int_to_float_bits(x: int, ty: str, mode: str) -> int:
@@ -796,20 +814,25 @@ class Interpreter:
             ftz = "ftz" in mods and width == 32
             if ftz:   # .ftz flushes a subnormal operand and a subnormal result to zero
                 x = _flush_subnormal(x)
-            try:
-                v = {"rcp": lambda z: 1.0 / z, "sqrt": math.sqrt,
-                     "rsqrt": lambda z: 1.0 / math.sqrt(z), "ex2": lambda z: 2.0 ** z,
-                     "lg2": math.log2, "sin": math.sin, "cos": math.cos,
-                     "tanh": math.tanh}[op](x)
-            except (ValueError, ZeroDivisionError, OverflowError):
-                # 1/+0 is +inf and 1/-0 is -inf, per IEEE 754; a negative operand to sqrt or
-                # rsqrt is a NaN. math.copysign carries the sign of a zero correctly.
-                if op in ("rcp", "rsqrt") and x == 0.0:
-                    v = math.copysign(math.inf, x)
-                elif op in ("rcp", "rsqrt", "ex2") and x > 0:
-                    v = math.inf
-                else:
-                    v = math.nan
+            fixed = (_approx_f32(op, x) if width == 32 and not ftz and "approx" in mods
+                     and op in ("lg2", "ex2", "rsqrt") else None)
+            if fixed is not None:
+                v = fixed
+            else:
+                try:
+                    v = {"rcp": lambda z: 1.0 / z, "sqrt": math.sqrt,
+                         "rsqrt": lambda z: 1.0 / math.sqrt(z), "ex2": lambda z: 2.0 ** z,
+                         "lg2": math.log2, "sin": math.sin, "cos": math.cos,
+                         "tanh": math.tanh}[op](x)
+                except (ValueError, ZeroDivisionError, OverflowError):
+                    # 1/+0 is +inf and 1/-0 is -inf, per IEEE 754; a negative operand to sqrt
+                    # or rsqrt is a NaN. math.copysign carries the sign of a zero correctly.
+                    if op in ("rcp", "rsqrt") and x == 0.0:
+                        v = math.copysign(math.inf, x)
+                    elif op in ("rcp", "rsqrt", "ex2") and x > 0:
+                        v = math.inf
+                    else:
+                        v = math.nan
             if ftz:
                 v = _flush_subnormal(_bits_f32(_f32_bits(float(v))))
             self.write(a[0], pack(float(v)), width)
@@ -1051,6 +1074,8 @@ class Interpreter:
                 v = xs[0] * xs[1]
             elif op in ("mad", "fma"):
                 v = fma(xs[0], xs[1], xs[2])
+            elif op == "div" and "approx" in mods and ty == "f32":
+                v = _div_approx_f32(xs[0], xs[1], ftz)
             elif op == "div":
                 v = _fdiv(xs[0], xs[1])
             elif op in ("min", "max") and "NaN" in mods and any(map(math.isnan, xs)):
@@ -1070,7 +1095,9 @@ class Interpreter:
             if ftz:
                 v = _flush_subnormal(v)
             if "sat" in mods:
-                v = 0.0 if math.isnan(v) else min(max(v, 0.0), 1.0)
+                # NaN and -0.0 become +0.0: ptxas fuses mul and cvt.sat (FADD.SAT x + 0, which
+                # turns -0.0 into +0.0) into FMUL.SAT, so the two must agree
+                v = 0.0 if math.isnan(v) else min(max(v + 0.0, 0.0), 1.0)
             self._wrf(a[0], v, ty)
             return pc + 1
         signed = ty.startswith("s")
@@ -1299,6 +1326,8 @@ class Interpreter:
                                                   "rmi", "rpi")), None)
         if self._is_float(src_t) and self._is_float(dst_t):
             x = self._rdf(a[1], src_t)
+            if "ftz" in mods and src_t == "f32":
+                x = _flush_subnormal(x)
             # The integral rounding modes round to a whole number while keeping the float type,
             # which is how truncf, floorf, ceilf and rintf are expressed. Ignoring the mode here
             # made both sides of the comparison agree on a value neither should produce.
@@ -1309,6 +1338,10 @@ class Interpreter:
                 # -0.0, not +0.0. Python's trunc/floor/ceil return ints and drop that sign,
                 # which made this interpreter disagree with a correct translation of -RZ.
                 x = math.copysign(0.0, x) if rounded == 0.0 else rounded
+            if "sat" in mods:
+                # .sat clamps to [0.0, 1.0] and turns NaN into +0.0. cvt.sat.f32.f32 is
+                # __saturatef, which ptxas compiles to FADD.SAT x + 0, so -0.0 comes out +0.0
+                x = 0.0 if math.isnan(x) else min(max(x + 0.0, 0.0), 1.0)
             if dst_t == "f16" and rounding in ("rz", "rm", "rp"):
                 self.write(a[0], _f16_directed_bits(x, rounding), 16)
                 return pc + 1

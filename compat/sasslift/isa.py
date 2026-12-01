@@ -1306,16 +1306,27 @@ def _f2fp(b: PtxBuilder, i: Instr) -> None:
     that lands in the HIGH half first, which is the reverse of the SASS order. The differential
     test against NVIDIA's own PTX for __floats2half2_rn settles the direction.
     """
-    _check_mods(i, {"PACK_AB", "F16", "F32", "SATFINITE", "RELU", "RZ"})
+    _check_mods(i, {"PACK_AB", "MERGE_C", "F16", "F32", "SATFINITE", "RELU", "RZ"})
     if i.mod("SATFINITE", "RELU"):
         raise LiftError(f"{i.key} is not modelled")
-    if not i.mod("PACK_AB"):
-        raise LiftError(f"{i.key}: only the PACK_AB form is modelled")
+    if not i.mod("PACK_AB", "MERGE_C"):
+        raise LiftError(f"{i.key}: only the PACK_AB and MERGE_C forms are modelled")
     ops = _drop_trailing_preds(i)
     if len(ops) != 3:
         raise LiftError(f"F2FP with {len(ops)} operands")
     dst, a, c = ops
     out = b.tmp_b32()
+    if i.mod("MERGE_C"):
+        # One conversion into the low half; the high half is C's LOW half. ptxas builds
+        # __halves2half2(__float2half_rz(x), __float2half_rz(y)) as MERGE_C(y, RZ) then
+        # MERGE_C(x, previous), and reads x from .H0 and y from .H1 afterwards, which fixes
+        # both the half and which half of C is kept.
+        h, keep, drop = b._fresh("h"), b._fresh("h"), b._fresh("h")
+        b.emit(f"cvt.{'rz' if i.mod('RZ') else 'rn'}.f16.f32 {h}, {b.read_f32(a)};")
+        b.emit(f"mov.b32 {{{keep}, {drop}}}, {b.materialize(b.read_b32(c))};")
+        b.emit(f"mov.b32 {out}, {{{h}, {keep}}};")
+        b.write_b32(dst, out)
+        return
     if i.mod("RZ"):
         # .RZ rounds both halves toward zero: ptxas's packing of two cvt.rz.f16.f32
         # (__float2half_rz). Emitted as those two conversions, which every consumer implements.
@@ -1511,13 +1522,30 @@ def _f2i(b: PtxBuilder, i: Instr) -> None:
     F2I.NTZ for cvt.rni, F2I.TRUNC.NTZ for cvt.rzi, .FLOOR/.CEIL for rmi/rpi). The result
     saturates to the destination range and NaN gives 0, as PTX's cvt does. A sub-word result is
     sign- or zero-extended into the register."""
-    _check_mods(i, {"F32", "S32", "U32", "S8", "U8", "S16", "U16", "TRUNC", "FLOOR", "CEIL",
-                    "ROUND", "FTZ", "NTZ"})
+    _check_mods(i, {"F32", "F64", "S32", "U32", "S64", "U64", "S8", "U8", "S16", "U16", "TRUNC",
+                    "FLOOR", "CEIL", "ROUND", "FTZ", "NTZ"})
     rnd = {"TRUNC": "rzi", "FLOOR": "rmi", "CEIL": "rpi", "ROUND": "rni"}
     mode = next((rnd[m] for m in i.mods if m in rnd), "rni")
-    dst_t = next((m.lower() for m in i.mods if m in ("S32", "U32", "S8", "U8", "S16", "U16")), "s32")
+    dst_t = next((m.lower() for m in i.mods if m in ("S32", "U32", "S64", "U64", "S8", "U8", "S16", "U16")),
+                 "s32")
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
+    if i.mod("F64") or dst_t in ("s64", "u64"):
+        # A double source (F2I.F64, register pair) or a 64-bit result (F2I.S64, written to a pair).
+        # PTX has no .ftz for a double source.
+        src = b.read_f64(a) if i.mod("F64") else b.read_f32(a)
+        ftz = "" if i.mod("F64") else _ftz(i)
+        if dst_t in ("s64", "u64"):
+            t = b.tmp_b64()
+            b.emit(f"cvt.{mode}{ftz}.{dst_t}.{'f64' if i.mod('F64') else 'f32'} {t}, {src};")
+            b.write_b64(dst, t)
+            return
+        if dst_t not in ("s32", "u32"):
+            raise LiftError(f"{i.key}: a sub-word result from a double is not modelled")
+        t = b.tmp_b32()
+        b.emit(f"cvt.{mode}.{dst_t}.f64 {t}, {src};")
+        b.write_b32(dst, t)
+        return
     t = b.tmp_b32()
     if dst_t in ("s32", "u32"):
         b.emit(f"cvt.{mode}{_ftz(i)}.{dst_t}.f32 {t}, {b.read_f32(a)};")
@@ -1571,27 +1599,30 @@ def _f2ip(b: PtxBuilder, i: Instr) -> None:
 
 @handler("F2F")
 def _f2f(b: PtxBuilder, i: Instr) -> None:
-    """f32 <-> f16 conversion. The f16 result occupies the low half of the destination."""
-    _check_mods(i, {"F32", "F16", "F64", "FTZ", "RP", "RM", "RZ", "PACK_AB"})
+    """Float conversions between f16, f32 and f64. The f16 result occupies the low half of the
+    destination. A narrowing conversion rounds as its modifier says (.RP up, .RM down, .RZ toward
+    zero, none to nearest even): __float2half_ru and friends compile to F2F.F16.F32.RP etc."""
+    _check_mods(i, {"F32", "F16", "F64", "FTZ", "RP", "RM", "RZ"})
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
+    rnd = next(({"RP": "rp", "RM": "rm", "RZ": "rz"}[m] for m in i.mods if m in ("RP", "RM", "RZ")), "rn")
     if i.mod("F64"):
         order = [m for m in i.mods if m in ("F32", "F16", "F64")]
-        if order[:2] == ["F64", "F32"]:      # widen f32 -> f64
+        if order[:2] == ["F64", "F32"]:      # widen f32 -> f64 (exact)
             out = b.tmp_f64()
             b.emit(f"cvt.f64.f32 {out}, {b.read_f32(a)};")
             b.write_f64(dst, out)
             return
         if order[:2] == ["F32", "F64"]:      # narrow f64 -> f32
             out = b.tmp_f32()
-            b.emit(f"cvt.rn.f32.f64 {out}, {b.read_f64(a)};")
+            b.emit(f"cvt.{rnd}{_ftz(i)}.f32.f64 {out}, {b.read_f64(a)};")
             b.write_b32(dst, out)
             return
         raise LiftError(f"F2F form {i.key} is not modelled")
     mods = [m for m in i.mods if m in ("F32", "F16")]
     if mods == ["F16", "F32"]:  # F2F.F16.F32: narrow f32 -> f16
         h = b._fresh("h")
-        b.emit(f"cvt.rn.f16.f32 {h}, {b.read_f32(a)};")
+        b.emit(f"cvt.{rnd}{_ftz(i)}.f16.f32 {h}, {b.read_f32(a)};")
         t = b.tmp_b32()
         b.emit(f"cvt.u32.u16 {t}, {h};")
         b.write_b32(dst, t)

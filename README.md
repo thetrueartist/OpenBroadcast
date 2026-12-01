@@ -149,14 +149,16 @@ them is stored. It contains no NVIDIA model weights, extracted kernels or decryp
 
 Status, all measured without a GPU:
 
-* 57 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
+* 58 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
   run in this project's PTX interpreter) and matches an independent NumPy model. 14 also reproduce ptxas's
   instruction selection when the lifted PTX is reassembled.
-* All 87 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
+* All 88 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
   ZLUDA compiled 53 of the earlier 54; the exception, `warp_sync_clock`, uses `%clock64`, which upstream does
   not define.
-* Differential fuzzing: about 14,200 generated kernels over int, uint, float, half and double. The two most
-  recent runs, 600 and 800 kernels on the current translator and interpreter, found no mismatches.
+* Differential fuzzing: about 19,800 generated kernels over int, uint, float, half and double, about
+  4,600 of them in the `conv` family (f16 directed rounding, 64-bit conversions, `__saturatef`,
+  `__fdividef` and the MUFU intrinsics), which found four wrong translations and four interpreter
+  defects. The latest runs, 500 `conv` kernels and 400 over the other types, found no mismatches.
 * 87 Ampere opcodes validated. Every other opcode is listed in the coverage matrix with its status and reason.
 * ptxas's correctly-rounded divide, reciprocal and square root are translated to the exact PTX instructions
   instead of being refused, so their results no longer depend on the GPU's approximation unit.

@@ -38,8 +38,8 @@ device and driver details, and any crash output.
 
 ## What it tests
 
-The corpus has 87 kernels: 57 written by hand to cover specific instruction semantics and 30 produced by
-the fuzzer. Together they use 231 distinct opcode-and-modifier forms across 6,976 SASS instructions. Nine
+The corpus has 88 kernels: 58 written by hand to cover specific instruction semantics and 30 produced by
+the fuzzer. Together they use 244 distinct opcode-and-modifier forms across 7,072 SASS instructions. Nine
 use shared memory (one of them sized at launch) and thirteen run as whole warps (tensor cores, shuffles,
 matrix loads). Each kernel comes with its lifted PTX, NVIDIA's own PTX for the same source, the input
 buffers and the expected outputs.
@@ -55,7 +55,7 @@ time for the first and second load of the same PTX, and device, driver and HIP v
 
 ## Expected results
 
-With this repository's patched ZLUDA: 91 of 91 correct (87 kernels and 4 rewritten variants). Upstream
+With this repository's patched ZLUDA: 92 of 92 correct (88 kernels and 4 rewritten variants). Upstream
 ZLUDA has not been tried on this corpus; it lacks `%clock64` (`warp_sync_clock`) and several `mma`
 forms, so some failures there are expected. A `--simulate` run of the script passed 87 of 87 on the
 previous 83-kernel corpus.
@@ -76,10 +76,10 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 
 | claim | evidence |
 |---|---|
-| Lifted PTX computes what the SASS computes | 57 of 57 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| Lifted PTX computes what the SASS computes | 58 of 58 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
 | The `wmma`/`red` rewrite matches ptxas | Every f16 `wmma` form and the `red` forms NVIDIA's runtimes use give bit-identical results to ptxas's sm_86 SASS for the same kernels (lifted), and the matrix products match NumPy. Mutations of the fragment layout are detected. |
-| Holds on unusual inputs | About 14,200 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest two runs, 600 and 800 kernels on the current translator, found no mismatches. |
-| ZLUDA accepts the lifted PTX | 87 of 87 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
+| Holds on unusual inputs | About 19,800 fuzzed kernels over int, uint, float, half and double, and since this round about 4,600 in the `conv` family (conversions and approximate intrinsics), with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest runs on the current translator, 500 `conv` kernels and 400 over the other types, found no mismatches. |
+| ZLUDA accepts the lifted PTX | 88 of 88 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
 | Unsupported input is rejected | Unknown opcodes and modifiers are rejected by name; 11 kinds of malformed input are tested. |
@@ -169,6 +169,61 @@ that reproduces the pattern from source, or with synthetic SASS where ptxas 12.6
 The interpreter had one more defect, again caught only by a model: `.ftz` on `rcp`, `sqrt` and the
 other unary operations did not flush a subnormal result.
 
+### Defects found by the conversion fuzz family
+
+A fifth fuzz family, `conv`, builds float trees that also pass through conversions and approximate
+intrinsics: f16 packing and directed rounding, float to and from 64-bit integers in every rounding
+mode, f64 to f32, `__saturatef`, `__fdividef`, and MUFU's sine, cosine, exponent, logarithm and
+reciprocal square root. Its first 40 kernels found 28 failures, from these causes:
+
+* **Wrong results** (lifter):
+  * `F2F` accepted `.RP`/`.RM`/`.RZ` and then rounded to nearest, both f32 to f16
+    (`__float2half_ru`/`_rd`) and f64 to f32 (`__double2float_rz` and friends). It also accepted
+    and ignored `.PACK_AB`, which it now rejects.
+  * `__sinf(-x)` and `__cosf(-x)`: ptxas folds the negation into the scaling constant
+    (`FMUL.RZ y, x, -1/2pi`). The pair was not recognised, so the lone `MUFU` path converted
+    revolutions back to radians and lost precision.
+  * A `MUFU.SIN` behind a branch, sharing its `FMUL.RZ` with a `MUFU.COS` before the branch: the
+    pair was only searched for inside one basic block. The search now follows single-predecessor
+    chains, so the `FMUL` dominates the `MUFU`. For an argument of 1e20 the old result had the wrong
+    sign.
+  * `c ? __frcp_rn(x) : 1.0f`: ptxas used the select's join label as the join of the reciprocal's
+    fast and slow paths too, and the exact reciprocal written at that label overwrote the 1.0 on
+    the other path. It is now written where the fast path falls into the join; the slow path
+    already gets it at its call. Of the 70 reciprocal and square-root constructs in NVIDIA's used
+    kernels, none shares its join, so no earlier translation was affected.
+* **Refused, now lifted**: `F2I` to 64-bit integers (`F2I.S64`, `.U64`, `F2I.S64.F64`) and
+  `F2FP.MERGE_C` (one conversion into the low half; the high half is C's low half, as ptxas's use
+  of the two halves shows).
+* **Refused needlessly**, by the MUFU taint check:
+  * It treated a directed-rounding `F2F` as part of a correctly-rounded sequence, so rounding the
+    result of an ordinary division down to f16 was refused. None of ptxas's divide, reciprocal or
+    square-root sequences (f32 in every rounding mode, with and without `-ftz`, and f64) uses one,
+    so `F2F` was dropped from the check.
+  * It treated the trig scaling `FMUL.RZ y, x, 1/2pi` as a refinement whenever x came from a MUFU
+    (`__sinf(__expf(a))`). That form is now exempt; other directed multiplies are not. This was the
+    most common refusal in the family: refusals fell from 5% to 2% of kernels.
+* **Interpreter**, where NVIDIA's PTX was read wrongly:
+  * `cvt.sat.f32.f32` (`__saturatef`) ignored `.sat`. It now clamps, and NaN and -0.0 give +0.0:
+    ptxas compiles it to `FADD.SAT x + 0`, and fuses `mul` with it into `FMUL.SAT`.
+  * `div.approx.f32` (`__fdividef`) divided exactly. It is now a reciprocal times the dividend,
+    after scaling a subnormal divisor by 2^24, as ptxas builds it.
+  * Directed rounding to f16 lost the sign of a zero result: rounding -3.1e-8 up gave +0.0.
+  * `lg2`, `ex2` and `rsqrt.approx.f32` were computed exactly. ptxas builds them from MUFU with
+    range fix-ups that round once more (a subnormal operand of `lg2`/`rsqrt` is scaled by 2^24 and
+    the result corrected; `ex2` below -126 is `ex2(x/2)` squared), so `__logf` of a subnormal
+    differed by an ulp. The interpreter now builds them the same way.
+
+The fuzzer keeps the arguments of `__sinf`/`__cosf` finite. ptxas assumes their results lie in
+[-1, 1] and folds comparisons on that basis (`3.25f > __cosf(c)` becomes true), while `cos.approx` of an
+infinity is NaN. So for those inputs the SASS, which is what NVIDIA's GPU runs and what the lifter
+reproduces, disagrees with a literal reading of NVIDIA's PTX.
+
+`directed_conversions` reproduces the conversion cases from source, with a NumPy model, and a parametrised test
+keeps each of the other findings fixed. In the 513
+kernels NVIDIA's runtimes used in the mock runs there is no directed `F2F`, no `MERGE_C`, no 64-bit
+`F2I`, no `FADD.SAT` and no negated trig constant, so no earlier translation was affected.
+
 ### Signed integers
 
 Signed overflow is undefined in C++, and nvcc relies on that. For example, it compiles `abs(a * a)`
@@ -183,7 +238,9 @@ signedness modifiers. Trees that are undefined for every input (about 3% of sign
 About a third of fuzzed kernels are refused, all of them float or double. Most contain the
 correctly-rounded divide, square root or reciprocal sequence described below. The next most common
 cause is `DSETP.MIN`/`DSETP.MAX` (double min/max), whose second predicate output could not be matched
-to NVIDIA's `min.f64` and is therefore refused.
+to NVIDIA's `min.f64` and is therefore refused. Double division (`MUFU.RCP64H` and
+`__cuda_sm20_div_rn_f64_full`) is not translated yet; none of NVIDIA's kernels used in the mock runs
+divides in double.
 
 ## Open questions
 

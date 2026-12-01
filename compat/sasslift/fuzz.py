@@ -1,7 +1,7 @@
 """Automated differential fuzzing of the lifter with randomly generated CUDA programs.
 
     python compat/sasslift/fuzz.py --trials 500
-    python compat/sasslift/fuzz.py --trials 2000 --types int,float,half,double
+    python compat/sasslift/fuzz.py --trials 2000 --types int,float,half,double,conv
     python compat/sasslift/fuzz.py --replay 12345 --type int      # reproduce one trial exactly
 
 Each trial builds a random expression tree over a few input variables, renders it as an ordinary
@@ -67,6 +67,48 @@ DOUBLE_CALLS = ["fma", "fmin", "fmax", "fabs"]
 
 HALF_CALLS = ["__hadd2", "__hmul2", "__hsub2", "__hfma2", "__hmax2", "__hmin2"]
 
+# "conv": float trees that also pass through conversions and approximate intrinsics, the
+# instruction families added for NVIDIA's video and AR kernels: f16 packing with directed rounding
+# (F2FP.PACK_AB, .RZ), float <-> 64-bit integer conversions in every rounding mode (F2I.S64,
+# I2F.S64, I2F.F64.S64), and MUFU's sine, cosine, exponent, logarithm and reciprocal square root
+# with the argument scaling ptxas puts before them. Each name is a helper in CONV_PRELUDE or a
+# CUDA intrinsic; the value of each arity is how many float arguments it takes.
+CONV_CALLS = {"fz_sin": 1, "fz_cos": 1, "__expf": 1, "__logf": 1, "exp2f": 1, "rsqrtf": 1,
+              "__fdividef": 2, "__saturatef": 1, "fz_hrz2": 2, "fz_hrn2": 2, "fz_hru": 1,
+              "fz_hrd": 1, "fz_l2f_rn": 2, "fz_l2f_rz": 2, "fz_l2f_ru": 2, "fz_l2f_rd": 2,
+              "fz_ul2f": 2, "fz_l2d": 2, "fz_f2ll_ru": 1}
+CONV_PRELUDE = """#include <cuda_fp16.h>
+#define FZ static __device__ __forceinline__
+// a 64-bit integer from two floats; unsigned arithmetic, so overflow wraps instead of being undefined
+FZ long long fz_i64(float x, float y) {
+    unsigned long long u = (unsigned long long)__float2ll_rz(x) * 1000003ULL
+                         + (unsigned long long)__float2ll_rn(y * 4096.0f);
+    return (long long)u;
+}
+FZ float fz_hrz2(float x, float y) {
+    __half2 t = __halves2half2(__float2half_rz(x), __float2half_rz(y));
+    return __low2float(t) - __high2float(t);
+}
+FZ float fz_hrn2(float x, float y) {
+    __half2 t = __floats2half2_rn(x, y);
+    return __low2float(t) * __high2float(t);
+}
+FZ float fz_hru(float x) { return __half2float(__float2half_ru(x)); }
+FZ float fz_hrd(float x) { return __half2float(__float2half_rd(x)); }
+FZ float fz_l2f_rn(float x, float y) { return __ll2float_rn(fz_i64(x, y)); }
+FZ float fz_l2f_rz(float x, float y) { return __ll2float_rz(fz_i64(x, y)); }
+FZ float fz_l2f_ru(float x, float y) { return __ll2float_ru(fz_i64(x, y)); }
+FZ float fz_l2f_rd(float x, float y) { return __ll2float_rd(fz_i64(x, y)); }
+FZ float fz_ul2f(float x, float y) { return __ull2float_rn((unsigned long long)fz_i64(x, y)); }
+FZ float fz_l2d(float x, float y) { return (float)(__ll2double_rn(fz_i64(x, y)) * 0.25); }
+FZ float fz_f2ll_ru(float x) { return (float)(__float2ll_ru(x) & 0xFFFFFF); }
+// ptxas assumes __cosf and __sinf lie in [-1, 1] and folds comparisons on that basis
+// (`3.25f > __cosf(c)` becomes true), while cos.approx of an infinity or NaN is NaN. The SASS is
+// what NVIDIA's GPU runs, but NVIDIA's PTX read literally disagrees, so the argument is kept finite.
+FZ float fz_sin(float x) { return __sinf(isfinite(x) ? x : 0.5f); }
+FZ float fz_cos(float x) { return __cosf(isfinite(x) ? x : 0.5f); }
+"""
+
 COMPARISONS = ["<", "<=", ">", ">=", "==", "!="]
 
 
@@ -112,6 +154,8 @@ class Generator:
             return self._gen_half(depth, r)
         if self.dtype == "double":
             return self._gen_double(depth, r)
+        if self.dtype == "conv":
+            return self._gen_conv(depth, r)
         return self._gen_float(depth, r)
 
     def _gen_int(self, depth: int, r: float) -> Node:
@@ -176,6 +220,12 @@ class Generator:
         arity = 3 if op == "fma" else (1 if op == "fabs" else 2)
         return Node("call", op, [self.gen(depth - 1) for _ in range(arity)])
 
+    def _gen_conv(self, depth: int, r: float) -> Node:
+        if r < 0.45:
+            op = self.pick(sorted(CONV_CALLS))
+            return Node("call", op, [self.gen(depth - 1) for _ in range(CONV_CALLS[op])])
+        return self._gen_float(depth, self.rng.random())
+
     def _gen_half(self, depth: int, r: float) -> Node:
         op = self.pick(HALF_CALLS)
         arity = 3 if op == "__hfma2" else 2
@@ -221,14 +271,14 @@ def render(node: Node, dtype: str) -> str:
 
 
 CTYPE = {"int": "int", "uint": "unsigned", "float": "float", "double": "double",
-         "half": "__half2"}
+         "half": "__half2", "conv": "float"}
 NPDTYPE = {"int": "int32", "uint": "uint32", "float": "float32", "double": "float32",
-           "half": "float16"}
+           "half": "float16", "conv": "float32"}
 
 
 def kernel_source(name: str, dtype: str, expr: str) -> str:
     ct = CTYPE[dtype]
-    header = "#include <cuda_fp16.h>\n" if dtype == "half" else ""
+    header = "#include <cuda_fp16.h>\n" if dtype == "half" else CONV_PRELUDE if dtype == "conv" else ""
     if dtype == "double":
         # inputs and outputs stay f32 so the harness buffers are uniform; the arithmetic is f64
         return (f'{header}extern "C" __global__ void {name}(const float *xa, const float *xb,\n'
@@ -378,7 +428,7 @@ def make_pool_inputs(rng: np.random.Generator, dtype: str, count: int,
                      edge_fraction: float = 0.5) -> dict[str, np.ndarray]:
     np_dt = np.dtype(NPDTYPE[dtype])
     pool = {"int": I32_EDGE, "uint": [v & 0xFFFFFFFF for v in I32_EDGE], "float": F32_EDGE,
-            "double": F32_EDGE, "half": F16_EDGE}[dtype]
+            "double": F32_EDGE, "half": F16_EDGE, "conv": F32_EDGE}[dtype]
     out = {}
     for name in ("xa", "xb", "xc"):
         if np_dt.kind == "f":
