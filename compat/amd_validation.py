@@ -7,16 +7,19 @@ It runs, in order, and records everything under --dir:
   1. environment: Python, NumPy, SciPy, 7-Zip, the GPU and driver, HIP_PATH and the HIP SDK
   2. ZLUDA built at the pinned commit with this project's patches 0001 and 0002 (or --zluda)
   3. a self-test of the load-time translator (pinned nvdisasm + a cubin written for this project)
-  4. part A, the translator on the GPU: the 61-kernel corpus through ZLUDA, compared with
-     expected outputs (compat/sasslift/windows_hw_test.py)
+  4. part A, the translator on the GPU: the corpus (90 kernels and 4 rewritten variants) through
+     ZLUDA, compared with expected outputs (compat/sasslift/windows_hw_test.py)
   5. part B, NVIDIA's original pipeline: NVIDIA's Audio Effects 1.6.1.2 runtime and its own
      denoiser_48k model, loaded by NVIDIA's own loader, run through ZLUDA with load-time
      translation of the engine's SASS-only kernels; output quality against a clean reference and
-     per-frame timing (compat/setup_amd_test.py and compat/run_matrix.py)
+     per-frame timing; the other 48 kHz effects; OpenBroadcast's NVIDIA engine on the same model;
+     and the microphone and speaker effects together (compat/setup_amd_test.py, run_matrix.py)
   6. part C, NVIDIA's Video Effects 0.7.6 and AR 0.8.7 runtimes: every effect and feature
      (segmentation, background blur, video denoising, super resolution, artifact reduction,
      upscaling, face and body detection, landmarks, eye contact, body pose, expressions) run by
-     NVIDIA's own code through ZLUDA with load-time translation (compat/video_matrix.py). Pass
+     NVIDIA's own code through ZLUDA with load-time translation, background replacement and
+     removal through NVIDIA's compositing, OpenBroadcast's bindings on the same photo, and the
+     camera effects stacked as Broadcast stacks them (compat/video_matrix.py). Pass
      --input with a photo of yourself so the face features have a face to find, and
      --video-reference with the result folder of `video_matrix.py --native` from an NVIDIA GPU
      to compare outputs numerically
