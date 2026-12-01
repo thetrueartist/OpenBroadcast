@@ -412,6 +412,11 @@ class ModelsDialog(QDialog):
             stat.setFixedWidth(100)
             row.addWidget(bar)
             row.addWidget(stat)
+            if spec.optional and not st.available:
+                # optional models are never fetched by "Download all": only on this explicit request
+                get = QPushButton(tr("Download"))
+                get.clicked.connect(lambda _=False, k=st.key, b=get: self._download_one(k, b))
+                row.addWidget(get)
             lay.addLayout(row)
             self.rows[st.key] = (bar, stat)
         btns = QHBoxLayout()
@@ -436,6 +441,14 @@ class ModelsDialog(QDialog):
                 self.finished_one.emit(k, p is not None)
         threading.Thread(target=work, daemon=True).start()
 
+    def _download_one(self, key, button):
+        button.setEnabled(False)
+
+        def work():
+            p = models.ensure(key, progress=lambda k, d, t: self.progress.emit(k, d, t))
+            self.finished_one.emit(key, p is not None)
+        threading.Thread(target=work, daemon=True).start()
+
     def _on_progress(self, key, done, total):
         bar, stat = self.rows[key]
         bar.setValue(int(100 * done / max(total, 1)))
@@ -445,5 +458,5 @@ class ModelsDialog(QDialog):
         bar, stat = self.rows[key]
         bar.setValue(100 if ok else 0)
         stat.setText(tr("Ready") if ok else tr("Failed"))
-        if all(s.text() in (tr("Ready"), tr("Failed")) for _, s in self.rows.values()):
+        if all(s.text() in (tr("Ready"), tr("Failed"), tr("Optional")) for _, s in self.rows.values()):
             self.dl.setEnabled(True)

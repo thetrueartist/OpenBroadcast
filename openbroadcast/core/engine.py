@@ -76,7 +76,7 @@ class Engine:
         if self.enable_video:
             self._start_video()
         self._start_files()
-        if self.state.setting("gateway_enabled", True):
+        if self.state.setting("gateway_enabled", False):
             self.start_gateway()
         threading.Thread(target=self._fetch_models, name="model-fetch", daemon=True).start()
         self.emit("engine:started")

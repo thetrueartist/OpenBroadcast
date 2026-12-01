@@ -490,7 +490,7 @@ class FileProcessor:
             if e in ("noise_removal", "studio_voice"):
                 need |= {"dfn3_enc", "dfn3_erb_dec", "dfn3_df_dec"}
             if e in ("background_blur", "background_replace", "background_remove", "virtual_key_light"):
-                need |= {"rvm", "modnet"}
+                need |= {"modnet"}          # RVM only if the user downloaded it (optional, GPL-3.0)
             if e in ("auto_frame", "eye_contact", "vignette", "virtual_key_light"):
                 need |= {"yunet"}
             if e == "eye_contact":

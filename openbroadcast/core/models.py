@@ -1,8 +1,9 @@
 """Open model registry, download + checksum verification.
 
 All models are open-licensed and fetched from their upstream hosts on first
-use (or bundled into the Windows build by CI). Nothing here is NVIDIA code or
-NVIDIA weights.
+use; the Windows build bundles DEFAULT_SET. Optional models (Robust Video Matting, GPL-3.0) are
+neither bundled nor fetched automatically: only the user's explicit download from the AI models
+dialog fetches them. Nothing here is NVIDIA code or NVIDIA weights.
 """
 from __future__ import annotations
 
@@ -69,7 +70,8 @@ MODELS: dict[str, ModelSpec] = {m.key: m for m in [
               optional=True),
 ]}
 
-DEFAULT_SET = ["dfn3_enc", "dfn3_erb_dec", "dfn3_df_dec", "yunet", "face_landmarks", "modnet", "realesr_x4v3", "rvm"]
+#: what the installer bundles and "Download all" fetches: every model that is not optional
+DEFAULT_SET = [k for k, m in MODELS.items() if not m.optional]
 
 _lock = threading.Lock()
 

@@ -219,7 +219,7 @@ microphone hears a VCTK speech sample; both go through the normal pipeline.
 | command | |
 |---|---|
 | `openbroadcast --minimized` / `--launch-hidden` | start in the tray |
-| `openbroadcast --headless` | effects + MCP gateway without a window |
+| `openbroadcast --headless` | effects without a window (plus the MCP gateway, if enabled) |
 | `openbroadcast --process in.mp4 --effects background_blur,noise_removal --out DIR` | batch-process files |
 | `openbroadcast --mcp-stdio` | stdio ↔ HTTP MCP bridge |
 | `openbroadcast --selftest` | GPU providers, devices, model status and the NVIDIA engine's modules |
@@ -229,6 +229,9 @@ picks the adapter, `OPENBROADCAST_FAKE_CAMERA=<video file>` adds a looping test 
 and `OPENBROADCAST_NVIDIA_AFX|VFX|AR=<folder>` point the NVIDIA engine at runtime folders.
 
 ## AI agent control (MCP)
+
+Off by default. Turn on **Settings › Enable agent gateway** to let MCP clients on this computer
+drive the app:
 
 ```json
 { "mcpServers": { "openbroadcast": { "type": "http", "url": "http://127.0.0.1:18100/gateway" } } }
@@ -312,9 +315,9 @@ It is the only workflow with write access; the builds themselves run with a read
 
 The code was reviewed independently for malicious or unsafe behaviour (findings and fixes in
 [CHANGELOG.md](CHANGELOG.md)). The app contacts the network only to download its models, each
-checked against a pinned SHA-256; it sends nothing. The agent gateway listens on `127.0.0.1` only
-and refuses web pages and network paths; any program running as you can still use it, as with
-Broadcast's own, so turn it off in Settings if you do not use AI agents. Every download the build and
+checked against a pinned SHA-256; it sends nothing. The agent gateway is off until you turn it on;
+it then listens on `127.0.0.1` only and refuses web pages and network paths, but any program
+running as you can use it, as with Broadcast's own. Every download the build and
 the hardware test make is pinned ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ## Licences and disclaimer

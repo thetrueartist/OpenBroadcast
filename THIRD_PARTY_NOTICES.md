@@ -38,7 +38,7 @@ originals, only checked to behave correctly in the app:
 | MediaPipe Face Landmarker | Apache-2.0 | Google | `t9749/mediapipe-face-landmarker-onnx` on Hugging Face, a tf2onnx conversion of Google's TFLite model |
 | MODNet (background matte) | Apache-2.0 | ZHKKKe | `Xenova/modnet` on Hugging Face, an ONNX export (PyTorch 1.7) |
 | Real-ESRGAN general-x4v3 (super resolution) | BSD-3-Clause | Xintao Wang et al. | `JoPmt/Real_Esrgan_x2_Onnx_Tflite_Tfjs` on Hugging Face, an ONNX export (PyTorch 2.1) |
-| Robust Video Matting (background, quality mode only) | GPL-3.0 | Shanchuan Lin (PeterL1n) | the authors' GitHub release v1.0.0 |
+| Robust Video Matting (background, quality mode only; optional) | GPL-3.0 | Shanchuan Lin (PeterL1n) | the authors' GitHub release v1.0.0; not bundled in the installer and never downloaded automatically: only when you click Download for it in Settings › AI models. Source: github.com/PeterL1n/RobustVideoMatting |
 
 `training/dereverb` can train a neural room-echo model on the CSTR VCTK Corpus (CC BY 4.0: Veaux,
 Yamagishi & MacDonald); no trained model is in the repository or the build, so room echo removal uses

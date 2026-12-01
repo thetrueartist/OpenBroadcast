@@ -30,7 +30,7 @@ DEFAULT_SETTINGS = {
     "virtual_speaker_device": "",  # input device apps play into for speaker effects ("" = auto-detect)
     "mic_monitor": False,
     "camera_output_fps": 30,
-    "gateway_enabled": True,
+    "gateway_enabled": False,          # opt-in: a local MCP server other programs can drive
     "pause_live_during_files": False,
     "output_folder": "",
     "hotkeys": {

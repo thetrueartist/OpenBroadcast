@@ -23,6 +23,9 @@ access, obfuscation or hidden behaviour) and these problems, all fixed:
   also redacts the 8.3 form of your home folder and the path of your `--input` photo.
 * **CI:** every workflow runs with a read-only token except the release's publish step; checkouts
   do not store the token; workflow inputs reach shell commands only through environment variables.
+* **Agent gateway** is now off until you turn it on in Settings (1.0.0 started it by default).
+* **Robust Video Matting** (GPL-3.0) is no longer bundled or downloaded automatically, as the docs
+  already said; Settings › AI models downloads it on request. File jobs no longer fetch it.
 * "Launch when I sign in" is no longer ticked by default; the screenshot script uses a throwaway
   profile; the corpus exporter refuses to delete a folder it did not create.
 

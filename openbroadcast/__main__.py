@@ -2,7 +2,7 @@
 
   openbroadcast                 start the app
   openbroadcast --minimized     start in the tray
-  openbroadcast --headless      run effects + agent gateway without a window
+  openbroadcast --headless      run effects without a window (and the agent gateway, if enabled)
   openbroadcast --mcp-stdio     stdio <-> HTTP bridge for MCP clients
   openbroadcast --download-models
   openbroadcast --process FILE --effects noise_removal,background_blur [--out DIR]

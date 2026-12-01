@@ -162,7 +162,7 @@
  "On": "Activé",
  "Open {app}": "Ouvrir {app}",
  "Open-licensed models are downloaded once from their original publishers and verified by SHA-256.": "Les modèles sous licence libre sont téléchargés une fois auprès de leurs éditeurs d'origine et vérifiés par SHA-256.",
- "Open-source recreation of the NVIDIA Broadcast feature set for AMD Radeon GPUs. Not affiliated with NVIDIA or AMD. Model licenses: DeepFilterNet3 (MIT/Apache-2.0), MediaPipe Face Landmarker (Apache-2.0), YuNet (MIT), MODNet (Apache-2.0), Robust Video Matting (GPL-3.0, optional).": "Recréation open source des fonctions de NVIDIA Broadcast pour les GPU AMD Radeon. Sans lien avec NVIDIA ni AMD. Licences des modèles : DeepFilterNet3 (MIT/Apache-2.0), MediaPipe Face Landmarker (Apache-2.0), YuNet (MIT), MODNet (Apache-2.0), Robust Video Matting (GPL-3.0, facultatif).",
+ "Broadcast effects for AMD Radeon GPUs: NVIDIA's own effect runtimes through a compatibility layer (experimental, not yet validated on AMD hardware), and open models as an alternative. Not affiliated with NVIDIA or AMD. Open model licenses: DeepFilterNet3 (MIT/Apache-2.0), MediaPipe Face Landmarker (Apache-2.0), YuNet (MIT), MODNet (Apache-2.0), Real-ESRGAN (BSD-3-Clause), Robust Video Matting (GPL-3.0, optional: not bundled, downloaded only on request).": "Effets de diffusion pour GPU AMD Radeon : les environnements d'effets de NVIDIA via une couche de compatibilité (expérimental, pas encore validé sur matériel AMD), et des modèles ouverts en alternative. Sans lien avec NVIDIA ni AMD. Licences des modèles ouverts : DeepFilterNet3 (MIT/Apache-2.0), MediaPipe Face Landmarker (Apache-2.0), YuNet (MIT), MODNet (Apache-2.0), Real-ESRGAN (BSD-3-Clause), Robust Video Matting (GPL-3.0, facultatif : non inclus, téléchargé uniquement sur demande).",
  "Optional": "Facultatif",
  "Optional custom environment (HDRI .hdr/.exr or image) to light you with.": "Environnement personnalisé facultatif (HDRI .hdr/.exr ou image) pour vous éclairer.",
  "Output": "Sortie",
@@ -323,5 +323,6 @@
  "Virtual microphone not found — see Settings › Virtual devices": "Microphone virtuel introuvable — voir Paramètres › Périphériques virtuels",
  "No virtual speaker device — see Settings › Virtual devices": "Aucun haut-parleur virtuel — voir Paramètres › Périphériques virtuels",
  "Not available: {reason}.": "Indisponible : {reason}.",
- "this copy of OpenBroadcast is not under Program Files; the virtual camera is installed only with an all-users install, because Windows loads it into every program that uses a camera": "cette copie d'OpenBroadcast n'est pas dans Program Files ; la caméra virtuelle n'est installée qu'avec une installation pour tous les utilisateurs, car Windows la charge dans chaque programme qui utilise une caméra"
+ "this copy of OpenBroadcast is not under Program Files; the virtual camera is installed only with an all-users install, because Windows loads it into every program that uses a camera": "cette copie d'OpenBroadcast n'est pas dans Program Files ; la caméra virtuelle n'est installée qu'avec une installation pour tous les utilisateurs, car Windows la charge dans chaque programme qui utilise une caméra",
+ "Download": "Télécharger"
 }

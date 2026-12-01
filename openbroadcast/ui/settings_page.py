@@ -260,7 +260,7 @@ class SettingsPage(QWidget):
         a = Section("AI Agent resources", "agent", colors,
                     tr("Bring {app} capabilities to your AI agent. Agents connect through the Model Context "
                        "Protocol (MCP) on this computer only (loopback).", app=APP_NAME))
-        a.row("Enable agent gateway", self._switch(s.get("gateway_enabled", True),
+        a.row("Enable agent gateway", self._switch(s.get("gateway_enabled", False),
                                                     lambda on: engine.state.update_settings(gateway_enabled=on)))
         self.mcp_url = label(engine.gateway.url if engine.gateway else tr("Not running"), "Faint")
         self.mcp_url.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -287,10 +287,12 @@ class SettingsPage(QWidget):
         sup.row("Detailed error logs", lb)
         sup.lay.addWidget(hline())
         sup.lay.addWidget(label(f"{APP_NAME} {APP_VERSION}", "H3"))
-        sup.lay.addWidget(label("Open-source recreation of the NVIDIA Broadcast feature set for AMD Radeon GPUs. "
-                                "Not affiliated with NVIDIA or AMD. Model licenses: DeepFilterNet3 (MIT/Apache-2.0), "
-                                "MediaPipe Face Landmarker (Apache-2.0), YuNet (MIT), MODNet (Apache-2.0), "
-                                "Robust Video Matting (GPL-3.0, optional).", "Faint", wrap=True))
+        sup.lay.addWidget(label("Broadcast effects for AMD Radeon GPUs: NVIDIA's own effect runtimes through a "
+                                "compatibility layer (experimental, not yet validated on AMD hardware), and open models "
+                                "as an alternative. Not affiliated with NVIDIA or AMD. Open model licenses: DeepFilterNet3 "
+                                "(MIT/Apache-2.0), MediaPipe Face Landmarker (Apache-2.0), YuNet (MIT), MODNet "
+                                "(Apache-2.0), Real-ESRGAN (BSD-3-Clause), Robust Video Matting (GPL-3.0, optional: "
+                                "not bundled, downloaded only on request).", "Faint", wrap=True))
         lay.addWidget(sup)
         lay.addStretch(1)
 

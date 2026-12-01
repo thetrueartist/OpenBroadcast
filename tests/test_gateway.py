@@ -11,10 +11,26 @@ def gateway(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path))
     monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
     from openbroadcast.core.state import StateStore
-    e = Engine(StateStore(tmp_path / "state.json", autosave=False), enable_audio=False, enable_video=False)
+    st = StateStore(tmp_path / "state.json", autosave=False)
+    st.update_settings(gateway_enabled=True)        # the gateway is opt-in
+    e = Engine(st, enable_audio=False, enable_video=False)
     e.start()
     yield e
     e.stop()
+
+
+def test_gateway_is_off_on_a_new_profile(tmp_path, monkeypatch):
+    """A fresh install opens no local port: the user turns the gateway on in Settings."""
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
+    from openbroadcast.core.state import StateStore
+    e = Engine(StateStore(tmp_path / "state.json", autosave=False), enable_audio=False, enable_video=False)
+    e.start()
+    try:
+        assert e.gateway is None
+        assert e.state.setting("gateway_enabled") is False
+    finally:
+        e.stop()
 
 
 def _rpc(port, method, params=None, sid=None, mid=1):
