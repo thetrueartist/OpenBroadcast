@@ -104,3 +104,53 @@ def test_exit_codes_are_decoded():
     assert "DLL_NOT_FOUND" in describe_exit(-1073741515)
     assert "DLL_NOT_FOUND" in describe_exit(0xC0000135)
     assert describe_exit(0) == "success"
+
+
+def test_run_matrix_summarises_the_translator_log(tmp_path):
+    import json
+    import run_matrix
+    log = tmp_path / "sass_translator.jsonl"
+    log.write_text("\n".join([
+        json.dumps({"status": "translated", "sha256": "a", "seconds": 0.5,
+                    "kernels": [{"name": "k1", "ok": True}, {"name": "k2", "ok": True}]}),
+        json.dumps({"status": "partial", "sha256": "b", "seconds": 0.25,
+                    "kernels": [{"name": "k3", "ok": True}, {"name": "k4", "ok": False, "error": "R2P not translated"}]}),
+        json.dumps({"status": "translated", "sha256": "a", "seconds": 0.5,
+                    "kernels": [{"name": "k1", "ok": True}, {"name": "k2", "ok": True}]}),
+        "cannot start the translator: not found",
+    ]) + "\n")
+    s = run_matrix.translator_summary(log)
+    assert s["translations"] == {"translated": 2, "partial": 1}
+    assert s["distinct_modules"] == 2 and s["kernels_ok"] == 5 and s["kernels_refused"] == 1
+    assert dict(s["reasons"])["R2P not translated"] == 1
+    assert any("cannot start" in r for r, _ in s["reasons"])
+    assert run_matrix.translator_summary(tmp_path / "missing.jsonl") == {}
+
+
+def test_amd_validation_scores_the_success_criteria(tmp_path):
+    import json
+    import amd_validation
+    probes = tmp_path / "probes"
+    probes.mkdir()
+
+    def probe(tag, steps):
+        (probes / f"probe_nvafx_{tag}.json").write_text(json.dumps(
+            {"steps": [{"step": n, "ok": ok, "detail": d} for n, ok, d in steps]}))
+    probe("ampere_cc86", [("NvAFX_CreateEffect(denoiser)", True, None),
+                          ("NvAFX_Load (decrypt + deserialize + init, inside NVIDIA's code)", True, None),
+                          ("NvAFX_Run over the file", True, None), ("output sanity", True, None),
+                          ("real time (p99 per-frame time below the frame length)", False,
+                           {"p99_ms": 14.0, "frame_ms": 10.0, "median_ms": 6.0})])
+    probe("quality_pink_5db", [("denoising quality vs clean reference", True,
+                                {"si_sdr_improvement_db": 9.1, "pause_floor_reduction_db": 20.0})])
+    (tmp_path / "sass_translator_summary.json").write_text(json.dumps(
+        {"kernels_ok": 37, "kernels_refused": 0, "distinct_modules": 37}))
+    rows = {c: r for c, r, _ in amd_validation.criteria(tmp_path)}
+    assert rows["NVIDIA's runtime initialises on AMD"] == "pass"
+    assert rows["The original model loads through NVIDIA's loader"] == "pass"
+    assert rows["SASS-only kernels translated at load time"] == "pass"
+    assert rows["Genuine inference denoises (quality_pink_5db)"] == "pass"
+    assert rows["Genuine inference denoises (quality_fan_0db)"] == "not reached"
+    assert rows["Real-time performance"] == "FAIL"
+    empty = {c: r for c, r, _ in amd_validation.criteria(tmp_path / "nothing")}
+    assert set(empty.values()) == {"not reached"}

@@ -14,6 +14,11 @@ Runs, each in its own process with a timeout:
   effects_demo; and a traced run. It then summarises the trace, matches kernel names and module
   hashes against an index of NVIDIA's public TensorRT build if given, and writes summary.md.
 
+With --sass-translator (needs ZLUDA built with compat/zluda-patches/0002), every ZLUDA run also
+translates SASS-only modules at load time through compat/sasslift/translate_module.py, and the
+summary reports what was translated. The translator's log holds kernel names, statuses and SHA-256
+hashes of the modules, never their contents.
+
 The zip never contains NVIDIA DLLs or models, nor GPU modules ZLUDA may dump (those are
 listed by name and size only). Read the zip before sharing it.
 """
@@ -34,7 +39,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from afx_harness import describe_exit  # noqa: E402
 
-TEXT_SUFFIXES = {".txt", ".log", ".json", ".md", ".csv"}
+TEXT_SUFFIXES = {".txt", ".log", ".json", ".jsonl", ".md", ".csv"}
 
 
 def run(cmd: list[str], env_extra: dict, out_dir: Path, name: str, timeout: float) -> dict:
@@ -99,6 +104,36 @@ def probe_cmd(probe: str, a, runtime: str, tag: str, extra: list[str] | None = N
     return cmd + (extra or [])
 
 
+def translator_summary(log: Path) -> dict:
+    """Aggregate the load-time translator's JSON lines: what was translated, refused and why."""
+    from collections import Counter
+    if not log.exists():
+        return {}
+    status, reasons, seconds = Counter(), Counter(), []
+    kernels_ok = kernels_refused = 0
+    modules = set()
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            reasons[line.strip()[:160]] += 1
+            continue
+        status[rec.get("status", "?")] += 1
+        modules.add(rec.get("sha256"))
+        seconds.append(float(rec.get("seconds", 0)))
+        for k in rec.get("kernels", []):
+            if k.get("ok"):
+                kernels_ok += 1
+            else:
+                kernels_refused += 1
+                reasons[(k.get("error") or "")[:160]] += 1
+        if rec.get("reason"):
+            reasons[rec["reason"][:160]] += 1
+    return {"translations": dict(status), "distinct_modules": len(modules), "kernels_ok": kernels_ok,
+            "kernels_refused": kernels_refused, "reasons": reasons.most_common(20),
+            "seconds_total": round(sum(seconds), 2)}
+
+
 def summarise(out: Path, runs: list[dict]) -> str:
     lines = ["# AMD test matrix", "", f"Generated {dt.datetime.now().isoformat(timespec='seconds')}", "",
              "| run | process result | probe verdict | last failing step |", "|---|---|---|---|"]
@@ -115,6 +150,15 @@ def summarise(out: Path, runs: list[dict]) -> str:
             elif d.get("steps") and verdict == "incomplete":
                 failing = f"crashed after: {d['steps'][-1]['step']}"
         lines.append(f"| {r['name']} | {r['exit_meaning']} | {verdict} | {failing} |")
+    ts = translator_summary(out / "sass_translator.jsonl")
+    if ts:
+        lines += ["", "## Load-time SASS translation", "",
+                  f"Translations: {ts['translations']} over {ts['distinct_modules']} distinct modules; "
+                  f"kernels translated {ts['kernels_ok']}, refused {ts['kernels_refused']}; "
+                  f"{ts['seconds_total']} s in the translator.", ""]
+        for reason, n in ts["reasons"]:
+            lines.append(f"- {n} x {reason}")
+        (out / "sass_translator_summary.json").write_text(json.dumps(ts, indent=1), encoding="utf-8")
     return "\n".join(lines) + "\n"
 
 
@@ -154,9 +198,23 @@ def main() -> int:
     ap.add_argument("--index", default="", help="kernel index from kernel_index.py build (optional)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--sass-translator", default="",
+                    help="compat/sasslift/translate_module.py: translate SASS-only modules at load time "
+                         "(needs ZLUDA with patch 0002)")
+    ap.add_argument("--sasslift-cache", default="", help="where the translator keeps the pinned nvdisasm")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if a.sass_translator:
+        sys.path.insert(0, str(HERE / "sasslift"))
+        from toolchain import fetch_nvdisasm
+        nvd = fetch_nvdisasm(Path(a.sasslift_cache) if a.sasslift_cache else None, quiet=False)
+        log = out / "sass_translator.jsonl"
+        log.unlink(missing_ok=True)
+        os.environ.update(ZLUDA_SASS_TRANSLATOR=str(Path(a.sass_translator).resolve()),
+                          ZLUDA_SASS_PYTHON=sys.executable, ZLUDA_SASS_TRANSLATOR_LOG=str(log),
+                          SASSLIFT_NVDISASM=str(nvd))
+        print(f"load-time SASS translation on: {a.sass_translator} (nvdisasm {nvd})")
     zl = Path(a.zluda)
     launcher = str(zl / "zluda.exe")
     nvcuda = str(zl / "nvcuda.dll")

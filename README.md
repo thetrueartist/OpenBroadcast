@@ -161,6 +161,9 @@ Status, all measured without a GPU:
 * NVIDIA's denoiser engine: all 37 of its SASS-only kernels now lift, assemble with `ptxas` and compile to
   gfx1201 code objects (details in [docs/compat-research.md](docs/compat-research.md), section 5c). None has
   executed on a GPU.
+* ZLUDA patch 0002 calls the translator at load time for modules that carry no PTX, so NVIDIA's own runtime
+  and model can be tried unchanged on an AMD GPU. `python compat\amd_validation.py --dir C:\maxine` runs
+  the whole hardware test on Windows and writes a report scored against fixed criteria.
 * Instructions that cannot be translated correctly are rejected with an error naming the instruction.
 
 None of it has been run on real hardware yet.

@@ -5,7 +5,9 @@
 
 What it fetches (all public, nothing requires an account):
   * NVIDIA Audio Effects 1.6.1.2 runtime installers for Ampere and Ada, from NVIDIA's Broadcast
-    Download Center. They are extracted with 7-Zip, never executed.
+    Download Center. They are extracted with 7-Zip, never executed. To use copies you already
+    have, pass --nvidia-files DIR with the two installers in it; nothing is downloaded then.
+    Either way they are NVIDIA's files under NVIDIA's licence, and stay under --dir.
   * NVIDIA's MIT-licensed Maxine AFX sample (prebuilt effects_demo.exe and sample WAVs).
   * TensorRT 10.4.0 for Windows from NVIDIA's PyPI index (the exact build the runtime bundles), used
     only to build a kernel-name index for kernel_index.py.
@@ -102,6 +104,12 @@ def main() -> int:
     ap.add_argument("--no-index", action="store_true", help="skip the TensorRT download / kernel index")
     ap.add_argument("--no-patched", action="store_true",
                     help="skip building ZLUDA with this project's patch (compat/build_zluda_windows.py)")
+    ap.add_argument("--patched-zluda", default="",
+                    help="an already built patched ZLUDA folder (zluda.exe, nvcuda.dll); skips the build")
+    ap.add_argument("--nvidia-files", default="",
+                    help="folder holding NVIDIA's AFX 1.6.1.2 installers, used instead of downloading")
+    ap.add_argument("--no-translator", action="store_true",
+                    help="do not enable load-time SASS translation in the patched-ZLUDA matrix")
     a = ap.parse_args()
     root = Path(a.dir)
     dl = root / "downloads"
@@ -110,7 +118,14 @@ def main() -> int:
     py = sys.executable
     print("NVIDIA Audio Effects runtime (public redistributable)")
     for arch, name in AFX_FILES.items():
-        exe = fetch(AFX + name, dl / name)
+        supplied = Path(a.nvidia_files) / name if a.nvidia_files else None
+        if supplied and supplied.exists():
+            exe = dl / name
+            if not exe.exists():
+                shutil.copy2(supplied, exe)
+            print(f"  using supplied {name}")
+        else:
+            exe = fetch(AFX + name, dl / name)
         x = root / f"afx-{arch}-extracted"
         if not (x / "nv" / "bin" / "NVAudioEffects.dll").exists():
             subprocess.run([sz, "x", "-y", f"-o{x}", str(exe)], check=True, stdout=subprocess.DEVNULL)
@@ -136,8 +151,8 @@ def main() -> int:
         subprocess.run([py, str(HERE / "kernel_index.py"), "build", *dlls, "--out", str(index)], check=True)
     print("ZLUDA (upstream release)")
     zl = zluda_latest(root / "zluda")
-    patched = None
-    if not a.no_patched:
+    patched = Path(a.patched_zluda) if a.patched_zluda else None
+    if patched is None and not a.no_patched:
         print("ZLUDA (pinned commit + this project's patch)")
         r = subprocess.run([py, str(HERE / "build_zluda_windows.py"), "--dir", str(root / "zluda-build")])
         if r.returncode == 0:
@@ -158,6 +173,9 @@ def main() -> int:
         pcmd = list(cmd)
         pcmd[pcmd.index("--zluda") + 1] = str(patched)
         pcmd[pcmd.index("--out") + 1] = str(root / "results-patched")
+        if not a.no_translator:
+            pcmd += ["--sass-translator", str(HERE / "sasslift" / "translate_module.py"),
+                     "--sasslift-cache", str(root / "sasslift-cache")]
         cmds.append(pcmd)
     print("\nready. matrix command(s):")
     for c in cmds:

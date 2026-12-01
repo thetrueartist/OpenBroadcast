@@ -43,6 +43,8 @@ not show that anything will run.
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; three blockers in ZLUDA found, two fixed, the third is the engine's SASS-only kernels |
 | 4 | Standalone SASS-to-PTX lifter | done, section 5b: 30/30 self-authored kernels bit-exact against NVIDIA's own PTX; 57/57 corpus kernels compile to `gfx1201` with this project's ZLUDA patch |
 | 5 | Lifting the denoiser engine's SASS-only kernels | section 5c: all 37 lift, assemble and compile to `gfx1201` code objects. Not executed |
+| 6 | Load-time translation inside ZLUDA | `compat/sasslift/translate_module.py` plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`); tested here with the real translator, not yet inside ZLUDA on a GPU |
+| 7 | One command for the hardware test | `compat/amd_validation.py` (section 7); rehearsed here with `--simulate` |
 | 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
@@ -555,12 +557,22 @@ A technical document, not legal advice. Each step is assessed on its own.
 ## 7. Running the AMD matrix
 
 On a Windows machine with an RDNA4 GPU such as the RX 9070 XT, install Python 3.10+ (`pip install numpy scipy`),
-7-Zip, the Adrenalin driver and a HIP SDK for `gfx1201` (ZLUDA recommends a recent
-`therock-dist-windows-gfx120X` nightly; set `HIP_PATH`). Then:
+7-Zip, Git with Git LFS, Rust, CMake, the Visual Studio 2022 C++ build tools, the Adrenalin driver and a HIP
+SDK for `gfx1201` (ZLUDA recommends a recent `therock-dist-windows-gfx120X` nightly; set `HIP_PATH`). Then:
 
 ```
-python compat\setup_amd_test.py --dir C:\maxine --run
+python compat\amd_validation.py --dir C:\maxine
 ```
+
+That is the whole hardware test. It builds ZLUDA at the pinned commit with patches 0001 and 0002,
+self-tests the load-time translator, runs the translator's 57-kernel corpus on the GPU (part A), then
+runs the matrix below with the patched ZLUDA and load-time translation switched on (part B), and
+writes `C:\maxine\report.md`, scored against the success criteria, and `C:\maxine\amd_validation.zip`.
+Add `--nvidia-files <folder>` to use NVIDIA installers you already have instead of downloading them.
+`--simulate` rehearses the parts that need no GPU; it was run here and completes, with part A 57/57
+in the interpreter.
+
+Part B on its own is `python compat\setup_amd_test.py --dir C:\maxine --run`:
 
 That fetches NVIDIA's public Ampere and Ada runtimes (extracted with 7-Zip, not
 installed), NVIDIA's MIT sample, TensorRT 10.4.0 (only to build the kernel index)
@@ -577,13 +589,30 @@ It writes `C:\maxine\results\summary.md` (one row per run with the last failing
 step) and `C:\maxine\results.zip`. The zip contains no NVIDIA DLLs or models, and
 no GPU modules ZLUDA may have dumped (those are listed by name and size only).
 
-Expected on an RX 9070 XT, based on section 5a: with the patched ZLUDA build,
-effect creation and NVIDIA's GPU check pass, and `NvAFX_Load` fails when
-TensorRT loads the first Myelin cubin, because ZLUDA has no PTX for it. With the
-upstream release it fails earlier, at `NvAFX_CreateEffect`. The run is still
-useful: it shows whether anything before that fails on real hardware (HIP
-initialisation, issue #646), and it runs the driver, cuBLAS, cuFFT and `mma`
-probes on the GPU.
+With patches 0001 and 0002 and translation on, every GPU module the denoiser
+loads has been compiled for `gfx1201` here: the 37 translated Myelin cubins
+(section 5c) and the 13 TensorRT library modules, from NVIDIA's own PTX in the
+fatbinaries that NVIDIA's loader passed to the mock driver (13 of 13 compile with
+the patched `zoc`, 72 s in total). Whether they run correctly is what the
+hardware run decides. In order of likelihood, what can still fail:
+
+1. HIP initialisation on gfx1201 under Windows (upstream issue #646), before any
+   NVIDIA code runs. Part A's smoke kernel separates this from everything else.
+2. ZLUDA's run-time behaviour on the library kernels: tensor-core `mma`
+   emulation, `cp.async`, CUDA graphs. The `mma` probe and the `nograph` variant
+   isolate these.
+3. A lifted kernel computing the wrong value. Every instruction form in the 37
+   kernels was validated on this project's kernels, but the kernels themselves
+   cannot be checked without a GPU. The quality cases would show it as poor or
+   broken denoising; the translator log shows which modules were translated.
+4. Approximation differences: 22 of the 37 kernels use `MUFU.EX2`/`MUFU.RCP`
+   (sigmoid and tanh). AMD's approximations differ in the last bits, which
+   should change the audio by far less than the quality thresholds.
+5. Load time: each translation starts a Python process (about 0.25 s per
+   module here), so loading the engine takes several seconds longer.
+
+With the upstream release, effect creation fails at `NvAFX_CreateEffect`
+(section 5a, item 1), as before.
 
 ### Without a GPU: the mock-driver run (Linux)
 
