@@ -511,9 +511,67 @@ def hardware_sensitive_ops(kernel: Kernel, exclude: set[int] = frozenset()) -> l
     """
     return sorted({i.key for n, i in enumerate(kernel.instrs) if i.op == "MUFU" and n not in exclude})
 
+def _callees(kernel: Kernel, functions: dict[str, Kernel]) -> dict[str, Kernel]:
+    """Every function outside the kernel's own section that it calls, directly or not."""
+    out: dict[str, Kernel] = {}
+    todo = [kernel]
+    while todo:
+        k = todo.pop()
+        for instr in k.instrs:
+            if instr.op != "CALL":
+                continue
+            for op in instr.operands:
+                if isinstance(op, sassir.Label) and op.name not in k.labels:
+                    if op.name not in functions:
+                        raise LiftError(f"CALL to {op.name!r}, which this image does not define")
+                    if op.name not in out:
+                        out[op.name] = functions[op.name]
+                        todo.append(functions[op.name])
+    return out
+
+
+def _stack_below(kernel: Kernel, functions: dict[str, Kernel], frames: dict[str, int],
+                 seen: tuple = ()) -> int:
+    """Bytes of stack the deepest chain of calls out of `kernel` uses below its own frame."""
+    deepest = 0
+    for ins in kernel.instrs:
+        if ins.op != "CALL":
+            continue
+        for op in ins.operands:
+            if isinstance(op, sassir.Label) and op.name not in kernel.labels:
+                if op.name in seen:
+                    raise LiftError(f"recursive call to {op.name} is not implemented")
+                callee = functions[op.name]
+                deepest = max(deepest, frames.get(op.name, 0)
+                              + _stack_below(callee, functions, frames, seen + (op.name,)))
+    return deepest
+
+
 def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
-                shared_bytes: int = 0, local_bytes: int = 0) -> LiftResult:
+                shared_bytes: int = 0, local_bytes: int = 0,
+                functions: dict[str, Kernel] | None = None,
+                function_frames: dict[str, int] | None = None) -> LiftResult:
+    """Lift one kernel. `functions` holds the other functions of the same image (their own
+    .text sections), which the kernel may call with CALL.ABS; they are inlined at each call.
+    `function_frames` gives their stack frame sizes (EIATTR_FRAME_SIZE)."""
     res = LiftResult(kernel.name, instruction_count=len(kernel.instrs))
+    frames = function_frames or {}
+    try:
+        callees = _callees(kernel, functions or {})
+        callee_stack = _stack_below(kernel, functions or {}, frames)
+    except LiftError as e:
+        res.error = str(e)
+        return res
+    for name, fn in callees.items():
+        if any(ins.op in ("LDL", "STL") for ins in fn.instrs) and frames.get(name, 0) <= 0:
+            res.error = (f"called function {name} uses local memory but the image gives no "
+                         "frame size for it")
+            return res
+        why = hardware_dependent_refinement(fn, set())
+        if why:
+            res.error = f"in called function {name}: {why}"
+            return res
+    every_instr = list(kernel.instrs) + [ins for fn in callees.values() for ins in fn.instrs]
     try:
         exact_calls, exact_body = recognise_exact_slowpaths(kernel)
     except LiftError as e:
@@ -524,23 +582,27 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
         res.error = reason
         return res
     res.device_specific = hardware_sensitive_ops(kernel, exact_body)
+    for fn in callees.values():
+        res.device_specific = sorted(set(res.device_specific) | set(hardware_sensitive_ops(fn, set())))
     b = PtxBuilder(kernel.name, layout)
     # FCHK picks a division's slow path. With the slow path now an exact div.rn, always taking
     # it is correct, which removes the need to know FCHK's undocumented condition.
     b.fchk_takes_slow_path = any(c.op.startswith("div") for c in exact_calls.values())
-    uses_shared = any(ins.op in ("LDS", "STS", "ATOMS", "LDSM") for ins in kernel.instrs)
+    uses_shared = any(ins.op in ("LDS", "STS", "ATOMS", "LDSM", "LDGSTS") for ins in every_instr)
     if uses_shared:
         # With no static size in the cubin, the only shared memory the kernel can reach is the
         # dynamic allocation its launch supplies (extern __shared__), which starts at offset 0
         # of the shared window, exactly where a PTX `.extern .shared` array starts.
         b.shared_symbol = f"{kernel.name}_smem"
-    if any(ins.op in ("LDL", "STL") for ins in kernel.instrs):
-        if local_bytes <= 0:
-            res.error = ("kernel accesses local memory but the cubin reports no frame size "
-                         "(EIATTR_FRAME_SIZE) for it, so the frame's extent is unknown")
-            return res
+    if any(ins.op in ("LDL", "STL") for ins in kernel.instrs) and local_bytes <= 0:
+        res.error = ("kernel accesses local memory but the cubin reports no frame size "
+                     "(EIATTR_FRAME_SIZE) for it, so the frame's extent is unknown")
+        return res
+    if local_bytes > 0 or callee_stack > 0:
+        # Called functions' frames sit below the kernel's on the stack: the stack pointer
+        # starts at the top of one array holding both (see PtxBuilder.local_address).
         b.local_symbol = f"{kernel.name}_frame"
-        b.local_bytes = local_bytes
+        b.local_bytes = local_bytes + callee_stack
     try:
         chunks = _emit_params(b, kernel.name, layout)
     except LiftError as e:
@@ -555,7 +617,7 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     # loaded. The address is not always inside one known parameter: TensorRT's implicit-GEMM
     # kernels read bank offsets from a table in global memory and use them as c[0x0][Rn].
     indexed_decls: list[str] = []
-    if any(isinstance(op, sassir.ConstIdx) for instr in kernel.instrs for op in instr.operands):
+    if any(isinstance(op, sassir.ConstIdx) for instr in every_instr for op in instr.operands):
         if layout is None or not layout.sorted_params():
             res.error = "the kernel indexes constant bank 0 but has no parameters to copy"
             return res
@@ -571,37 +633,51 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 return res
             param_loads.append(f"\tst.local.b32 [{sym}+{off}], {reg if reg else 0};")
 
-    index_to_labels: dict[int, list[str]] = {}
-    for name, idx in kernel.labels.items():
-        index_to_labels.setdefault(idx, []).append(name)
+    class Fn:
+        """One function's instructions with its labels and its own local subroutines.
 
-    # ptxas emits the correctly-rounded float divide, sqrt and reciprocal slow paths as local
-    # subroutines in the same text section, called with CALL.REL.NOINC and returned from with
-    # RET.REL.NODEC Rn `(base)`, where the caller had placed the return offset in Rn. They are
-    # inlined here rather than translated as PTX functions: SASS's convention is a flat register
-    # file, so the body needs no parameter marshalling, and giving each call site its own copy
-    # removes the computed return address entirely.
-    call_targets: dict[str, int] = {}
-    for instr in kernel.instrs:
-        if instr.op == "CALL":
-            for op in instr.operands:
-                if isinstance(op, sassir.Label):
-                    if op.name not in kernel.labels:
-                        res.error = (f"CALL to {op.name!r}, which this section does not define: "
-                                     "cross-section calls are not implemented")
-                        return res
-                    call_targets[op.name] = kernel.labels[op.name]
-    subroutine_starts = sorted(set(call_targets.values()))
+        ptxas emits the correctly-rounded float divide, sqrt and reciprocal slow paths as local
+        subroutines in the same text section, called with CALL.REL.NOINC and returned from with
+        RET.REL.NODEC Rn `(base)`, where the caller had placed the return offset in Rn. They are
+        inlined rather than translated as PTX functions: SASS's convention is a flat register
+        file, so the body needs no parameter marshalling, and giving each call site its own copy
+        removes the computed return address entirely. Calls to other sections' functions
+        (CALL.ABS) are inlined the same way."""
 
-    def subroutine_range(start: int) -> tuple[int, int]:
-        """A subroutine runs from its label to the next subroutine label or the stream's end."""
-        later = [s for s in subroutine_starts if s > start]
-        return start, (later[0] if later else len(kernel.instrs))
+        def __init__(self, k: Kernel):
+            self.k = k
+            self.index_to_labels: dict[int, list[str]] = {}
+            for name, idx in k.labels.items():
+                self.index_to_labels.setdefault(idx, []).append(name)
+            targets = {op.name for ins in k.instrs if ins.op == "CALL"
+                       for op in ins.operands if isinstance(op, sassir.Label) and op.name in k.labels}
+            self.starts = sorted({k.labels[t] for t in targets})
+            self.skip: set[int] = set()
+            for start in self.starts:
+                lo, hi = self.subroutine_range(start)
+                self.skip.update(range(lo, hi))
 
-    skip: set[int] = set()
-    for start in subroutine_starts:
-        lo, hi = subroutine_range(start)
-        skip.update(range(lo, hi))
+        def subroutine_range(self, start: int) -> tuple[int, int]:
+            """A subroutine runs from its label to the next subroutine label or the end."""
+            later = [x for x in self.starts if x > start]
+            return start, (later[0] if later else len(self.k.instrs))
+
+        def runs(self):
+            """The function's own body: maximal index ranges outside its subroutines."""
+            idx = 0
+            while idx < len(self.k.instrs):
+                if idx in self.skip:
+                    idx += 1
+                    continue
+                end = idx
+                while end < len(self.k.instrs) and end not in self.skip:
+                    end += 1
+                yield idx, end
+                idx = end
+
+    main = Fn(kernel)
+    fns = {name: Fn(k) for name, k in callees.items()}
+    subroutine_starts = main.starts
 
     instance = [0]
     # reciprocal and sqrt constructs: input saved at the fast MUFU and at the call, exact value
@@ -620,46 +696,128 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
             fchk_save[ec.fchk] = ec
             div_operands[id(ec)] = (b.tmp_f32(), b.tmp_f32())
 
-    def emit_range(lo: int, hi: int, depth: int) -> None:
+    def inline(target_fn: "Fn", lo: int, hi: int | None, depth: int, ret: tuple | None,
+               what: str, entry: dict | None = None) -> None:
+        """Emit [lo, hi) of target_fn (its whole body when hi is None) as this call's own copy,
+        with RET branching to the instruction after the call."""
+        instance[0] += 1
+        if ret is not None and len(ret) == 3:
+            # the return address this call passes, as a token the callee must return through
+            ret = (ret[0], ret[1], ("return address of call", instance[0]))
+            entry = {ret[0]: ret[2] + ("lo",), ret[0] + 1: ret[2] + ("hi",)}
+        saved_prefix, saved_return, saved_check = b.label_prefix, b.return_label, b.return_check
+        b.label_prefix = f"{saved_prefix}in{instance[0]}_"
+        cont = f"{b.label_prefix}ret"
+        b.return_label, b.return_check = cont, ret
+        b.comment(f"inlined {what} (call site {instance[0]})")
+        if hi is None:
+            for run_lo, run_hi in target_fn.runs():
+                emit_range(target_fn, run_lo, run_hi, depth + 1, entry)
+        else:
+            emit_range(target_fn, lo, hi, depth + 1, entry)
+        b.body.append(cont + ":")
+        b.label_prefix, b.return_label, b.return_check = saved_prefix, saved_return, saved_check
+
+    def clobbers(instrs, regs: tuple[int, ...]):
+        """The first instruction that writes one of `regs` (operand 0, other than stores)."""
+        return next((x for x in instrs
+                     if x.operands and isinstance(x.operands[0], Reg) and x.operands[0].num in regs
+                     and x.op not in ("RET", "STG", "STS", "STL", "ST", "RED", "ATOM")), None)
+
+    def emit_range(fn: "Fn", lo: int, hi: int, depth: int, entry: dict | None = None) -> None:
         if depth > 4:
             raise LiftError("inlined subroutines nested more than 4 deep")
         lepc = None  # (register, return offset) captured by an LEPC for the next CALL
+        # Registers holding half of a code address, tracked instead of computed: a return
+        # address set up for a call (MOV Rn, 32@lo((sym + label@srel))), or the one this
+        # function was called with. Only calls, returns, copies and stack spills may use them.
+        code_addr: dict[int, object] = dict(entry or {})
+        spilled: dict[tuple[int, int], object] = {}   # (stack-pointer epoch, offset) -> value
+        sp_epoch = 0
+        is_main = fn is main
+        k = fn.k
         for idx in range(lo, hi):
-            instr = kernel.instrs[idx]
-            for lbl in index_to_labels.get(idx, []):
+            instr = k.instrs[idx]
+            for lbl in fn.index_to_labels.get(idx, []):
                 b.label(lbl)
-                for ec in joins.get(lbl, []):
+                for ec in (joins.get(lbl, []) if is_main else []):
                     t = b.tmp_f32()
                     b.comment(f"exact {ec.op} at the join of its fast and slow paths")
                     b.emit(f"mov.b32 {t}, {saved[id(ec)]};")
                     r = b.tmp_f32()
                     b.emit(f"{ec.op} {r}, {t};")
                     b.write_b32(Reg(ec.join_reg), r)
-            if idx in fchk_save:
+            if is_main and idx in fchk_save:
                 # the division's operands, exactly as FCHK tests them
                 ec = fchk_save[idx]
                 vals = [o for o in instr.operands if not isinstance(o, Pred)]
                 for tmp, val in zip(div_operands[id(ec)], vals):
                     b.emit(f"mov.f32 {tmp}, {b.read_f32(val)};")
-            if idx in save_at:
+            if is_main and idx in save_at:
                 # x as the fast path's MUFU sees it, which may be in a different register from
                 # the one the slow-path call is given
                 ec = save_at[idx]
                 b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.mufu_src))};")
             if instr.op == "NOP":
                 continue
+            if (instr.op in ("MOV", "IMAD.MOV") and len(instr.operands) == 2
+                    and isinstance(instr.operands[1], sassir.Reloc)
+                    and isinstance(instr.operands[0], Reg)
+                    and (instr.pred is None or instr.pred.is_true)):
+                code_addr[instr.operands[0].num] = instr.operands[1]
+                continue
+            ops = instr.operands
+            plain = instr.pred is None or instr.pred.is_true
+            if (instr.op == "STL" and plain and not instr.mods and len(ops) == 2
+                    and isinstance(ops[1], Reg) and ops[1].num in code_addr
+                    and isinstance(ops[0], sassir.Mem) and ops[0].base is not None
+                    and ops[0].base.num == 1 and ops[0].ureg is None):
+                spilled[(sp_epoch, ops[0].offset)] = code_addr[ops[1].num]
+                continue
+            if (instr.op == "LDL" and plain and not instr.mods and len(ops) == 2
+                    and isinstance(ops[0], Reg) and isinstance(ops[1], sassir.Mem)
+                    and ops[1].base is not None and ops[1].base.num == 1 and ops[1].ureg is None
+                    and (sp_epoch, ops[1].offset) in spilled):
+                code_addr[ops[0].num] = spilled[(sp_epoch, ops[1].offset)]
+                continue
+            if (instr.op in ("MOV", "IMAD.MOV") and plain and len(ops) == 2
+                    and isinstance(ops[0], Reg) and isinstance(ops[1], Reg)
+                    and ops[1].num in code_addr and not ops[1].sel):
+                code_addr[ops[0].num] = code_addr[ops[1].num]
+                continue
+            if instr.op == "RET" and instr.mod("ABS") and b.return_check and len(b.return_check) == 3:
+                reg, _off, token = b.return_check
+                if (code_addr.get(reg) != token + ("lo",)
+                        or code_addr.get(reg + 1) != token + ("hi",)):
+                    raise LiftError(f"{instr}: R{reg} no longer holds the return address this "
+                                    "function was called with")
+            if code_addr:
+                read = [o.num for o in instr.operands[1:] if isinstance(o, Reg)]
+                if instr.op == "RET":
+                    read = []
+                hit = [r for r in read if r in code_addr]
+                if hit:
+                    raise LiftError(f"{instr} reads R{hit[0]}, which holds a code address "
+                                    f"({code_addr[hit[0]]}); only a call's return is modelled")
+                if instr.operands and isinstance(instr.operands[0], Reg):
+                    code_addr.pop(instr.operands[0].num, None)
+            if instr.operands and isinstance(instr.operands[0], Reg) and instr.operands[0].num == 1:
+                sp_epoch += 1   # the stack pointer moved: earlier spill slots are not addressable
+            if any(isinstance(o, sassir.Reloc) for o in instr.operands):
+                raise LiftError(f"{instr}: relocated operands are only modelled as a call's "
+                                "return address")
             if instr.op == "LEPC":
                 # LEPC Rn; CALL.REL.NOINC sub ... RET.ABS.NODEC Rn off: the subroutine returns
                 # to the LEPC's own address plus off. Inlining gives the call its own
                 # continuation, so the address itself is never needed, and is not modelled.
-                nxt = kernel.instrs[idx + 1] if idx + 1 < hi else None
+                nxt = k.instrs[idx + 1] if idx + 1 < hi else None
                 dst = instr.operands[0] if instr.operands else None
                 if (nxt is None or nxt.op != "CALL" or not isinstance(dst, Reg)
                         or (instr.pred is not None and not instr.pred.is_true)
                         or (nxt.pred is not None and not nxt.pred.is_true)):
                     raise LiftError(f"{instr}: LEPC other than as the return address of the "
                                     "call that follows it is not implemented")
-                ret_addr = kernel.instrs[idx + 2].addr if idx + 2 < len(kernel.instrs) else None
+                ret_addr = k.instrs[idx + 2].addr if idx + 2 < len(k.instrs) else None
                 lepc = (dst.num, None if ret_addr is None else ret_addr - instr.addr)
                 continue
             if instr.op == "CALL":
@@ -669,7 +827,26 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     raise LiftError(f"CALL without a target label: {instr}")
                 if instr.pred is not None and not instr.pred.is_true:
                     raise LiftError(f"predicated CALL is not implemented: {instr}")
-                if idx in exact_calls:
+                if target not in k.labels:
+                    # a function in another section: CALL.ABS.NOINC, with the return address
+                    # (the label of the next instruction) in a register pair as two relocations
+                    if not instr.mod("ABS"):
+                        raise LiftError(f"{instr}: only absolute calls reach other sections")
+                    after = fn.index_to_labels.get(idx + 1, [])
+                    ret_reg = next((r for r, rel in code_addr.items()
+                                    if isinstance(rel, sassir.Reloc) and rel.half == "lo"
+                                    and rel.symbol == k.name and rel.label in after
+                                    and code_addr.get(r + 1) == sassir.Reloc("hi", k.name, rel.label)),
+                                   None)
+                    if ret_reg is None:
+                        raise LiftError(f"{instr}: no register pair holds the address of the "
+                                        "instruction after the call")
+                    code_addr.pop(ret_reg)
+                    code_addr.pop(ret_reg + 1)
+                    inline(fns[target], 0, None, depth, (ret_reg, 0, None), target)
+                    res.translated += 1
+                    continue
+                if is_main and idx in exact_calls:
                     ec = exact_calls[idx]
                     if ec.mufu is not None:
                         b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.inputs[0]))};")
@@ -682,29 +859,14 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     b.notes.append(f"{ec.op}: ptxas slow path replaced by the exact PTX instruction")
                     res.translated += 1
                     continue
-                instance[0] += 1
-                sub_lo, sub_hi = subroutine_range(kernel.labels[target])
+                sub_lo, sub_hi = fn.subroutine_range(k.labels[target])
                 if lepc is not None:
-                    clobber = next((x for x in kernel.instrs[sub_lo:sub_hi]
-                                    if x.operands and isinstance(x.operands[0], Reg)
-                                    and x.operands[0].num in (lepc[0], lepc[0] + 1)
-                                    and x.op not in ("RET", "STG", "STS", "STL", "ST", "RED", "ATOM")),
-                                   None)
+                    clobber = clobbers(k.instrs[sub_lo:sub_hi], (lepc[0], lepc[0] + 1))
                     if clobber is not None:
                         raise LiftError(f"{target} overwrites R{lepc[0]}, the return address "
                                         f"its caller's LEPC put there ({clobber})")
-                saved_prefix, saved_return = b.label_prefix, b.return_label
-                saved_check = b.return_check
-                b.label_prefix = f"{saved_prefix}in{instance[0]}_"
-                cont = f"{b.label_prefix}ret"
-                b.return_label = cont
-                b.return_check = lepc
-                lepc = None
-                b.comment(f"inlined {target} (call site {instance[0]})")
-                emit_range(sub_lo, sub_hi, depth + 1)
-                b.body.append(cont + ":")
-                b.label_prefix, b.return_label = saved_prefix, saved_return
-                b.return_check = saved_check
+                ret, lepc = lepc, None
+                inline(fn, sub_lo, sub_hi, depth, ret, target)
                 res.translated += 1
                 continue
             before = len(b.body)
@@ -715,25 +877,17 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
 
     try:
         # the main body is everything that is not part of a subroutine
-        idx = 0
-        while idx < len(kernel.instrs):
-            if idx in skip:
-                idx += 1
-                continue
-            end = idx
-            while end < len(kernel.instrs) and end not in skip:
-                end += 1
-            emit_range(idx, end, 0)
-            idx = end
-        for lbl in index_to_labels.get(len(kernel.instrs), []):
+        for lo, hi in main.runs():
+            emit_range(main, lo, hi, 0)
+        for lbl in main.index_to_labels.get(len(kernel.instrs), []):
             b.label(lbl)
     except LiftError as e:
         res.error = str(e)
         res.notes = sorted(set(b.notes))
         return res
-    if subroutine_starts:
-        b.notes.append(f"{len(subroutine_starts)} local subroutine(s) inlined at "
-                       f"{instance[0]} call site(s)")
+    if subroutine_starts or callees:
+        b.notes.append(f"{len(subroutine_starts)} local subroutine(s) and {len(callees)} "
+                       f"function(s) from other sections inlined at {instance[0]} call site(s)")
 
     # Declarations are emitted last because the temporary counts are only known now.
     decls = []
@@ -754,7 +908,7 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     if b.local_symbol:
         # Aligned to 16 to match what NVIDIA's own PTX declares for __local_depot, so a
         # `.128` store lifted from STL.128 keeps the alignment ptxas assumed.
-        decls.append(f"\t.local .align 16 .b8 {b.local_symbol}[{local_bytes}];")
+        decls.append(f"\t.local .align 16 .b8 {b.local_symbol}[{b.local_bytes}];")
     for kind, count in sorted(b._counts.items()):
         if count:
             decls.append(f"\t.reg .{_reg_type(kind)} %{kind}<{count}>;")

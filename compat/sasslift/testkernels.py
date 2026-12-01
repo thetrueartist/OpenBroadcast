@@ -832,6 +832,370 @@ extern "C" __global__ void subword_param(Q q, const int *sel, int *out, int n) {
 ))
 
 
+def _calls_model(x):
+    m32 = 0xFFFFFFFF
+
+    def s32(v):
+        v &= m32
+        return v - (1 << 32) if v >> 31 else v
+
+    def mix(a, b):
+        return s32((s32(a ^ s32(b << 3)) * 7) + (b >> 2))
+
+    def scramble(v):
+        return ((v * 2654435761) & m32) ^ (mix(s32(v), 5) & m32)
+
+    out = []
+    for i, a in enumerate(int(v) for v in x):
+        j = 0
+        while j < (a & 3) + 1:   # the bound is re-read after every update, as in the C loop
+            a = mix(a, j)
+            j += 1
+        out.append(s32(scramble(a & m32) + i))
+    return {"out": np.array(out, dtype=np.int64).astype(np.int32)}
+
+
+spec(KernelSpec(
+    name="cross_section_calls",
+    source=r"""
+#ifndef NOINLINE
+#define NOINLINE __noinline__
+#endif
+NOINLINE __device__ int mix(int a, int b) { return (a ^ (b << 3)) * 7 + (b >> 2); }
+NOINLINE __device__ unsigned scramble(unsigned v) { return (v * 2654435761u) ^ (unsigned)mix((int)v, 5); }
+extern "C" __global__ void cross_section_calls(const int *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int acc = x[i];
+    for (int j = 0; j < (acc & 3) + 1; ++j)
+        acc = mix(acc, j);
+    out[i] = (int)scramble((unsigned)acc) + i;
+}
+""",
+    params=[Buf("x", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("CALL.ABS.NOINC", "RET.ABS.NODEC"),
+    oracle=lambda b, s, n: _calls_model(b["x"][:n]),
+    seed=47,
+    extra={"nvrtc_flags": ["-rdc=true", "-DNOINLINE=__noinline__"], "ptxas_flags": ["-c"],
+           "reference_nvrtc_flags": ["-DNOINLINE=__forceinline__"]},
+    notes="relocatable code: each function in its own section, called with CALL.ABS.NOINC and a "
+          "return address in R20:R21 written as two relocations, as TensorRT's linked "
+          "activations are; one callee calls the other",
+))
+
+
+# -- asynchronous copies and tensor cores ----------------------------------------------------
+
+def _async_inputs():
+    rng = np.random.default_rng(48)
+    return {"g": rng.integers(-2**31, 2**31 - 1, 32 * 4 * 4, dtype=np.int64).astype(np.int32),
+            "sel": rng.integers(0, 2**31 - 1, 32, dtype=np.int64).astype(np.int32),
+            "out": np.zeros(32 * 12, dtype=np.int32)}
+
+
+def _async_model(g, sel):
+    gb = g.view(np.uint8)
+    out = np.zeros((32, 48), dtype=np.uint8)
+    for t in range(32):
+        s = int(sel[t])
+        f16, f8, ignore = s % 17, (s >> 5) % 9, (s >> 9) & 1
+        out[t, 0:16] = gb[16 * t:16 * t + 16]                                   # full, .cg
+        out[t, 16:16 + f16] = gb[16 * (t + 32):16 * (t + 32) + f16]            # src-size
+        if not ignore:
+            out[t, 32:48] = gb[16 * (t + 64):16 * (t + 64) + 16]                # ignore-src
+    out8 = np.zeros((32, 8), dtype=np.uint8)
+    for t in range(32):
+        f8 = (int(sel[t]) >> 5) % 9
+        out8[t, :f8] = gb[8 * (t + 192):8 * (t + 192) + f8]                     # 8 bytes, src-size
+    return {"out": np.concatenate([out.reshape(32, 12, 4)[:, :, :].reshape(32, 48),
+                                   ], axis=1).view(np.int32).reshape(-1)[:32 * 12],
+            "out8": out8.view(np.int32).reshape(-1)}
+
+
+spec(KernelSpec(
+    name="async_copy",
+    source=r"""
+extern "C" __global__ void async_copy(const int4 *g, const int *sel, int *out, int *out8, int n) {
+    __shared__ __align__(16) int4 sm[3 * 32];
+    __shared__ __align__(8) int2 sm8[32];
+    int t = threadIdx.x, s = sel[t];
+    int f16 = s % 17, f8 = (s >> 5) % 9, ignore = (s >> 9) & 1;
+    unsigned d = (unsigned)__cvta_generic_to_shared(sm + t);
+    unsigned d8 = (unsigned)__cvta_generic_to_shared(sm8 + t);
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" :: "r"(d), "l"(g + t));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" :: "r"(d + 32 * 16), "l"(g + t + 32), "r"(f16));
+    asm volatile("{ .reg .pred p; setp.ne.s32 p, %2, 0; cp.async.cg.shared.global [%0], [%1], 16, p; }"
+                 :: "r"(d + 64 * 16), "l"(g + t + 64), "r"(ignore));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" :: "r"(d8), "l"((const char *)g + 8 * (t + 192)), "r"(f8));
+    asm volatile("cp.async.commit_group;");
+    asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+    for (int k = 0; k < 3; ++k) {
+        int4 v = sm[k * 32 + t];
+        out[12 * t + 4 * k + 0] = v.x; out[12 * t + 4 * k + 1] = v.y;
+        out[12 * t + 4 * k + 2] = v.z; out[12 * t + 4 * k + 3] = v.w;
+    }
+    int2 v8 = sm8[t];
+    out8[2 * t] = v8.x; out8[2 * t + 1] = v8.y;
+}
+""",
+    params=[Buf("g", I32), Buf("sel", I32), Buf("out", I32, out=True), Buf("out8", I32, out=True),
+            Scalar("n", I32, 32)],
+    n=32,
+    block=32,
+    exercises=("LDGSTS", "LDGSTS.ZFILL", "LDGDEPBAR", "DEPBAR"),
+    oracle=lambda b, s, n: _async_model(b["g"], b["sel"]),
+    seed=48,
+    extra={"warp": True, "inputs": {**_async_inputs(), "out8": np.zeros(64, dtype=np.int32)}},
+    notes="cp.async of 16 and 8 bytes: whole, with src-size 0-16 per thread (ptxas: LDGSTS.ZFILL "
+          "with an advanced source address) and with ignore-src (a source-valid predicate)",
+))
+
+
+def _tc_inputs():
+    rng = np.random.default_rng(49)
+    small = lambda n: rng.integers(-3, 4, n).astype(np.float16)     # noqa: E731  exact sums
+    a, b, c = small(16 * 16), small(16 * 8), small(16 * 8)
+    return {"a": a, "b": b, "bt": b.reshape(16, 8).T.copy().reshape(-1), "c": c,
+            "a8": rng.integers(-128, 128, 16 * 32).astype(np.int8).view(np.int32),
+            "bt8": rng.integers(-128, 128, 8 * 32).astype(np.int8).view(np.int32),
+            "c32": rng.integers(-100000, 100000, 16 * 8).astype(np.int32),
+            "d32": np.zeros(128, np.float32), "d16": np.zeros(128, np.float16),
+            "ds": np.zeros(128, np.int32), "x1": np.zeros(32, np.int32)}
+
+
+def _tc_model(bufs):
+    a = bufs["a"].astype(np.float64).reshape(16, 16)
+    b = bufs["b"].astype(np.float64).reshape(16, 8)
+    c = bufs["c"].astype(np.float64).reshape(16, 8)
+    a8 = bufs["a8"].view(np.int8).astype(np.int64).reshape(16, 32)
+    b8 = bufs["bt8"].view(np.int8).astype(np.int64).reshape(8, 32).T
+    c32 = bufs["c32"].astype(np.int64).reshape(16, 8)
+    # ldmatrix .x1 of the 8x8 block of a at rows 8-15, cols 8-15: lane t holds row t/4,
+    # columns 2(t%4) and 2(t%4)+1 as two halves of one register (PTX ISA, ldmatrix)
+    blk = bufs["a"].reshape(16, 16)[8:16, 8:16].view(np.uint16).astype(np.int64)
+    x1 = np.array([blk[t // 4, 2 * (t % 4)] | blk[t // 4, 2 * (t % 4) + 1] << 16 for t in range(32)])
+    return {"d32": (a @ b + c).astype(np.float32).reshape(-1),
+            "d16": (a @ b + c).astype(np.float16).reshape(-1),
+            "ds": ((a8 @ b8 + c32) & 0xFFFFFFFF).astype(np.uint32).view(np.int32).reshape(-1),
+            "x1": x1.astype(np.uint32).view(np.int32)}
+
+
+spec(KernelSpec(
+    name="tensor_cores",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void tensor_cores(const __half *a, const __half *b, const __half *bt,
+        const __half *c, const int *a8, const int *bt8, const int *c32,
+        float *d32, __half *d16, int *ds, int *x1, int n) {
+    __shared__ __align__(16) __half sa[16 * 16], sb[16 * 8], sbt[8 * 16], sc[16 * 8];
+    int t = threadIdx.x, g = t >> 2, q = t & 3;
+    for (int k = t; k < 256; k += 32) sa[k] = a[k];
+    for (int k = t; k < 128; k += 32) { sb[k] = b[k]; sbt[k] = bt[k]; sc[k] = c[k]; }
+    __syncthreads();
+    unsigned a0, a1, a2, a3, b0, b1, t0, t1, c0, c1, e0;
+    // A: lanes 0-15 address rows 0-15 at column 0, lanes 16-31 the same rows at column 8
+    unsigned pa = (unsigned)__cvta_generic_to_shared(sa + (t % 16) * 16 + (t / 16) * 8);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(pa));
+    // B as column-major (its transpose stored row-major): .x2 without .trans
+    unsigned pbt = (unsigned)__cvta_generic_to_shared(sbt + (t % 8) * 16 + ((t / 8) % 2) * 8);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(pbt));
+    // B row-major: .x2 .trans gives the same fragment
+    unsigned pb = (unsigned)__cvta_generic_to_shared(sb + (t % 16) * 8);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(t0), "=r"(t1) : "r"(pb));
+    unsigned pc = (unsigned)__cvta_generic_to_shared(sc + (t % 16) * 8);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(c0), "=r"(c1) : "r"(pc));
+    unsigned px = (unsigned)__cvta_generic_to_shared(sa + (8 + t % 8) * 16 + 8);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];" : "=r"(e0) : "r"(px));
+    x1[t] = e0;
+    // f32 accumulators: C from the f16 tile
+    float f[4];
+    for (int i = 0; i < 4; ++i) f[i] = __half2float(c[(g + (i >= 2) * 8) * 8 + q * 2 + (i & 1)]);
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    for (int i = 0; i < 4; ++i) d32[(g + (i >= 2) * 8) * 8 + q * 2 + (i & 1)] = f[i];
+    // f16 accumulators, B through the transposing load
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                 : "+r"(c0), "+r"(c1) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(t0), "r"(t1));
+    ((unsigned *)d16)[(g * 8 + q * 2) / 2] = c0;
+    ((unsigned *)d16)[((g + 8) * 8 + q * 2) / 2] = c1;
+    // int8: fragments read straight from global memory
+    int i0 = c32[g * 8 + q * 2], i1 = c32[g * 8 + q * 2 + 1];
+    int i2 = c32[(g + 8) * 8 + q * 2], i3 = c32[(g + 8) * 8 + q * 2 + 1];
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(i0), "+r"(i1), "+r"(i2), "+r"(i3)
+                 : "r"(a8[g * 8 + q]), "r"(a8[(g + 8) * 8 + q]), "r"(a8[g * 8 + 4 + q]), "r"(a8[(g + 8) * 8 + 4 + q]),
+                   "r"(bt8[g * 8 + q]), "r"(bt8[g * 8 + 4 + q]));
+    ds[g * 8 + q * 2] = i0; ds[g * 8 + q * 2 + 1] = i1;
+    ds[(g + 8) * 8 + q * 2] = i2; ds[(g + 8) * 8 + q * 2 + 1] = i3;
+}
+""",
+    params=[Buf("a", F16), Buf("b", F16), Buf("bt", F16), Buf("c", F16), Buf("a8", I32),
+            Buf("bt8", I32), Buf("c32", I32), Buf("d32", F32, out=True), Buf("d16", F16, out=True),
+            Buf("ds", I32, out=True), Buf("x1", I32, out=True), Scalar("n", I32, 32)],
+    n=32,
+    block=32,
+    exercises=("LDSM.16.M88.4", "LDSM.16.M88.2", "LDSM.16.MT88.2", "LDSM.16.M88",
+               "HMMA.16816.F32", "HMMA.16816.F16", "IMMA.16832.S8.S8"),
+    oracle=lambda b, s, n: _tc_model(b),
+    seed=49,
+    extra={"warp": True, "inputs": _tc_inputs()},
+    notes="one warp: ldmatrix x1/x2/x4/.trans and mma m16n8k16 (f16 into f32 and f16) and "
+          "m16n8k32 (s8 into s32); f16 inputs are small integers so every sum is exact",
+))
+
+
+def _f2i_inputs():
+    rng = np.random.default_rng(50)
+    x = (rng.uniform(-300, 300, 256)).astype(np.float32)
+    x[:64] = np.floor(x[:64]) + np.float32(0.5)                       # exact ties
+    special = [np.nan, np.inf, -np.inf, 3e9, -3e9, 1e-40, -1e-40, 2.5, -2.5, 0.5, -0.5, 1.5,
+               127.5, 128.0, -128.5, -129.0, 255.5, 256.0, -0.0, 4.4e9, 2147483520.0, -2147483904.0]
+    x[64:64 + len(special)] = np.array(special, dtype=np.float32)
+    return {"x": x, "out": np.zeros(256 * 10, np.int32)}
+
+
+def _f2i_model(x):
+    x = x.astype(np.float32)
+    ftz = np.where(np.abs(x) < np.float32(1.17549435e-38), np.float32(0), x)
+
+    def conv(v, fn, lo, hi):
+        with np.errstate(invalid="ignore"):
+            r = fn(v.astype(np.float64))
+        r = np.where(np.isnan(r), 0, np.clip(np.nan_to_num(r, posinf=hi, neginf=lo), lo, hi))
+        return r.astype(np.int64)
+    I32 = (-2**31, 2**31 - 1)
+    rni, rzi = conv(x, np.rint, *I32), conv(x, np.trunc, *I32)
+    rmi, rpi = conv(x, np.floor, *I32), conv(x, np.ceil, *I32)
+    rpi_ftz = conv(ftz, np.ceil, *I32)
+    u32 = conv(x, np.trunc, 0, 2**32 - 1)
+    s8 = conv(x, np.rint, -128, 127)
+    s8z = conv(ftz, np.trunc, -128, 127)
+    nxt = np.roll(x, -1)
+    a2, b2 = rni, conv(nxt, np.rint, *I32)
+    sat8 = lambda v: np.clip(v, -128, 127) & 0xFF                     # noqa: E731
+    satu8 = lambda v: np.clip(v, 0, 255) & 0xFF                       # noqa: E731
+    pack = ((u32 & 0xFFFF) << 16) | (sat8(a2) << 8) | sat8(b2)
+    pack_u = (satu8(rzi) << 8) | satu8(rpi)
+    cols = [rni, rzi, rmi, rpi, rpi_ftz, u32, s8, s8z, pack, pack_u]
+    out = np.stack([c & 0xFFFFFFFF for c in cols], axis=1).astype(np.uint32).view(np.int32)
+    return {"out": out.reshape(-1)}
+
+
+spec(KernelSpec(
+    name="float_to_int",
+    source=r"""
+extern "C" __global__ void float_to_int(const float *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float f = x[i], g = x[(i + 1) % n];
+    int r[10];
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(r[0]) : "f"(f));
+    asm("cvt.rzi.s32.f32 %0, %1;" : "=r"(r[1]) : "f"(f));
+    asm("cvt.rmi.s32.f32 %0, %1;" : "=r"(r[2]) : "f"(f));
+    asm("cvt.rpi.s32.f32 %0, %1;" : "=r"(r[3]) : "f"(f));
+    asm("cvt.rpi.ftz.s32.f32 %0, %1;" : "=r"(r[4]) : "f"(f));
+    asm("cvt.rzi.u32.f32 %0, %1;" : "=r"(r[5]) : "f"(f));
+    short h0, h1;
+    asm("cvt.rni.sat.s8.f32 %0, %1;" : "=h"(h0) : "f"(f));
+    asm("cvt.rzi.ftz.sat.s8.f32 %0, %1;" : "=h"(h1) : "f"(f));
+    r[6] = (signed char)h0;
+    r[7] = (signed char)h1;
+    int b2;
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(b2) : "f"(g));
+    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %3;" : "=r"(r[8]) : "r"(r[0]), "r"(b2), "r"(r[5]));
+    asm("cvt.pack.sat.u8.s32.b32 %0, %1, %2, 0;" : "=r"(r[9]) : "r"(r[1]), "r"(r[3]));
+    for (int k = 0; k < 10; ++k) out[10 * i + k] = r[k];
+}
+""",
+    params=[Buf("x", F32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("F2I", "F2I.TRUNC", "F2I.FLOOR", "F2I.CEIL", "F2I.S8", "F2IP.S8.F32", "I2IP.U8.S32.SAT"),
+    oracle=lambda b, s, n: _f2i_model(b["x"]),
+    seed=50,
+    extra={"inputs": _f2i_inputs()},
+    notes="float to integer in all four rounding modes, with ties, infinities, NaN, values out "
+          "of range and subnormals (with and without ftz), to s32, u32 and saturated s8, and "
+          "the packed conversions F2IP and I2IP",
+))
+
+
+spec(KernelSpec(
+    name="memory_order",
+    source=r"""
+extern "C" __global__ void memory_order(int *flag, const int *x, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int a, c, d;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(a) : "l"(x + i));
+    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(c) : "l"(x + (i ^ 1)));
+    asm volatile("fence.acq_rel.gpu;");
+    asm volatile("prefetch.global.L1 [%0];" :: "l"(x + ((i + 64) % n)));
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(d) : "l"(x + ((i + 3) % n)));
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(flag + i), "r"(a ^ d));
+    asm volatile("fence.sc.gpu;");
+    out[i] = a * 3 + c - d;
+}
+""",
+    params=[Buf("flag", I32, out=True), Buf("x", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("LDG.STRONG.GPU", "LDG.STRONG.SYS", "CCTL.IVALL", "CCTL.E.PF1", "MEMBAR", "ERRBAR"),
+    oracle=lambda b, s, n: {
+        "out": (b["x"].astype(np.int64)[:n] * 3 + b["x"][np.arange(n) ^ 1]
+                - b["x"][(np.arange(n) + 3) % n]).astype(np.int32),
+        "flag": (b["x"][:n] ^ b["x"][(np.arange(n) + 3) % n]).astype(np.int32)},
+    seed=51,
+    notes="acquire, volatile and relaxed loads, a relaxed store, fences and an L1 prefetch: "
+          "LDG/STG .STRONG.GPU/.SYS, CCTL.IVALL, CCTL.E.PF1, MEMBAR, ERRBAR",
+))
+
+
+def _nan_minmax_inputs():
+    rng = np.random.default_rng(52)
+    a = rng.uniform(-50, 50, 256).astype(np.float32)
+    b = rng.uniform(-50, 50, 256).astype(np.float32)
+    a[::7] = np.nan
+    b[3::11] = np.nan
+    a[5::13] = np.float32(3e-39)        # subnormal: flushed by the .ftz form
+    return {"a": a, "b": b, "out": np.zeros(256 * 3, np.float32)}
+
+
+def _nan_minmax_model(a, b):
+    with np.errstate(invalid="ignore"):
+        either = np.isnan(a) | np.isnan(b)
+        mn = np.where(either, np.nan, np.fmin(a, b)).astype(np.float32)
+        mx = np.where(either, np.nan, np.fmax(a, b)).astype(np.float32)
+        fa = np.where(np.abs(a) < np.float32(1.17549435e-38), np.copysign(np.float32(0), a), a)
+        mnf = np.where(either, np.nan, np.fmin(fa, b)).astype(np.float32)
+    return {"out": np.stack([mn, mx, mnf], axis=1).reshape(-1)}
+
+
+spec(KernelSpec(
+    name="nan_minmax",
+    source=r"""
+extern "C" __global__ void nan_minmax(const float *a, const float *b, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = a[i], y = b[i], r0, r1, r2;
+    asm("min.NaN.f32 %0, %1, %2;" : "=f"(r0) : "f"(x), "f"(y));
+    asm("max.NaN.f32 %0, %1, %2;" : "=f"(r1) : "f"(x), "f"(y));
+    asm("min.ftz.NaN.f32 %0, %1, %2;" : "=f"(r2) : "f"(x), "f"(y));
+    out[3 * i] = r0; out[3 * i + 1] = r1; out[3 * i + 2] = r2;
+}
+""",
+    params=[Buf("a", F32), Buf("b", F32), Buf("out", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("FMNMX.NAN", "FMNMX.FTZ.NAN"),
+    oracle=lambda b, s, n: _nan_minmax_model(b["a"], b["b"]),
+    seed=52,
+    extra={"inputs": _nan_minmax_inputs()},
+    notes="NaN-propagating min/max (TensorRT's int8 epilogues clamp with FMNMX.NAN)",
+))
+
+
 def _dp_model(a, b, signed_a, signed_b, acc):
     bytes_a = a.view(np.uint8).reshape(-1, 4).astype(np.int64)
     bytes_b = b.view(np.uint8).reshape(-1, 4).astype(np.int64)

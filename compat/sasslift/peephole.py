@@ -194,7 +194,7 @@ def main() -> int:
     import sassir
     import testkernels
     import validate
-    from toolchain import Toolchain, kernel_params, shared_size
+    from toolchain import Toolchain, frame_size, kernel_params, shared_size
     tc = Toolchain(fetch_missing=False)
 
     rows = []
@@ -205,7 +205,9 @@ def main() -> int:
             continue
         t0 = time.perf_counter()
         res = lift.lift_kernel(kern, kernel_params(cubin).get(spec.name), "sm_86",
-                               shared_size(cubin, spec.name))
+                               shared_size(cubin, spec.name), frame_size(cubin, spec.name),
+                               fns := validate.functions_of(sass, spec.name),
+                               validate.frames_of(cubin, fns))
         lift_ms = 1000 * (time.perf_counter() - t0)
         if not res.ok:
             continue

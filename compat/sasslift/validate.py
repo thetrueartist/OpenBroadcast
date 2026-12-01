@@ -151,8 +151,25 @@ def _build(tc: Toolchain, spec, arch: str, contract: bool):
     must be off, otherwise a correct lift still disagrees with NVIDIA's PTX in the last bits.
     """
     ptx = tc.compile_cu(spec.source, arch, spec.extra.get("nvrtc_flags"))   # e.g. -ftz=true
-    cubin = tc.assemble(ptx, arch, opt=None if contract else "--fmad=false")
+    opts = list(spec.extra.get("ptxas_flags", [])) + ([] if contract else ["--fmad=false"])
+    cubin = tc.assemble(ptx, arch, opt=opts or None)
+    # A spec can build its reference PTX from the same source with other flags: calls between
+    # functions are lifted from relocatable code (-rdc, ptxas -c), while the interpreter, which
+    # has no calls, runs the reference with those functions inlined (-DNOINLINE=).
+    ref_flags = spec.extra.get("reference_nvrtc_flags")
+    if ref_flags is not None:
+        ptx = tc.compile_cu(spec.source, arch, ref_flags)
     return ptx, tc.disassemble(cubin), cubin
+
+
+def functions_of(sass: str, kernel: str) -> dict:
+    """The image's other functions (their own .text sections), which the kernel may call."""
+    return {k.name: k for k in sassir.parse_sass(sass) if k.name != kernel}
+
+
+def frames_of(cubin: bytes, functions: dict) -> dict:
+    """Each function's stack frame size from the image's own metadata."""
+    return {name: frame_size(cubin, name) for name in functions}
 
 
 def _normalise_opcodes(kernel) -> dict[str, int]:
@@ -220,7 +237,9 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
     rec["sass_instructions"] = len(target.instrs)
     rec["opcodes"] = sorted(target.opcode_histogram())
     result = lift.lift_kernel(target, kernel_params(cubin).get(spec.name), arch,
-                              shared_size(cubin, spec.name), frame_size(cubin, spec.name))
+                              shared_size(cubin, spec.name), frame_size(cubin, spec.name),
+                              others := {k.name: k for k in kernels if k.name != spec.name},
+                              frames_of(cubin, others))
     rec["notes"] = result.notes
     if not result.ok:
         rec["status"] = "refused"
@@ -304,7 +323,8 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
         kc = next((k for k in sassir.parse_sass(sass_c) if k.name == spec.name), None)
         rc = lift.lift_kernel(kc, kernel_params(cubin_c).get(spec.name), arch,
                               shared_size(cubin_c, spec.name),
-                              frame_size(cubin_c, spec.name))
+                              frame_size(cubin_c, spec.name),
+                              others_c := functions_of(sass_c, spec.name), frames_of(cubin_c, others_c))
         if not rc.ok:
             rec["status"] = "refused_with_contraction"
             rec["detail"] = rc.error

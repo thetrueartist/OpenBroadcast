@@ -108,9 +108,10 @@ class ConstIdx:
     bank: int
     reg: int
     offset: int
+    uniform: bool = False   # c[0x0][URn+off]
 
     def __str__(self) -> str:
-        return f"c[{self.bank:#x}][R{self.reg}+{self.offset:#x}]"
+        return f"c[{self.bank:#x}][{'U' if self.uniform else ''}R{self.reg}+{self.offset:#x}]"
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,28 @@ class Label:
 
 
 @dataclass(frozen=True)
+class Reloc:
+    """`32@lo((sym + .L_x_N@srel))`: the low or high half of a code address that the loader
+    fills in. Kernels put the return address of a call to another function there."""
+    half: str          # "lo" or "hi"
+    symbol: str
+    label: str = ""    # a label inside `symbol`'s section, or "" for the symbol itself
+
+    def __str__(self) -> str:
+        target = f"{self.symbol} + {self.label}@srel" if self.label else self.symbol
+        return f"32@{self.half}(({target}))"
+
+
+@dataclass(frozen=True)
+class Scoreboard:
+    """SBn: a dependency scoreboard, waited on by DEPBAR (n is 0-5)."""
+    num: int
+
+    def __str__(self) -> str:
+        return f"SB{self.num}"
+
+
+@dataclass(frozen=True)
 class PredFile:
     """The whole predicate register file, named `PR` by P2R and R2P."""
 
@@ -182,7 +205,8 @@ class Barrier:
         return f"B{self.num}"
 
 
-Operand = Reg | UReg | Pred | Const | ConstIdx | Imm | HalfPair | SReg | Mem | Label | Barrier | PredFile
+Operand = (Reg | UReg | Pred | Const | ConstIdx | Imm | HalfPair | SReg | Mem | Label | Barrier
+           | PredFile | Reloc | Scoreboard)
 
 
 @dataclass
@@ -231,10 +255,12 @@ _REGCOUNT = re.compile(r'SHI_REGISTERS=(\d+)')
 # Sub-word selectors (half-word and byte) plus the address-scaling modifiers ptxas uses for
 # indexed shared-memory access, where R9.X4 means the register is scaled by 4 to form the address.
 _SEL = (r"H0_H0|H1_H1|H0_H1|H1_H0|H0|H1|B0_B0|B1_B1|B2_B2|B3_B3|B0|B1|B2|B3"
-        r"|X4|X8|X16|X32|X64")
+        r"|X4|X8|X16|X32|X64|ROW|COL")
 _REG = re.compile(r"^(-)?(\|)?(~)?(R\d+|RZ)(?:\.(64|128))?(?:\.(" + _SEL + r"))?(\|)?$")
 _UREG = re.compile(r"^(-)?(~)?(UR\d+|URZ)(?:\.(64|128))?$")
-_CONSTIDX = re.compile(r"^c\[(0x[0-9a-f]+)\]\[R(\d+)(?:\+(-?0x[0-9a-f]+))?\]$")
+_CONSTIDX = re.compile(r"^c\[(0x[0-9a-f]+)\]\[(U?)R(\d+)(?:\+(-?0x[0-9a-f]+))?\]$")
+_RELOC = re.compile(r"^32@(lo|hi)\(\(\s*([^\s()+]+)(?:\s*\+\s*([.$\w]+)@srel)?\s*\)\)$")
+_SCOREBOARD = re.compile(r"^SB([0-5])$")
 _PRED = re.compile(r"^(!)?(UP\d|UPT|P\d|PT)$")
 _CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\](\|)?$")
 _HEXIMM = re.compile(r"^(-?)(0x[0-9a-f]+)$")
@@ -305,7 +331,14 @@ def parse_operand(tok: str) -> Operand:
         return Pred(num, neg == "!", uniform)
     m = _CONSTIDX.match(tok)
     if m:
-        return ConstIdx(int(m.group(1), 16), int(m.group(2)), int(m.group(3) or "0", 16))
+        return ConstIdx(int(m.group(1), 16), int(m.group(3)), int(m.group(4) or "0", 16),
+                        m.group(2) == "U")
+    m = _RELOC.match(tok)
+    if m:
+        return Reloc(m.group(1), m.group(2), m.group(3) or "")
+    m = _SCOREBOARD.match(tok)
+    if m:
+        return Scoreboard(int(m.group(1)))
     m = _CONST.match(tok)
     if m:
         neg, abs1, bank, off, abs2 = m.groups()

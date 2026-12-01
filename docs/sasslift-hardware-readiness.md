@@ -70,9 +70,9 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 
 | claim | evidence |
 |---|---|
-| Lifted PTX computes what the SASS computes | 40 of 40 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| Lifted PTX computes what the SASS computes | 46 of 46 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
 | Holds on unusual inputs | About 12,800 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 1,000 found no mismatches. |
-| ZLUDA accepts the lifted PTX | 70 of 70 compile to gfx1201 with this repository's patch. Upstream ZLUDA compiled 53 of the earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
+| ZLUDA accepts the lifted PTX | 76 of 76 compile to gfx1201 with this repository's patch. Upstream ZLUDA compiled 53 of the earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
 | Unsupported input is rejected | Unknown opcodes and modifiers are rejected by name; 11 kinds of malformed input are tested. |
@@ -100,6 +100,17 @@ same way cannot show up as a mismatch; the NumPy models caught them.
 * `ld.param.v2`/`.v4` read only the first element (nvcc uses `ld.param.v2.u8` for byte structs).
 * Vector loads of `s8`/`s16` did not sign-extend each element.
 * `ld.global.L2::128B` was read as a label followed by an instruction.
+* An inline-asm scope written on one line, `{ .reg .pred p; setp ...; cp.async ...; }`, was parsed
+  as a single declaration and everything after it silently dropped.
+* `activemask` in lockstep mode did not write its destination.
+* Converting an infinity to an integer raised instead of saturating.
+
+The same kernels found two defects in the lifter. `F2I` with no rounding modifier was lifted with
+truncation, but it rounds to nearest (ptxas emits `F2I.NTZ` for `cvt.rni`, `F2I.TRUNC.NTZ` for
+`cvt.rzi`); the two kernels that had exercised it converted integral values, where the modes
+agree. And `.STRONG.GPU`/`.STRONG.SYS` loads and stores (`ld.relaxed`, the load of `ld.acquire`,
+volatile accesses) were lifted as weak accesses, which on AMD may be served from a cache that other
+blocks' writes do not reach; they are now `ld/st.relaxed.<scope>`, and `CCTL.IVALL` a GPU fence.
 
 ### Signed integers
 

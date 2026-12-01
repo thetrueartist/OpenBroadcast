@@ -124,6 +124,14 @@ def _int_to_f32_bits(x: int, rounding: str) -> int:
     return _f32_bits(nearest)
 
 
+def _f16_bits_of(x: float) -> int:
+    """A double rounded to binary16 (to nearest even), overflowing to infinity."""
+    try:
+        return int.from_bytes(struct.pack("<e", x), "little")
+    except OverflowError:
+        return 0x7C00 if x > 0 else 0xFC00
+
+
 def _flush_subnormal(x: float) -> float:
     """.ftz: a binary32 subnormal becomes a zero of the same sign."""
     return math.copysign(0.0, x) if x != 0 and abs(x) < 1.1754943508222875e-38 else x
@@ -314,12 +322,16 @@ def parse_ptx(text: str, entry: str | None = None) -> Program:
 
 
 def _statements(line: str) -> list[str]:
-    """Split a line into `;`-terminated statements, ignoring `;` inside braces or brackets."""
+    """Split a line into `;`-terminated statements, ignoring `;` inside brackets.
+
+    Braces do not count: a vector operand `{%r1, %r2}` never contains `;`, while an inline-asm
+    scope written on one line, `{ .reg .pred p; setp...; cp.async...; }`, is several statements.
+    Counting braces once merged such a scope into one statement and dropped all but its first."""
     out, depth, cur = [], 0, ""
     for ch in line:
-        if ch in "{[(":
+        if ch in "[(":
             depth += 1
-        elif ch in "}])":
+        elif ch in "])":
             depth -= 1
         if ch == ";" and depth == 0:
             out.append(cur)
@@ -559,6 +571,25 @@ class Interpreter:
             return None
         if op == "trap":
             raise InterpError("trap: the kernel aborted")
+        if op in ("prefetch", "prefetchu"):
+            return pc + 1  # a cache hint
+        if op == "cp" and "async" in mods:
+            if any(m in mods for m in ("commit_group", "wait_group", "wait_all")):
+                return pc + 1  # copies complete immediately here, so there is nothing to wait for
+            size = int(a[2], 0)
+            data = b""
+            extra = a[3].strip() if len(a) > 3 else None
+            if extra is not None and extra.lstrip("!") in self.preds:
+                ignore = self.preds[extra.lstrip("!")] != extra.startswith("!")   # ignore-src
+                valid = 0 if ignore else size
+            elif extra is not None:
+                valid = min(self.read(extra, 32), size)                         # src-size
+            else:
+                valid = size
+            if valid:
+                data = self.load(a[1], valid)
+            self.store(a[0], data + bytes(size - valid))
+            return pc + 1
 
         if op == "ld":
             nvec = next((int(m[1:]) for m in mods if re.match(r"^v[24]$", m)), 1)
@@ -655,6 +686,22 @@ class Interpreter:
             self.write(a[0], self.read(a[1] if p else a[2], w), w)
             return pc + 1
 
+        if op == "cvt" and "pack" in mods:
+            # cvt.pack.sat.{s8,u8,s4,u4,s2,u2}.s32.b32 d, a, b, c and cvt.pack.sat.{s16,u16}.s32
+            # d, a, b: the PTX ISA's pseudo-code, step by step
+            kind = next(m for m in mods if m in ("s16", "u16", "s8", "u8", "s4", "u4", "s2", "u2"))
+            size = int(kind[1:])
+            lo, hi = ((-(1 << (size - 1)), (1 << (size - 1)) - 1) if kind[0] == "s"
+                      else (0, (1 << size) - 1))
+            ta = max(lo, min(hi, _signed(self.read(a[1], 32), 32))) & ((1 << size) - 1)
+            tb = max(lo, min(hi, _signed(self.read(a[2], 32), 32))) & ((1 << size) - 1)
+            td = tb | ta << size
+            if size == 16:
+                d = td
+            else:
+                d = (td | (self.read(a[3], 32) << (2 * size))) & MASK[32]
+            self.write(a[0], d, 32)
+            return pc + 1
         if op == "cvt":
             return self._cvt(i, pc, mods)
 
@@ -839,6 +886,8 @@ class Interpreter:
                 v = xs[0] * xs[1]
             elif op == "fma":
                 v = xs[0] * xs[1] + xs[2]
+            elif op in ("min", "max") and "NaN" in i.mods and any(map(math.isnan, xs)):
+                v = math.nan        # min/max.NaN return a canonical NaN if either input is NaN
             elif op == "min":
                 v = _fmin(xs[0], xs[1])
             elif op == "max":
@@ -918,6 +967,8 @@ class Interpreter:
                 v = fma(xs[0], xs[1], xs[2])
             elif op == "div":
                 v = _fdiv(xs[0], xs[1])
+            elif op in ("min", "max") and "NaN" in mods and any(map(math.isnan, xs)):
+                v = math.nan        # min/max.NaN return a canonical NaN if either input is NaN
             elif op == "min":
                 v = _fmin(xs[0], xs[1])
             elif op == "max":
@@ -1165,8 +1216,12 @@ class Interpreter:
             return pc + 1
         if self._is_float(src_t):  # float -> integer
             x = self._rdf(a[1], src_t)
+            if "ftz" in mods and src_t == "f32":
+                x = _flush_subnormal(x)
             if math.isnan(x):
                 v = 0
+            elif math.isinf(x):
+                v = 1 << 70 if x > 0 else -(1 << 70)   # saturates below
             else:
                 f = {"rzi": math.trunc, "rmi": math.floor, "rpi": math.ceil}.get(rounding)
                 if f is None:
@@ -1305,6 +1360,137 @@ class Group:
                     r = {"and": r & v, "or": r | v, "xor": r ^ v}[kind]
             lane.regs[insn.args[0]] = r & MASK[32]
 
+    # -- tensor-core collectives. Layouts are the PTX ISA's fragment formulas (sections
+    # "Matrix Fragments for mma.m16n8k16 with floating point type", "... for mma.m16n8k32" and
+    # "ldmatrix"), with groupID = laneid >> 2 and threadID_in_group = laneid % 4.
+
+    def _whole_warps(self, insn: Insn, active: list[bool]):
+        if self.width % self.WARP:
+            raise InterpError(f"{insn.op} needs whole warps; the block has {self.width} threads")
+        for w in range(0, self.width, self.WARP):
+            lanes = range(w, w + self.WARP)
+            if not any(active[i] for i in lanes):
+                continue
+            if not all(active[i] for i in lanes):
+                raise InterpError(f"{insn.op} with part of a warp inactive is undefined")
+            yield w
+
+    def _ldmatrix(self, insn: Insn, active: list[bool]) -> None:
+        mods = insn.mods
+        if "m8n8" not in mods or "b16" not in mods:
+            raise InterpError(f"ldmatrix form not modelled: {insn.raw}")
+        num = next(int(m[1:]) for m in mods if m in ("x1", "x2", "x4"))
+        trans = "trans" in mods
+        dsts = [d.strip() for d in _split_args(insn.args[0].strip().strip("{}"))]
+        for w in self._whole_warps(insn, active):
+            # threads 8m..8m+7 give the row addresses of matrix m
+            rows = [self.lanes[w + j]._addr(insn.args[1])[0] for j in range(8 * num)]
+            mem = self.lanes[w].mem
+
+            def h(addr: int) -> int:
+                return int.from_bytes(mem.read(addr, 2), "little")
+            for t in range(self.WARP):
+                g, q = t >> 2, t % 4
+                for m in range(num):
+                    if trans:   # element (row, col) of the transposed matrix is M[col][row]
+                        lo = h(rows[8 * m + 2 * q] + 2 * g)
+                        hi = h(rows[8 * m + 2 * q + 1] + 2 * g)
+                    else:       # four threads per row, two consecutive elements each
+                        lo = h(rows[8 * m + g] + 4 * q)
+                        hi = h(rows[8 * m + g] + 4 * q + 2)
+                    self.lanes[w + t].write(dsts[m], lo | hi << 16, 32)
+
+    def _mma(self, insn: Insn, active: list[bool]) -> None:
+        mods = insn.mods
+        types = [m for m in mods if m in ("f16", "f32", "bf16", "s8", "u8", "s32")]
+        shape = next((m for m in mods if m.startswith("m") and "n" in m and "k" in m), "")
+        if "row" not in mods or "col" not in mods or len(types) != 4:
+            raise InterpError(f"mma form not modelled: {insn.raw}")
+        dt, at, bt, ct = types
+        sat = "satfinite" in mods
+        vec = [[x.strip() for x in _split_args(arg.strip().strip("{}"))] for arg in insn.args[:4]]
+        if shape == "m16n8k16" and at in ("f16", "bf16"):
+            K = 16
+
+            def a_pos(i, g, q):
+                return (g if i < 2 or 4 <= i < 6 else g + 8), q * 2 + (i & 1) + (8 if i >= 4 else 0)
+
+            def b_pos(i, g, q):
+                return q * 2 + (i & 1) + (8 if i >= 2 else 0), g
+            per_reg = 2
+        elif shape == "m16n8k32" and at in ("s8", "u8"):
+            K = 32
+
+            def a_pos(i, g, q):
+                return (g if i < 4 or 8 <= i < 12 else g + 8), q * 4 + (i & 3) + (16 if i >= 8 else 0)
+
+            def b_pos(i, g, q):
+                return q * 4 + (i & 3) + (16 if i >= 4 else 0), g
+            per_reg = 4
+        else:
+            raise InterpError(f"mma shape/type not modelled: {insn.raw}")
+
+        def unpack(word: int, ty: str) -> list:
+            if ty == "f16":
+                return [struct.unpack("<e", (word >> s & 0xFFFF).to_bytes(2, "little"))[0] for s in (0, 16)]
+            if ty == "bf16":
+                return [_bits_f32((word >> s & 0xFFFF) << 16) for s in (0, 16)]
+            if ty in ("s8", "u8"):
+                bs = [(word >> (8 * j)) & 0xFF for j in range(4)]
+                return [v - 256 if ty == "s8" and v > 127 else v for v in bs]
+            raise InterpError(f"mma element type {ty}")
+
+        def c_elems(lane, names: list[str], ty: str) -> list:
+            if ty == "f16":
+                return [e for n in names for e in unpack(lane.read(n, 32), "f16")]
+            if ty == "f32":
+                return [_bits_f32(lane.read(n, 32)) for n in names]
+            return [_signed(lane.read(n, 32), 32) for n in names]
+
+        for w in self._whole_warps(insn, active):
+            A = [[0] * K for _ in range(16)]
+            B = [[0] * 8 for _ in range(K)]
+            C = [[0] * 8 for _ in range(16)]
+            for t in range(self.WARP):
+                lane, g, q = self.lanes[w + t], t >> 2, t % 4
+                a_el = [e for n in vec[1] for e in unpack(lane.read(n, 32), at)]
+                b_el = [e for n in vec[2] for e in unpack(lane.read(n, 32), bt)]
+                c_el = c_elems(lane, vec[3], ct)
+                if len(a_el) != 4 * per_reg or len(b_el) != 2 * per_reg or len(c_el) != 4:
+                    raise InterpError(f"mma fragment sizes do not match {shape}: {insn.raw}")
+                for i, v in enumerate(a_el):
+                    r, c = a_pos(i, g, q)
+                    A[r][c] = v
+                for i, v in enumerate(b_el):
+                    r, c = b_pos(i, g, q)
+                    B[r][c] = v
+                for i, v in enumerate(c_el):
+                    C[g if i < 2 else g + 8][q * 2 + (i & 1)] = v
+            for t in range(self.WARP):
+                lane, g, q = self.lanes[w + t], t >> 2, t % 4
+                outs = []
+                for i in range(4):
+                    r, c = (g if i < 2 else g + 8), q * 2 + (i & 1)
+                    if dt == "s32":
+                        v = sum(A[r][k] * B[k][c] for k in range(K)) + C[r][c]
+                        v = max(-2**31, min(2**31 - 1, v)) if sat else v
+                        outs.append(v & MASK[32])
+                    else:
+                        # the exact sum of the products and C, rounded once; the hardware's
+                        # internal order and precision are implementation-defined
+                        v = math.fsum([A[r][k] * B[k][c] for k in range(K)] + [C[r][c]])
+                        outs.append(v)
+                if dt == "f32":
+                    for n, v in zip(vec[0], outs):
+                        lane.write(n, _f32_bits(v), 32)
+                elif dt == "f16":
+                    halves = [_f16_bits_of(v) for v in outs]
+                    lane.write(vec[0][0], halves[0] | halves[1] << 16, 32)
+                    lane.write(vec[0][1], halves[2] | halves[3] << 16, 32)
+                else:
+                    for n, v in zip(vec[0], outs):
+                        lane.write(n, v, 32)
+
     def run(self, threads: list[Thread], max_steps: int = 2_000_000) -> None:
         if len(threads) != self.width:
             raise InterpError(f"group of {self.width} needs that many threads")
@@ -1337,7 +1523,24 @@ class Group:
                 self._redux(insn, running)
                 pc += 1
                 continue
-            if insn.op in ("bar", "barrier", "membar", "fence", "activemask"):
+            if insn.op == "ldmatrix":
+                self._ldmatrix(insn, running)
+                pc += 1
+                continue
+            if insn.op == "mma":
+                self._mma(insn, running)
+                pc += 1
+                continue
+            if insn.op == "activemask":
+                for w in range(0, self.width, self.WARP):
+                    lanes = range(w, min(w + self.WARP, self.width))
+                    mask = sum(1 << (i - w) for i in lanes if running[i])
+                    for i in lanes:
+                        if running[i]:
+                            self.lanes[i].write(insn.args[0], mask, 32)
+                pc += 1
+                continue
+            if insn.op in ("bar", "barrier", "membar", "fence"):
                 # a no-op under lockstep: every thread is already at this instruction
                 pc += 1
                 continue

@@ -554,7 +554,12 @@ class PtxBuilder:
         addr = self.tmp_b64()
         self.emit(f"mov.u64 {addr}, {self.shared_symbol};")
         if mem.ureg is not None and not mem.ureg.is_zero:
-            raise LiftError("uniform-register shared addressing")
+            # [URn] or [Rm+URn]: an offset held in a uniform register (TensorRT's LDGSTS)
+            uoff = self.tmp_b64()
+            self.emit(f"cvt.u64.u32 {uoff}, {self.read_b32(UReg(mem.ureg.num))};")
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {uoff};")
+            addr = t
         if mem.base is not None and not mem.base.is_zero:
             off = self.tmp_b64()
             self.emit(f"cvt.u64.u32 {off}, {self._scaled_offset(mem.base)};")
@@ -579,7 +584,8 @@ class PtxBuilder:
             raise LiftError(f"indexed constant read {op} without a parameter block copy")
         sym, size = self.indexed_block
         rel = self.tmp_b32()
-        self.emit(f"add.s32 {rel}, {self.read_b32(Reg(op.reg))}, {op.offset - self.layout.cbank_base};")
+        index = self.read_b32(UReg(op.reg) if op.uniform else Reg(op.reg))
+        self.emit(f"add.s32 {rel}, {index}, {op.offset - self.layout.cbank_base};")
         bad = self.tmp_pred()
         self.emit(f"setp.gt.u32 {bad}, {rel}, {size - width // 8};")
         self.emit(f"@{bad} trap;")

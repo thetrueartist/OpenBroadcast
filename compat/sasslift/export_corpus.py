@@ -66,7 +66,8 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
         entry.update(status="no_kernel_in_sass")
         return entry
     res = lift.lift_kernel(kern, kernel_params(cubin).get(spec.name), arch,
-                           shared_size(cubin, spec.name), frame_size(cubin, spec.name))
+                           shared_size(cubin, spec.name), frame_size(cubin, spec.name),
+                           fns := validate.functions_of(sass, spec.name), validate.frames_of(cubin, fns))
     if not res.ok:
         entry.update(status="refused", detail=res.error)
         return entry

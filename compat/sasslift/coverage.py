@@ -139,7 +139,6 @@ WHY_UNTESTED: dict[str, str] = {
                 "partial-warp convergence, which ptxinterp does not model",
     "HSETP2": "ptxas emits HSET2 instead for every half2 comparison tried, including the __hb*2 "
               "intrinsics and __hisnan2",
-    "F2IP": "short2 and char4 conversions compile to F2I followed by PRMT instead",
     "S2UR": "ptxas kept special registers in vector registers in every test kernel",
     "YIELD": "a scheduling hint with no effect on results; no test source produced it "
              "(__nanosleep compiles to NANOSLEEP)",

@@ -166,6 +166,8 @@ def _uldc(b: PtxBuilder, i: Instr) -> None:
     """Uniform load from the constant bank."""
     _check_mods(i, {"64", "32", "U8", "S8", "U16", "S16"})
     dst, src = i.operands[0], i.operands[1]
+    if isinstance(src, sassir.ConstIdx):      # c[0x0][URn+off]: the same indexed read as LDC's
+        return _ldc(b, i)
     if not isinstance(src, Const):
         raise LiftError(f"ULDC from {src!r}")
     kind = _const_subword(i)
@@ -864,8 +866,10 @@ def _ffma(b: PtxBuilder, i: Instr) -> None:
 
 @handler("FMNMX")
 def _fmnmx(b: PtxBuilder, i: Instr) -> None:
-    """Combined min/max: the predicate selects min when true."""
-    _check_mods(i, {"FTZ"})
+    """Combined min/max: the predicate selects min when true. .NAN propagates NaN inputs (PTX
+    min/max.NaN) instead of returning the other operand."""
+    _check_mods(i, {"FTZ", "NAN"})
+    nan = ".NaN" if i.mod("NAN") else ""
     ops = list(i.operands)
     dst, a, c, p = ops[0], ops[1], ops[2], ops[3]
     if not isinstance(p, Pred):
@@ -874,12 +878,12 @@ def _fmnmx(b: PtxBuilder, i: Instr) -> None:
     fixed = _constant_predicate(p)
     if fixed is not None:
         t = b.tmp_f32()
-        b.emit(f"{'min' if fixed else 'max'}{_ftz(i)}.f32 {t}, {av}, {cv};")
+        b.emit(f"{'min' if fixed else 'max'}{_ftz(i)}{nan}.f32 {t}, {av}, {cv};")
         b.write_b32(dst, t)
         return
     mn, mx = b.tmp_f32(), b.tmp_f32()
-    b.emit(f"min{_ftz(i)}.f32 {mn}, {av}, {cv};")
-    b.emit(f"max{_ftz(i)}.f32 {mx}, {av}, {cv};")
+    b.emit(f"min{_ftz(i)}{nan}.f32 {mn}, {av}, {cv};")
+    b.emit(f"max{_ftz(i)}{nan}.f32 {mx}, {av}, {cv};")
     t = b.tmp_f32()
     b.emit(f"selp.f32 {t}, {mn}, {mx}, {b.read_pred(p)};")
     b.write_b32(dst, t)
@@ -1470,17 +1474,68 @@ def _i2f(b: PtxBuilder, i: Instr) -> None:
     b.write_b32(dst, t)
 
 
-@handler("F2I", "F2IP")
+@handler("F2I")
 def _f2i(b: PtxBuilder, i: Instr) -> None:
-    _check_mods(i, {"F32", "S32", "U32", "TRUNC", "FLOOR", "CEIL", "ROUND", "FTZ", "NTZ"})
+    """Float to integer. With no rounding modifier F2I rounds to nearest even (ptxas emits
+    F2I.NTZ for cvt.rni, F2I.TRUNC.NTZ for cvt.rzi, .FLOOR/.CEIL for rmi/rpi). The result
+    saturates to the destination range and NaN gives 0, as PTX's cvt does. A sub-word result is
+    sign- or zero-extended into the register."""
+    _check_mods(i, {"F32", "S32", "U32", "S8", "U8", "S16", "U16", "TRUNC", "FLOOR", "CEIL",
+                    "ROUND", "FTZ", "NTZ"})
     rnd = {"TRUNC": "rzi", "FLOOR": "rmi", "CEIL": "rpi", "ROUND": "rni"}
-    mode = next((rnd[m] for m in i.mods if m in rnd), "rzi")
-    dst_t = "u32" if i.mod("U32") else "s32"
+    mode = next((rnd[m] for m in i.mods if m in rnd), "rni")
+    dst_t = next((m.lower() for m in i.mods if m in ("S32", "U32", "S8", "U8", "S16", "U16")), "s32")
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
     t = b.tmp_b32()
-    b.emit(f"cvt.{mode}{_ftz(i)}.{dst_t}.f32 {t}, {b.read_f32(a)};")
+    if dst_t in ("s32", "u32"):
+        b.emit(f"cvt.{mode}{_ftz(i)}.{dst_t}.f32 {t}, {b.read_f32(a)};")
+    else:
+        h = b._fresh("h")
+        b.emit(f"cvt.{mode}{_ftz(i)}.sat.{dst_t}.f32 {h}, {b.read_f32(a)};")
+        b.emit(f"cvt.{'s32' if dst_t[0] == 's' else 'u32'}.{dst_t} {t}, {h};")
     b.write_b32(dst, t)
+
+
+def _pack_dst(i: Instr) -> str:
+    kinds = [m for m in i.mods if m in ("S8", "U8")]
+    if len(kinds) != 1:
+        raise LiftError(f"packed conversion to {kinds or 'an unmodelled type'}: {i}")
+    return kinds[0].lower()
+
+
+@handler("I2IP")
+def _i2ip(b: PtxBuilder, i: Instr) -> None:
+    """Two s32 values saturated to s8/u8 and packed: d = c[15:0] << 16 | sat(a) << 8 | sat(b)
+    (PTX cvt.pack.sat.s8.s32.b32 d, a, b, c, which ptxas compiles to I2IP)."""
+    _check_mods(i, {"S8", "U8", "S32", "SAT"})
+    if not i.mod("SAT"):
+        raise LiftError(f"I2IP without .SAT is not modelled: {i}")
+    dst, a, c, rest = _drop_trailing_preds(i)[:4]
+    t = b.tmp_b32()
+    b.emit(f"cvt.pack.sat.{_pack_dst(i)}.s32.b32 {t}, {b.materialize(b.read_b32(a))}, "
+           f"{b.materialize(b.read_b32(c))}, {b.materialize(b.read_b32(rest))};")
+    b.write_b32(dst, t)
+
+
+@handler("F2IP")
+def _f2ip(b: PtxBuilder, i: Instr) -> None:
+    """Two floats converted to s8/u8 and packed like I2IP. ptxas fuses cvt.rni.s32.f32 of two
+    values feeding cvt.pack.sat.s8.s32.b32 into F2IP.S8.F32.NTZ, so it is lifted as exactly
+    those: round each (to nearest unless a rounding modifier says otherwise), then pack."""
+    _check_mods(i, {"S8", "U8", "F32", "NTZ", "FTZ", "TRUNC", "FLOOR", "CEIL"})
+    rnd = {"TRUNC": "rzi", "FLOOR": "rmi", "CEIL": "rpi"}
+    mode = next((rnd[m] for m in i.mods if m in rnd), "rni")
+    dst, a, c, rest = _drop_trailing_preds(i)[:4]
+    ints = []
+    for src in (a, c):
+        t = b.tmp_b32()
+        b.emit(f"cvt.{mode}{_ftz(i)}.s32.f32 {t}, {b.read_f32(src)};")
+        ints.append(t)
+    out = b.tmp_b32()
+    b.emit(f"cvt.pack.sat.{_pack_dst(i)}.s32.b32 {out}, {ints[0]}, {ints[1]}, "
+           f"{b.materialize(b.read_b32(rest))};")
+    b.write_b32(dst, out)
 
 
 @handler("F2F")
@@ -1527,6 +1582,18 @@ LOAD_WIDTHS = {"U8": ("u8", 1), "S8": ("s8", 1), "U16": ("u16", 1), "S16": ("s16
                "32": ("u32", 1), "64": ("u32", 2), "128": ("u32", 4)}
 
 
+def _order(i: Instr) -> str:
+    """Memory-model qualifier for a load or store. `.STRONG.GPU`/`.STRONG.SYS` accesses are
+    what ld/st.relaxed.<scope> (and the load half of ld.acquire and of volatile ld.cv) compile
+    to; they must not become weak accesses, which a GPU may serve from a cache that another
+    block's writes do not reach (AMD's per-CU caches are not coherent). Weak and unmarked
+    accesses stay plain."""
+    if not i.mod("STRONG"):
+        return ""
+    scope = "sys" if i.mod("SYS") else "cta" if i.mod("CTA") else "gpu"
+    return f".relaxed.{scope}"
+
+
 def _access_width(i: Instr) -> tuple[str, int]:
     for m in i.mods:
         if m in LOAD_WIDTHS:
@@ -1554,15 +1621,15 @@ def _ldg(b: PtxBuilder, i: Instr) -> None:
     if words == 1:
         t = b.tmp_b32()
         if ptx_t in ("u8", "s8", "u16", "s16"):
-            b.emit(f"ld.{ptx_t} {t}, [{addr}];")  # PTX widens sub-word loads to the reg size
+            b.emit(f"ld{_order(i)}.{ptx_t} {t}, [{addr}];")  # PTX widens sub-word loads to the reg size
         else:
-            b.emit(f"ld.u32 {t}, [{addr}];")
+            b.emit(f"ld{_order(i)}.u32 {t}, [{addr}];")
         b.write_b32(dst, t)
         return
     if not isinstance(dst, Reg):
         raise LiftError("wide load into a non-register")
     regs = [b.reg(dst.num + k) for k in range(words)]
-    b.emit(f"ld.v{words}.u32 {{{', '.join(regs)}}}, [{addr}];")
+    b.emit(f"ld{_order(i)}.v{words}.u32 {{{', '.join(regs)}}}, [{addr}];")
 
 
 @handler("STG", "ST")
@@ -1580,14 +1647,14 @@ def _stg(b: PtxBuilder, i: Instr) -> None:
         if st_t != "u32":
             t = b._fresh("h" if st_t == "u16" else "c")
             b.emit(f"cvt.u{st_t[1:]}.u32 {t}, {val};")
-            b.emit(f"st.{st_t} [{addr}], {t};")
+            b.emit(f"st{_order(i)}.{st_t} [{addr}], {t};")
         else:
-            b.emit(f"st.u32 [{addr}], {val};")
+            b.emit(f"st{_order(i)}.u32 [{addr}], {val};")
         return
     if not isinstance(src, Reg):
         raise LiftError("wide store from a non-register")
     regs = [b.reg(src.num + k) for k in range(words)]
-    b.emit(f"st.v{words}.u32 [{addr}], {{{', '.join(regs)}}};")
+    b.emit(f"st{_order(i)}.v{words}.u32 [{addr}], {{{', '.join(regs)}}};")
 
 
 # -- atomics --------------------------------------------------------------------------------
@@ -1888,9 +1955,22 @@ def _exit(b: PtxBuilder, i: Instr) -> None:
 @handler("BRA")
 def _bra(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, {"U", "DIV", "CONV"})
-    if i.mod("DIV", "CONV"):
-        raise LiftError(f"{i.key} (divergent/convergent branch form) is not modelled")
+    if i.mod("DIV"):
+        raise LiftError(f"{i.key} (divergent branch form) is not modelled")
     targets = [o for o in i.operands if isinstance(o, Label)]
+    if i.mod("CONV"):
+        # BRA.CONV mask, target: taken when the threads in `mask` are all active, i.e. the warp
+        # has converged. ptxas uses it as the fast path of __syncwarp() in relocatable code,
+        # skipping a call to __cuda_sm70_warpsync; both paths end with the warp converged.
+        masks = [o for o in i.operands if isinstance(o, (Reg, UReg, Imm))]
+        if len(targets) != 1 or len(masks) != 1 or (i.pred is not None and not i.pred.is_true):
+            raise LiftError(f"BRA.CONV form not modelled: {i}")
+        active = b.tmp_b32()
+        b.emit(f"activemask.b32 {active};")
+        p = b.tmp_pred()
+        b.emit(f"setp.eq.b32 {p}, {active}, {b.materialize(b.read_b32(masks[0]))};")
+        b.emit(f"@{p} bra {b.label_name(targets[0].name)};")
+        return
     if len(targets) != 1:
         raise LiftError(f"BRA with {len(targets)} label operands: {i}")
     label = b.label_name(targets[0].name)
@@ -2017,6 +2097,8 @@ def _ret(b: PtxBuilder, i: Instr) -> None:
         want = b.return_check
         if (want is None or len(ops) != 2 or not isinstance(ops[0], Reg) or not isinstance(ops[1], Imm)
                 or ops[0].num != want[0] or want[1] is None or int(ops[1].value) != want[1]):
+            # (for a call to another function, lift.py has also checked that Rn still holds the
+            # return address that call passed in)
             raise LiftError(f"{i}: absolute return that is not to the instruction after the "
                             f"call whose LEPC set it (expected {want})")
     if i.pred is not None and not i.pred.is_true:
@@ -2034,6 +2116,144 @@ def _lepc(b: PtxBuilder, i: Instr) -> None:
     reaches this handler and is refused, since code addresses do not exist in PTX."""
     where = f"{i.addr:#x}"
     raise LiftError(f"LEPC at {where} other than as a call's return address is not implemented")
+
+
+# -- asynchronous copies and tensor cores (TensorRT's xmma kernels) ----------------------------
+
+_COPY_BYTES = {"128": 16, "64": 8, "32": 4}
+
+
+@handler("LDGSTS")
+def _ldgsts(b: PtxBuilder, i: Instr) -> None:
+    """Asynchronous global-to-shared copy (PTX cp.async), done here as an ordinary copy: a
+    synchronous copy is one valid schedule of an asynchronous one, so the LDGDEPBAR/DEPBAR that
+    wait for it have nothing left to wait for.
+
+    `LDGSTS [dst], [src], Pv`: Pv says whether the source is valid; if not, zeros are written
+    (ptxas encodes cp.async's ignore-src this way, inverted). `.ZFILL` is how ptxas encodes
+    src-size: it advances the source address by (size - src_size) mod size, and the copy takes
+    the aligned `size` bytes at the source and zero-fills from byte size - (addr mod size) on.
+    Both were derived from ptxas's output for cp.async and are checked by the async_copy kernel.
+    """
+    sizes = [m for m in i.mods if m in _COPY_BYTES]
+    _check_mods(i, {"E", "BYPASS", "ZFILL", "LTC64B", "LTC128B", "LTC256B", "CONSTANT", *_COPY_BYTES})
+    size = _COPY_BYTES[sizes[0]] if sizes else 4
+    ops = list(i.operands)
+    if len(ops) not in (2, 3) or not isinstance(ops[0], Mem) or not isinstance(ops[1], Mem):
+        raise LiftError(f"LDGSTS form not modelled: {i}")
+    valid = b.read_pred(ops[2]) if len(ops) == 3 else None
+    dst, src = b.shared_address(ops[0]), b.address(ops[1])
+    words = size // 4
+    regs = [b.tmp_b32() for _ in range(words)]
+    for r in regs:
+        b.emit(f"mov.b32 {r}, 0;")
+    vec = "" if words == 1 else f".v{words}"
+    group = regs[0] if words == 1 else "{" + ", ".join(regs) + "}"
+    if i.mod("ZFILL"):
+        low = b.tmp_b64()
+        b.emit(f"and.b64 {low}, {src}, {size - 1};")
+        base = b.tmp_b64()
+        b.emit(f"and.b64 {base}, {src}, {-size & 0xFFFFFFFFFFFFFFFF:#x};")
+        src = base
+    guard = f"@{valid} " if valid is not None else ""
+    b.emit(f"{guard}ld.global{vec}.u32 {group}, [{src}];")
+    if i.mod("ZFILL"):
+        # keep the first size - (addr mod size) bytes, zero the rest
+        keep = b.tmp_b32()
+        low32 = b.tmp_b32()
+        b.emit(f"cvt.u32.u64 {low32}, {low};")
+        b.emit(f"sub.u32 {keep}, {size}, {low32};")
+        for w, r in enumerate(regs):
+            n = b.tmp_b32()
+            b.emit(f"sub.u32 {n}, {keep}, {4 * w};")
+            b.emit(f"min.s32 {n}, {n}, 4;")
+            b.emit(f"max.s32 {n}, {n}, 0;")
+            sh = b.tmp_b32()
+            b.emit(f"shl.b32 {sh}, {n}, 3;")
+            mask = b.tmp_b32()
+            b.emit(f"shl.b32 {mask}, 1, {sh};")      # 1 << 32 is 0 in PTX, so 4 bytes give ~0
+            b.emit(f"sub.u32 {mask}, {mask}, 1;")
+            b.emit(f"and.b32 {r}, {r}, {mask};")
+    b.emit(f"st.shared{vec}.u32 [{dst}], {group};")
+
+
+@handler("LDGDEPBAR", "DEPBAR")
+def _async_wait(b: PtxBuilder, i: Instr) -> None:
+    """Commit and wait for asynchronous copies. LDGSTS is lifted as a synchronous copy, and PTX
+    has no other outstanding asynchronous work here, so there is nothing to wait for."""
+    return
+
+
+_LDSM_COUNT = {"": 1, "1": 1, "2": 2, "4": 4}
+
+
+@handler("LDSM")
+def _ldsm(b: PtxBuilder, i: Instr) -> None:
+    """Warp-collective load of 8x8 b16 matrices from shared memory (PTX ldmatrix): .M88 and the
+    transposing .MT88, one, two or four matrices into consecutive registers."""
+    _check_mods(i, {"16", "M88", "MT88", "1", "2", "4"})
+    if not i.mod("16") or not (i.mod("M88") or i.mod("MT88")):
+        raise LiftError(f"LDSM form not modelled: {i}")
+    count = next((int(m) for m in i.mods if m in ("1", "2", "4")), 1)
+    dst, mem = i.operands[0], i.operands[1]
+    if not isinstance(dst, Reg) or not isinstance(mem, Mem):
+        raise LiftError(f"LDSM form not modelled: {i}")
+    addr = b.shared_address(mem)
+    regs = [b.tmp_b32() for _ in range(count)]
+    trans = ".trans" if i.mod("MT88") else ""
+    b.emit(f"ldmatrix.sync.aligned.m8n8.x{count}{trans}.shared.b16 {{{', '.join(regs)}}}, [{addr}];")
+    for k, r in enumerate(regs):
+        b.write_b32(Reg(dst.num + k), r)
+
+
+def _fragment(b: PtxBuilder, op, count: int, layout: str = "") -> list[str]:
+    """`count` consecutive registers starting at op, as one mma fragment (RZ gives zeros)."""
+    if not isinstance(op, Reg):
+        raise LiftError(f"mma operand {op!r}")
+    if op.sel not in ("", layout):
+        raise LiftError(f"mma operand {op} with layout .{op.sel}, expected .{layout or 'none'}")
+    if op.is_zero:
+        return [b.materialize("0") for _ in range(count)]
+    return [b.materialize(b.read_b32(Reg(op.num + k))) for k in range(count)]
+
+
+@handler("HMMA")
+def _hmma(b: PtxBuilder, i: Instr) -> None:
+    """Tensor-core f16/bf16 multiply-accumulate, D = A x B + C (PTX mma.sync m16n8k16, A row
+    major, B column major). .F16 accumulates in f16x2 pairs, .F32 in f32; .BF16 inputs need .F32.
+    The fragment registers map one to one onto PTX's fragment vectors."""
+    _check_mods(i, {"16816", "F16", "F32", "BF16"})
+    if not i.mod("16816"):
+        raise LiftError(f"HMMA shape not modelled: {i}")
+    if i.mod("BF16") and not i.mod("F32"):
+        raise LiftError(f"bf16 HMMA without f32 accumulators: {i}")
+    acc = "f32" if i.mod("F32") else "f16"
+    ab = "bf16" if i.mod("BF16") else "f16"
+    n_cd = 4 if acc == "f32" else 2
+    dst, a, bb, c = _drop_trailing_preds(i)[:4]
+    fa, fb, fc = _fragment(b, a, 4), _fragment(b, bb, 2), _fragment(b, c, n_cd)
+    out = [b.tmp_b32() for _ in range(n_cd)]
+    b.emit(f"mma.sync.aligned.m16n8k16.row.col.{acc}.{ab}.{ab}.{acc} "
+           f"{{{', '.join(out)}}}, {{{', '.join(fa)}}}, {{{', '.join(fb)}}}, {{{', '.join(fc)}}};")
+    for k, r in enumerate(out):
+        b.write_b32(Reg(dst.num + k), r)
+
+
+@handler("IMMA")
+def _imma(b: PtxBuilder, i: Instr) -> None:
+    """Tensor-core int8 multiply-accumulate into s32 (PTX mma.sync m16n8k32 .s8.s8, A .ROW,
+    B .COL); .SAT saturates (satfinite)."""
+    _check_mods(i, {"16832", "S8", "SAT"})
+    if not i.mod("16832") or [m for m in i.mods if m == "S8"] != ["S8", "S8"]:
+        raise LiftError(f"IMMA form not modelled: {i}")
+    dst, a, bb, c = _drop_trailing_preds(i)[:4]
+    fa, fb, fc = _fragment(b, a, 4, "ROW"), _fragment(b, bb, 2, "COL"), _fragment(b, c, 4)
+    out = [b.tmp_b32() for _ in range(4)]
+    sat = ".satfinite" if i.mod("SAT") else ""
+    b.emit(f"mma.sync.aligned.m16n8k32.row.col{sat}.s32.s8.s8.s32 "
+           f"{{{', '.join(out)}}}, {{{', '.join(fa)}}}, {{{', '.join(fb)}}}, {{{', '.join(fc)}}};")
+    for k, r in enumerate(out):
+        b.write_b32(Reg(dst.num + k), r)
 
 
 @handler("NOP")
@@ -2064,7 +2284,27 @@ def _barrier(b: PtxBuilder, i: Instr) -> None:
             raise LiftError(f"{i.key} (barrier with a reduction) is not modelled")
         b.emit("bar.sync 0;")
         return
-    b.emit("membar.gl;")
+    # MEMBAR.SC/.ALL at a scope: a fence at that scope (ZLUDA's PTX has membar, not fence)
+    b.emit("membar.sys;" if i.mod("SYS") else "membar.cta;" if i.mod("CTA") else "membar.gl;")
+
+
+@handler("ERRBAR")
+def _errbar(b: PtxBuilder, i: Instr) -> None:
+    """Error barrier that ptxas places inside a fence sequence; no effect on values."""
+    return
+
+
+@handler("CCTL")
+def _cctl(b: PtxBuilder, i: Instr) -> None:
+    """Cache control. CCTL.IVALL invalidates the L1 cache: ptxas emits it for the acquire half of
+    ld.acquire.gpu and fence.acq_rel.gpu, so it is lifted as a GPU-scope fence, which on AMD
+    also invalidates the per-CU caches. CCTL.E.PF1/PF2 prefetch (prefetch.global.L1/L2) and are
+    hints. Other forms (write-back, per-line invalidation) are not modelled."""
+    _check_mods(i, {"IVALL", "E", "PF1", "PF2"})
+    if i.mod("IVALL"):
+        b.emit("membar.gl;")
+    elif not (i.mod("PF1") or i.mod("PF2")):
+        raise LiftError(f"CCTL form not modelled: {i}")
 
 
 # The uniform datapath duplicates the vector instructions on uniform registers (UR*). The

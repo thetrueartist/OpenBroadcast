@@ -2052,3 +2052,78 @@ def test_indexed_constant_read_outside_the_parameters_traps():
     with pytest.raises(ptxinterp.InterpError, match="trap"):
         ptxinterp.run_kernel(res.ptx, {"k_param_0": base.to_bytes(8, "little"),
                                        "k_param_1": _STRUCT16}, mem, (1, 1, 1), (1, 1, 1))
+
+
+def _two_sections(main: list[str], callee: list[str]):
+    """A kernel `k` and a function `f` in its own section, as relocatable code lays them out."""
+    def section(name, lines):
+        text, n = f'\t.section\t.text.{name},"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=32"\n', 0
+        for line in lines:
+            if line.endswith(":"):
+                text += line + "\n"
+            else:
+                text += f"        /*{16 * n:04x}*/                   {line} ;\n"
+                n += 1
+        return text
+    ks = {k.name: k for k in sassir.parse_sass(section("k", main) + section("f", callee))}
+    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=8,
+                                   params=[toolchain.Param(ordinal=0, offset=0, size=8)])
+    return lift.lift_kernel(ks["k"], layout, functions={"f": ks["f"]}, function_frames={"f": 0})
+
+
+_CALL_F = ["MOV R4, 0x5", "MOV R20, 32@lo((k + .L_x_0@srel))", "MOV R21, 32@hi((k + .L_x_0@srel))",
+           "CALL.ABS.NOINC `(f)", ".L_x_0:", "MOV R2, c[0x0][0x160]", "MOV R3, c[0x0][0x164]",
+           "STG.E [R2.64], R4", "EXIT"]
+
+
+def test_call_to_another_section_is_inlined():
+    res = _two_sections(_CALL_F, ["IMAD R4, R4, 0x3, RZ", "RET.ABS.NODEC R20 0x0"])
+    assert res.ok, res.error
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4)
+    ptxinterp.run_kernel(res.ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1), (1, 1, 1))
+    assert int.from_bytes(mem.read(base, 4), "little") == 15
+
+
+def test_return_through_a_replaced_return_address_is_refused():
+    res = _two_sections(_CALL_F, ["MOV R20, 0x0", "RET.ABS.NODEC R20 0x0"])
+    assert not res.ok and "no longer holds the return address" in res.error
+
+
+def test_code_address_used_as_data_is_refused():
+    res = _two_sections(_CALL_F[:3] + ["IADD3 R5, R20, 0x1, RZ"] + _CALL_F[3:],
+                        ["RET.ABS.NODEC R20 0x0"])
+    assert not res.ok and "holds a code address" in res.error
+
+
+def test_call_returning_somewhere_else_is_refused():
+    wrong = [x.replace(".L_x_0@srel", ".L_x_9@srel") for x in _CALL_F[:3]] + _CALL_F[3:] + [".L_x_9:", "EXIT"]
+    res = _two_sections(wrong, ["RET.ABS.NODEC R20 0x0"])
+    assert not res.ok and "address of the instruction after the call" in res.error
+
+
+def test_convergent_branch_is_taken_when_the_warp_is_converged():
+    """BRA.CONV ~URZ, L: ptxas's fast path of __syncwarp() in relocatable code (TensorRT's xmma
+    kernels). With all 32 lanes active it is taken, skipping the slow path."""
+    text = '\t.section\t.text.k,"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=16"\n'
+    lines = ["S2R R0, SR_TID.X", "MOV R5, 0x7", "BRA.CONV ~URZ, `(.L_x_1)", "MOV R5, 0x9",
+             ".L_x_1:", "MOV R2, c[0x0][0x160]", "MOV R3, c[0x0][0x164]",
+             "IMAD.WIDE.U32 R2, R0, 0x4, R2", "STG.E [R2.64], R5", "EXIT"]
+    n = 0
+    for line in lines:
+        if line.endswith(":"):
+            text += line + "\n"
+        else:
+            text += f"        /*{16 * n:04x}*/                   {line} ;\n"
+            n += 1
+    kernel = sassir.parse_sass(text)[0]
+    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=8,
+                                   params=[toolchain.Param(ordinal=0, offset=0, size=8)])
+    res = lift.lift_kernel(kernel, layout)
+    assert res.ok, res.error
+    assert "activemask.b32" in res.ptx
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4 * 32)
+    ptxinterp.run_kernel_warp(res.ptx, {"k_param_0": base.to_bytes(8, "little")}, mem,
+                              (1, 1, 1), (32, 1, 1))
+    assert [int.from_bytes(mem.read(base + 4 * t, 4), "little") for t in range(32)] == [7] * 32

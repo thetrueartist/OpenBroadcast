@@ -187,6 +187,7 @@ def join_modules(results: list[lift.LiftResult], arch: str = "sm_86") -> str:
 
 
 _SECTION = re.compile(r"^\s*\.section\s+\.text\.([^,\s]+)", re.M)
+_CALL_TARGET = re.compile(r"\bCALL\.[A-Z.]+\s+`\(([^)]+)\)")
 
 
 def split_kernels(sass: str) -> dict[str, str]:
@@ -220,17 +221,36 @@ def translate(image: bytes, nvdisasm: Path | None = None,
         return tr
     entries = [n for n in entry_names(elf) if only is None or n in only]
     try:
-        extra = None
-        if only is not None:
+        tool = nvdisasm or fetch_nvdisasm()
+        if only is None:
+            sass = disassemble_with(tool, elf) if entries else ""
+        else:
+            # Disassemble the requested kernels plus every function they call, which live in
+            # sections of their own (TensorRT's linked activations, CUDA's warp-sync helpers).
             index = {name: i for i, name in symbol_names(elf).items()}
-            extra = ["-fun", ",".join(str(index[n]) for n in entries if n in index)]
-        sass = disassemble_with(nvdisasm or fetch_nvdisasm(), elf, extra) if entries else ""
+            wanted, sass = [n for n in entries if n in index], ""
+            for _round in range(8):
+                sass = disassemble_with(tool, elf, ["-fun", ",".join(str(index[n]) for n in wanted)]) \
+                    if wanted else ""
+                more = [t for t in _CALL_TARGET.findall(sass)
+                        if t in index and t not in wanted and not t.startswith(".L")]
+                if not more:
+                    break
+                wanted += sorted(set(more))
     except Exception as e:  # noqa: BLE001
         tr.status = "refused"
         tr.reason = f"cannot disassemble: {type(e).__name__}: {e}"
         tr.seconds = time.perf_counter() - t0
         return tr
     chunks = split_kernels(sass)
+    functions: dict = {}
+    for fname, fchunk in chunks.items():
+        if fname in entries:
+            continue
+        try:
+            functions[fname] = next(x for x in sassir.parse_sass(fchunk) if x.name == fname)
+        except Exception:  # noqa: BLE001
+            pass  # a kernel that calls it is refused with the name of the missing function
     layouts = kernel_params(elf)
     lifted = []
     for name in entries:
@@ -245,7 +265,8 @@ def translate(image: bytes, nvdisasm: Path | None = None,
             continue
         try:
             r = lift.lift_kernel(k, layouts.get(name), f"sm_{tr.sm}", shared_size(elf, name),
-                                 frame_size(elf, name))
+                                 frame_size(elf, name), functions,
+                                 {f: frame_size(elf, f) for f in functions})
         except Exception as e:  # noqa: BLE001
             tr.kernels.append(KernelReport(name, False, f"lifter error: {type(e).__name__}: {e}",
                                            len(k.instrs)))

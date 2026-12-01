@@ -203,14 +203,16 @@ class Toolchain:
         return buf.value.decode()
 
     # -- PTX -> cubin -> SASS ---------------------------------------------------------------
-    def assemble(self, ptx: str, arch: str = DEFAULT_ARCH, opt: str | None = None) -> bytes:
+    def assemble(self, ptx: str, arch: str = DEFAULT_ARCH, opt: str | list[str] | None = None) -> bytes:
+        """ptxas one module. `opt` is one option or a list (e.g. ["-c", "--fmad=false"] for
+        relocatable code without contraction)."""
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             p, c = Path(d) / "k.ptx", Path(d) / "k.cubin"
             p.write_text(ptx)
             cmd = [str(self.ptxas), f"-arch={arch}", "-o", str(c), str(p)]
             if opt:
-                cmd.append(opt)
+                cmd += [opt] if isinstance(opt, str) else list(opt)
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 raise RuntimeError(f"ptxas failed:\n{r.stderr}")

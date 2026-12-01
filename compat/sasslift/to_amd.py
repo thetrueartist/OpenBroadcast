@@ -142,7 +142,9 @@ def main() -> int:
             kern = next(k for k in sassir.parse_sass(sass) if k.name == spec.name)
             res = lift.lift_kernel(kern, kernel_params(cubin).get(spec.name), a.sm,
                                    shared_size(cubin, spec.name),
-                                   frame_size(cubin, spec.name))
+                                   frame_size(cubin, spec.name),
+                                   fns := validate.functions_of(sass, spec.name),
+                                   validate.frames_of(cubin, fns))
             if not res.ok:
                 row.update(status="lift_refused", detail=res.error)
                 rows.append(row)
