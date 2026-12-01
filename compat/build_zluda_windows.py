@@ -16,6 +16,7 @@ Git (with Git LFS), Rust (stable), CMake, Python and the Visual Studio 2022 C++ 
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,11 @@ from pathlib import Path
 
 ZLUDA_REPO = "https://github.com/vosen/ZLUDA"
 ZLUDA_COMMIT = "eb89ae3b23b2abaf8480e496fdd5d51f0651d330"
+#: ZLUDA's llvm_zluda/build.rs finds the build profile by walking up from OUT_DIR, which assumes
+#: Cargo's build/<package>-<hash>/out layout. Newer Cargo nests one level deeper
+#: (build/<package>/<hash>/out) and the build script panics ("Unknown build profile: build"), so
+#: the build uses a release that still has the old layout.
+RUST_TOOLCHAIN = "1.97.0"
 HERE = Path(__file__).resolve().parent
 PATCH_DIR = HERE / "zluda-patches"
 
@@ -37,9 +43,9 @@ WINGET = {
 }
 
 
-def run(cmd: list[str], cwd: Path | None = None) -> None:
+def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None) -> None:
     print("  $", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+    subprocess.run(cmd, cwd=cwd, check=True, env=env)
 
 
 def have(tool: str) -> bool:
@@ -102,7 +108,14 @@ def main() -> int:
     for bc in bcs:
         shutil.copy2(bc, src / "ptx" / "lib" / bc.name)
         print(f"  installed {bc.name}")
-    run(["cargo", "xtask", "zip", "--profile", "release"], cwd=src)  # honours CARGO_BUILD_JOBS
+    env = dict(os.environ)
+    if shutil.which("rustup"):
+        run(["rustup", "toolchain", "install", RUST_TOOLCHAIN, "--profile", "minimal"])
+        env["RUSTUP_TOOLCHAIN"] = RUST_TOOLCHAIN
+    else:
+        print(f"WARNING: rustup not found; building with the cargo on PATH. Rust newer than "
+              f"{RUST_TOOLCHAIN} fails in ZLUDA's llvm_zluda build script.")
+    run(["cargo", "xtask", "zip", "--profile", "release"], cwd=src, env=env)  # honours CARGO_BUILD_JOBS
     zpath = src / "target" / "release" / "zluda.zip"
     out = root / "zluda"
     if out.exists():
