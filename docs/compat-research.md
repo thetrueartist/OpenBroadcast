@@ -41,11 +41,12 @@ not show that anything will run.
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on an RX 9070 XT |
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; three blockers in ZLUDA found, two fixed, the third is the engine's SASS-only kernels |
-| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 31/31 self-authored kernels bit-exact against NVIDIA's own PTX; 61/61 corpus kernels compile to `gfx1201` with this project's ZLUDA patch |
+| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 57/57 self-authored kernels bit-exact against NVIDIA's own PTX; 87/87 corpus kernels compile to `gfx1201` with this project's ZLUDA patch |
 | 5 | Lifting the denoiser engine's SASS-only kernels | section 5c: all 37 lift, assemble and compile to `gfx1201` code objects. Not executed |
-| 6 | Load-time translation inside ZLUDA | `compat/sasslift/translate_module.py` plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`); tested here with the real translator, not yet inside ZLUDA on a GPU |
+| 6 | Load-time translation inside ZLUDA | `compat/sasslift/translate_module.py` plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`), which also rewrites PTX ZLUDA cannot parse (`wmma`, `red`); tested here with the real translator, not yet inside ZLUDA on a GPU |
 | 7 | One command for the hardware test | `compat/amd_validation.py` (section 7); rehearsed here with `--simulate` |
-| 8 | Other audio effects | section 5d: dereverb and dereverb+denoiser fully translate and compile; superres partly |
+| 8 | Other audio effects | section 5d: dereverb and dereverb+denoiser fully translate and compile; superres's 18 kernels too, though its mock run stops in initialisation |
+| 9 | Video Effects 0.7.6 and AR 0.8.7 | every effect and feature runs under the mock driver, every SASS kernel used translates and every GPU module loaded compiles for `gfx1201` ([nvidia-runtime-parity.md](nvidia-runtime-parity.md)) |
 | 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
