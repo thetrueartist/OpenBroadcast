@@ -2,7 +2,8 @@
 
     python scripts/screenshots.py docs/screenshots
 
-The app runs its real pipeline. The camera is a test clip made from NASA's public-domain astronaut
+The app runs its real pipeline, with a throwaway profile and output folder in a temporary directory,
+so the real app's settings and files are not touched. The camera is a test clip made from NASA's public-domain astronaut
 portrait (scikit-image's `data.astronaut()`), played through OPENBROADCAST_FAKE_CAMERA. If
 PulseAudio is running with a source whose name contains "usb_mic" and a sink "desk_speakers"
 (`pactl load-module module-null-sink sink_name=desk_speakers` and
@@ -27,6 +28,8 @@ OUT = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "docs" / "screenshots").
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.setdefault("QT_SCALE_FACTOR", "2")
 WORK = Path(tempfile.mkdtemp(prefix="ob-shots-"))
+# a throwaway profile, so the run never reads or changes the real app's settings
+os.environ["OPENBROADCAST_HOME"] = str(WORK / "home")
 
 
 def demo_clip() -> Path:
@@ -60,7 +63,7 @@ try:
 except Exception as e:  # noqa: BLE001
     print("backgrounds:", e)
 
-videos = Path.home() / "Videos"        # as on a user's machine; only files made here are removed
+videos = WORK / "Videos"               # everything this script writes stays under WORK
 (videos / "OpenBroadcast").mkdir(parents=True, exist_ok=True)
 engine = Engine()
 engine.state.update_settings(show_walkthrough=False, output_folder=str(videos / "OpenBroadcast"),
@@ -173,8 +176,6 @@ def run() -> None:
         except Exception:  # noqa: BLE001
             pass
         shutil.rmtree(WORK, ignore_errors=True)
-        for f in [videos / "interview.mp4", *(videos / "OpenBroadcast").glob("interview*")]:
-            f.unlink(missing_ok=True)
         app.quit()
 
 

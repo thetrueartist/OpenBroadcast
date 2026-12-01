@@ -321,5 +321,7 @@
  "With the NVIDIA video engine, auto frame and eye contact use NVIDIA's face box detection and gaze redirection from this folder (nvARPose.dll and its models folder).": "Avec le moteur vidéo de NVIDIA, le cadrage automatique et le contact visuel utilisent la détection de visage et la correction du regard de NVIDIA depuis ce dossier (nvARPose.dll et son dossier models).",
  "Files are processed with OpenBroadcast's own models. NVIDIA's engine, chosen in Settings, applies to live effects only.": "Les fichiers sont traités avec les modèles d'OpenBroadcast. Le moteur de NVIDIA, choisi dans les paramètres, ne s'applique qu'aux effets en direct.",
  "Virtual microphone not found — see Settings › Virtual devices": "Microphone virtuel introuvable — voir Paramètres › Périphériques virtuels",
- "No virtual speaker device — see Settings › Virtual devices": "Aucun haut-parleur virtuel — voir Paramètres › Périphériques virtuels"
+ "No virtual speaker device — see Settings › Virtual devices": "Aucun haut-parleur virtuel — voir Paramètres › Périphériques virtuels",
+ "Not available: {reason}.": "Indisponible : {reason}.",
+ "this copy of OpenBroadcast is not under Program Files; the virtual camera is installed only with an all-users install, because Windows loads it into every program that uses a camera": "cette copie d'OpenBroadcast n'est pas dans Program Files ; la caméra virtuelle n'est installée qu'avec une installation pour tous les utilisateurs, car Windows la charge dans chaque programme qui utilise une caméra"
 }

@@ -13,8 +13,9 @@ on:
         description: "version without the v, e.g. 1.0.0"
         required: true
 
+# read-only by default; only the publish job may write (create the release)
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ inputs.version }}
@@ -25,11 +26,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Version, notes and tag
         env:
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "$VERSION" | grep -E -x '[0-9]+\.[0-9]+\.[0-9]+' >/dev/null || { echo "version must look like 1.2.3"; exit 1; }
           app=$(python3 -c "import sys; sys.path.insert(0, '.'); from openbroadcast.branding import APP_VERSION; print(APP_VERSION)")
           [ "$app" = "$VERSION" ] || { echo "openbroadcast/branding.py says $app, not $VERSION"; exit 1; }
           test -s "docs/release-notes/$VERSION.md" || { echo "docs/release-notes/$VERSION.md is missing"; exit 1; }
@@ -50,17 +54,23 @@ jobs:
   publish:
     needs: [app, zluda, harness]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: assets
           merge-multiple: true
       - name: Check and list the files
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           cd assets
           ls -la
-          for f in OpenBroadcast-Setup-${{ inputs.version }}.exe OpenBroadcast-portable-win64.zip \
+          for f in "OpenBroadcast-Setup-$VERSION.exe" OpenBroadcast-portable-win64.zip \
                    zluda-openbroadcast-win64.zip zluda-openbroadcast-win64.zip.sha256 \
                    maxine-harness-win64.zip maxine-harness-win64.zip.sha256; do
             test -s "$f" || { echo "missing $f"; exit 1; }

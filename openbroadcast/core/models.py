@@ -86,11 +86,33 @@ def _candidates(spec: ModelSpec) -> list[Path]:
     return [models_dir() / spec.filename, bundled_models_dir() / spec.filename]
 
 
+#: (path, size, mtime) of files already checked against their pinned hash in this process
+_verified: dict[tuple, bool] = {}
+
+
+def _matches(p: Path, spec: ModelSpec) -> bool:
+    """Whether p is the pinned file: right size and SHA-256. The hash is computed once per file
+    version per run (a few hundred milliseconds for all models), so a file changed on disk after
+    its download is never loaded."""
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    if st.st_size != spec.size:
+        return False
+    k = (str(p), st.st_size, st.st_mtime_ns)
+    if k not in _verified:
+        _verified[k] = sha256_file(p) == spec.sha256
+        if not _verified[k]:
+            log.warning("%s does not match its pinned SHA-256; not using it", p)
+    return _verified[k]
+
+
 def model_path(key: str) -> Optional[Path]:
-    """Return a local path if the model exists (does not download)."""
+    """Return a local path if the model exists and matches its pin (does not download)."""
     spec = MODELS[key]
     for p in _candidates(spec):
-        if p.is_file() and p.stat().st_size == spec.size:
+        if p.is_file() and _matches(p, spec):
             return p
     return None
 

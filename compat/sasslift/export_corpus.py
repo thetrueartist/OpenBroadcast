@@ -168,9 +168,14 @@ def main() -> int:
         print("the pinned NVIDIA tools are not available; run toolchain.py first", file=sys.stderr)
         return 2
     out = Path(a.out)
-    if out.exists():
+    if out.exists() and any(out.iterdir()):
+        # replace only an earlier export (it holds the manifest this tool writes), never another folder
+        if not (out / "manifest.json").is_file():
+            print(f"{out} is not empty and is not an earlier corpus export; choose another --out",
+                  file=sys.stderr)
+            return 2
         shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
 
     specs = list(testkernels.SPECS) + fuzz_specs(a.fuzz, a.arch)
     entries = []

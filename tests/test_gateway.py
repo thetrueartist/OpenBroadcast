@@ -75,3 +75,42 @@ def test_describe_and_gateway_file(gateway):
     r = _call(gateway.gateway.port, "describe_effects", {"section": "microphone"})
     assert {e["id"] for e in r["structuredContent"]["effects"]} == {"noise_removal", "room_echo_removal",
                                                                     "studio_voice"}
+
+
+def _post_with_origin(port, origin):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/gateway",
+                                 data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(),
+                                 headers={"Content-Type": "application/json", "Origin": origin})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def test_browser_origins_other_than_the_gateway_itself_are_refused(gateway):
+    """A web page (on the internet, or on any other local port) cannot call the gateway."""
+    port = gateway.gateway.port
+    assert _post_with_origin(port, "https://evil.example.com") == 403
+    assert _post_with_origin(port, f"http://localhost:{port + 1}") == 403
+    assert _post_with_origin(port, "http://127.0.0.1") == 403
+    assert _post_with_origin(port, f"http://127.0.0.1:{port}") == 200
+
+
+@pytest.mark.parametrize("field,value", [
+    ("inputPath", r"\\attacker\share\clip.mp4"),
+    ("inputPath", "//attacker/share/clip.mp4"),
+    ("inputPath", "relative/clip.mp4"),
+    ("outputFolder", r"\\attacker\share"),
+    ("outputPath", r"\\attacker\share\out.mp4"),
+])
+def test_file_jobs_refuse_network_and_relative_paths(gateway, tmp_path, field, value):
+    import numpy as np
+    import soundfile as sf
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), np.zeros(4800, np.float32), 48000)
+    args = {"inputPath": str(clip), "effects": [{"effectId": "noise_removal"}]}
+    args[field] = value
+    r = _call(gateway.gateway.port, "submit_file_processing", args)
+    assert r["isError"], r
+    assert any(w in json.dumps(r).lower() for w in ("unc", "absolute local path", "network"))

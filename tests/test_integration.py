@@ -121,3 +121,23 @@ def test_a_failing_nvidia_effect_mid_stream_keeps_the_route_running(monkeypatch)
     info = route.status()["engines"]["noise_removal"]
     assert info["engine"] == engines.OPEN
     assert "CUDA_ERROR_LAUNCH_FAILED" in info["fallback"]
+
+
+def test_a_model_changed_on_disk_is_not_loaded(tmp_path, monkeypatch):
+    """A cached model is used only while it matches its pinned SHA-256, not just its size."""
+    import hashlib
+    from openbroadcast.core import models
+    data = b"model bytes" * 100
+    spec = models.ModelSpec("t", "t/m.onnx", "https://example.invalid/m.onnx",
+                            hashlib.sha256(data).hexdigest(), len(data), "MIT", "test")
+    monkeypatch.setitem(models.MODELS, "t", spec)
+    monkeypatch.setattr(models, "models_dir", lambda: tmp_path)
+    monkeypatch.setattr(models, "bundled_models_dir", lambda: tmp_path / "none")
+    (tmp_path / "t").mkdir()
+    f = tmp_path / "t" / "m.onnx"
+    f.write_bytes(data)
+    assert models.model_path("t") == f
+    f.write_bytes(data[:-1] + b"X")                 # same size, different content
+    import os
+    os.utime(f, ns=(1, 1))
+    assert models.model_path("t") is None

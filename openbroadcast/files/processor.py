@@ -127,6 +127,18 @@ class Job:
         return d
 
 
+def _local_path(value: str, name: str) -> None:
+    """Paths from the agent API must be absolute local paths: not relative (resolved against the
+    app's working folder), and not network (UNC or device) paths, which would make Windows contact a
+    host the caller chooses and send it the user's credentials."""
+    if not isinstance(value, str) or not value:
+        raise FileError(-33001, f"{name} must be a non-empty string")
+    if value.startswith(("\\\\", "//")):
+        raise FileError(-33001, f"{name}: network (UNC) and device paths are not allowed")
+    if not os.path.isabs(value):
+        raise FileError(-33001, f"{name} must be an absolute local path")
+
+
 class FileError(Exception):
     def __init__(self, code: int, message: str, data: Optional[dict] = None):
         super().__init__(message)
@@ -208,9 +220,11 @@ class FileProcessor:
 
     def submit(self, input_path: str, effects: list[dict], batch_id: Optional[str] = None,
                output_folder: Optional[str] = None, output_path: Optional[str] = None) -> Job:
+        _local_path(input_path, "inputPath")
+        for name, value in (("outputFolder", output_folder), ("outputPath", output_path)):
+            if value:
+                _local_path(value, name)
         p = Path(input_path)
-        if not p.is_absolute():
-            raise FileError(-33001, "inputPath must be an absolute local path")
         if not p.is_file():
             raise FileError(-33002, f"Input file not found: {input_path}", {"inputPath": input_path})
         ext = p.suffix.lower()
@@ -239,6 +253,9 @@ class FileProcessor:
                                 {"imagePath": bg})
         if output_path:
             out = Path(output_path)
+            if out.suffix.lower() not in SUPPORTED_EXT:
+                raise FileError(-33001, f"outputPath must end with a media extension "
+                                        f"({', '.join(sorted(SUPPORTED_EXT))})")
         else:
             folder = Path(output_folder) if output_folder else self.output_folder(self.engine)
             folder.mkdir(parents=True, exist_ok=True)

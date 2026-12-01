@@ -282,3 +282,62 @@ def test_every_pin_is_well_formed():
     assert re.fullmatch(r"[0-9a-f]{40}", pins.AFX_SAMPLE_COMMIT)
     assert all(re.fullmatch(r"[0-9a-f]{64}", h) for h in pins.AFX_SAMPLE_FILES.values())
     assert pins.TRT_WHEEL[1].endswith(pins.TRT_WHEEL[0]) and re.fullmatch(r"[0-9a-f]{64}", pins.TRT_WHEEL[2])
+
+
+def test_virtual_camera_registers_only_from_program_files(tmp_path, monkeypatch):
+    from openbroadcast.platform import vcam_install
+    pf = tmp_path / "Program Files"
+    user = tmp_path / "Users" / "me" / "AppData" / "Local" / "Programs"
+    for d in (pf, user):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("ProgramFiles", str(pf))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("ProgramW6432", raising=False)
+    assert vcam_install.protected_location(pf / "OpenBroadcast" / "_internal" / "vcam" / "x.dll")
+    assert not vcam_install.protected_location(user / "OpenBroadcast" / "_internal" / "vcam" / "x.dll")
+    assert not vcam_install.protected_location(tmp_path / "Program Files Evil" / "x.dll")
+
+
+def test_extracted_runtime_folders_are_tied_to_the_pinned_installer(tmp_path):
+    import pins
+    name = next(iter(pins.INSTALLERS))
+    calls = []
+
+    def unpack(d):
+        calls.append(d)
+        (d / "bin").mkdir(parents=True)
+        (d / "bin" / "x.dll").write_bytes(b"MZ")
+
+    folder = tmp_path / "rt"
+    pins.extracted(folder, "bin/x.dll", tmp_path / "i.exe", name, unpack)
+    pins.extracted(folder, "bin/x.dll", tmp_path / "i.exe", name, unpack)
+    assert len(calls) == 1                                   # reused while the marker matches
+    (folder / ".openbroadcast-source").write_text("0" * 64 + "  something else\n")
+    pins.extracted(folder, "bin/x.dll", tmp_path / "i.exe", name, unpack)
+    assert len(calls) == 2                                   # unpacked again otherwise
+
+
+def test_archive_redacts_the_input_photo_path(tmp_path):
+    (tmp_path / "logs").mkdir()
+    photo = r"D:\Pictures\holiday\me.jpg"
+    (tmp_path / "logs" / "c.log").write_text(f"reading {photo} and D:/Pictures/holiday/me.jpg\n", encoding="utf-8")
+    with zipfile.ZipFile(amd_validation.write_archive(tmp_path, (photo,))) as z:
+        log = z.read("logs/c.log").decode()
+    assert "holiday" not in log and log.count("<redacted>") == 2
+
+
+def test_corpus_export_never_deletes_an_unrelated_folder(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT / "compat" / "sasslift"))
+    import export_corpus
+
+    class _TC:
+        def available(self):
+            return True
+
+    monkeypatch.setattr(export_corpus, "Toolchain", _TC)
+    precious = tmp_path / "Documents"
+    precious.mkdir()
+    (precious / "thesis.docx").write_text("do not delete")
+    monkeypatch.setattr(sys, "argv", ["export_corpus.py", "--out", str(precious)])
+    assert export_corpus.main() == 2
+    assert (precious / "thesis.docx").read_text() == "do not delete"

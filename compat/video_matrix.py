@@ -125,11 +125,10 @@ def runtimes(root: Path, nvidia_files: str) -> tuple[dict[str, Path], dict]:
             src = pins.installer(name, root / "downloads", nvidia_files)
         except pins.PinError as e:
             sys.exit(f"{e}. NVIDIA's installer must be exactly the pinned one (compat/pins.py).")
-        dest = root / kind
-        if not (dest / ("NVVideoEffects.dll" if kind == "vfx" else "nvARPose.dll")).exists():
+        def unpack(d, src=src, name=name):
             print(f"  unpacking {name}", flush=True)
-            subprocess.run([seven_zip(), "x", "-y", f"-o{dest}", str(src)], check=True,
-                           stdout=subprocess.DEVNULL)
+            subprocess.run([seven_zip(), "x", "-y", f"-o{d}", str(src)], check=True, stdout=subprocess.DEVNULL)
+        dest = pins.extracted(root / kind, "NVVideoEffects.dll" if kind == "vfx" else "nvARPose.dll", src, name, unpack)
         out[kind] = dest
         record[kind] = {"installer": name, "bytes": src.stat().st_size, "sha256": pins.INSTALLERS[name][2]}
     return out, record
@@ -189,16 +188,19 @@ def harnesses(root: Path, harness_dir: str) -> dict[str, Path]:
                  "compat/maxine_harness/build.sh")
     z = fetch(asset["browser_download_url"], build / HARNESS_ASSET)
     side = assets.get(HARNESS_ASSET + ".sha256")
-    if side is not None:   # releases from this version on publish the archive's hash beside it
-        with urllib.request.urlopen(urllib.request.Request(side["browser_download_url"], headers=UA),
-                                    timeout=60) as r:
-            want = r.read().decode().split()[0].lower()
-        if sha256(z) != want:
-            z.unlink()
-            sys.exit(f"{HARNESS_ASSET}: SHA-256 does not match the published {want}; deleted, re-run to retry")
+    if side is None:
+        sys.exit(f"the release with {HARNESS_ASSET} publishes no .sha256 for it; not using it")
+    with urllib.request.urlopen(urllib.request.Request(side["browser_download_url"], headers=UA),
+                                timeout=60) as r:
+        want = r.read().decode().split()[0].lower()
+    if sha256(z) != want:
+        z.unlink()
+        sys.exit(f"{HARNESS_ASSET}: SHA-256 does not match the published {want}; deleted, re-run to retry")
     with zipfile.ZipFile(z) as zf:
+        if "SHA256SUMS" not in zf.namelist():
+            sys.exit(f"{HARNESS_ASSET} has no SHA256SUMS; not using it")
         zf.extractall(build)
-        sums = zf.read("SHA256SUMS").decode() if "SHA256SUMS" in zf.namelist() else ""
+        sums = zf.read("SHA256SUMS").decode()
     for line in sums.splitlines():   # the archive's own list: the extracted files are the built ones
         h, name = line.split()[:2]
         if sha256(build / name.lstrip("*")) != h.lower():

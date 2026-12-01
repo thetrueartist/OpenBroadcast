@@ -497,6 +497,9 @@ class VirtualKeyLight(VideoEffect):
         self.warmth = float(params.get("warmth", 0.5))
         self.strength = float(params.get("strength", 0.7))
         p = str(params.get("environmentPath", "") or "")
+        if p.startswith(("\\\\", "//")) or (p and not os.path.isabs(p)):
+            log.warning("virtual key light: ignoring environment %r (only local absolute paths)", p)
+            p = ""
         if p != self.env_path:
             self.env_path = p
             self._env = environment_sh(p) if p and os.path.isfile(p) else None

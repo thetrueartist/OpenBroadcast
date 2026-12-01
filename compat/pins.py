@@ -102,12 +102,26 @@ def installer(name: str, download_dir: Path, supplied_dir: str = "", log=print) 
         if not src.is_file():
             raise PinError(f"{name} is not in {supplied_dir}")
         check(src, want, f"{src} (supplied)")
-        if not dest.exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
         log(f"  using supplied {name}")
-        return dest
+        return src
     return fetch(url, dest, want, timeout=600, log=log)
+
+
+def extracted(folder: Path, sentinel: str, installer_path: Path, name: str, unpack) -> Path:
+    """`folder` unpacked from the pinned installer `name`. A folder left by an earlier run is reused
+    only if its marker names this installer's pinned hash and `sentinel` is there; otherwise it is
+    deleted and unpacked again with `unpack(folder)`."""
+    want = INSTALLERS[name][2]
+    marker = folder / ".openbroadcast-source"
+    if (folder / sentinel).exists() and marker.is_file() and marker.read_text().split()[:1] == [want]:
+        return folder
+    if folder.exists():
+        shutil.rmtree(folder)
+    unpack(folder)
+    if not (folder / sentinel).exists():
+        raise PinError(f"{name} did not unpack to {folder / sentinel}")
+    marker.write_text(f"{want}  {name}\n")
+    return folder
 
 
 def check_sample(root: Path) -> None:

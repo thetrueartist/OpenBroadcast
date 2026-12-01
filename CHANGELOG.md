@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Security
+
+An independent review of the code found nothing malicious (no telemetry, uploads, credential
+access, obfuscation or hidden behaviour) and these problems, all fixed:
+
+* **Virtual camera:** 1.0.0 could register it from a per-user install, a folder any program running
+  as you could change, yet Windows loads it into every program that lists cameras. It is now only
+  registered from Program Files (an all-users install). The installer also looked for it in the wrong
+  folder, so it was never offered. If you registered it from a 1.0.0 per-user install, unregister it
+  once from an administrator prompt:
+  `regsvr32 /u "%LOCALAPPDATA%\Programs\OpenBroadcast\_internal\vcam\UnityCaptureFilter64.dll"`.
+* **Agent gateway:** web pages on other local ports could call it; now only requests without a
+  browser origin or from the gateway's own origin are accepted. File jobs refuse network (UNC) and
+  relative paths, which could make Windows send your credentials to a host the caller chose, and an
+  explicit output path must have a media extension. The key light ignores network environment paths.
+* **Models:** a cached model is now used only if it matches its pinned SHA-256, not just its size.
+* **Hardware test:** supplied NVIDIA installers and runtime folders left by earlier runs are checked
+  against the pins again; the harness download must come with its published hash; the results archive
+  also redacts the 8.3 form of your home folder and the path of your `--input` photo.
+* **CI:** every workflow runs with a read-only token except the release's publish step; checkouts
+  do not store the token; workflow inputs reach shell commands only through environment variables.
+* "Launch when I sign in" is no longer ticked by default; the screenshot script uses a throwaway
+  profile; the corpus exporter refuses to delete a folder it did not create.
+
 ### Supply chain
 
 * Every download is pinned. The Windows build and the hardware test's bootstrap install exact

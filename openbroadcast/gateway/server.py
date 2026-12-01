@@ -60,6 +60,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return False
             if o.lower() not in {"127.0.0.1", "localhost", "::1"}:
                 return False
+            # a page on another local port (any local web server) is still another origin
+            try:
+                port = urlparse(origin).port
+            except ValueError:
+                return False
+            if port != self.server.server_address[1]:
+                return False
         return True
 
     def _send(self, code: int, body: Optional[bytes] = None, ctype: str = "application/json",

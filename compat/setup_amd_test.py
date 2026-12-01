@@ -108,9 +108,9 @@ def main() -> int:
             exe = pins.installer(name, dl, a.nvidia_files)
         except pins.PinError as e:
             sys.exit(f"{e}. NVIDIA's installer must be exactly the pinned one (compat/pins.py).")
-        x = root / f"afx-{arch}-extracted"
-        if not (x / "nv" / "bin" / "NVAudioEffects.dll").exists():
-            subprocess.run([sz, "x", "-y", f"-o{x}", str(exe)], check=True, stdout=subprocess.DEVNULL)
+        x = pins.extracted(root / f"afx-{arch}-extracted", "nv/bin/NVAudioEffects.dll", exe, name,
+                           lambda d, exe=exe: subprocess.run([sz, "x", "-y", f"-o{d}", str(exe)], check=True,
+                                                            stdout=subprocess.DEVNULL))
         subprocess.run([py, str(HERE / "afx_harness.py"), "prepare", "--redist", str(x), "--out",
                         str(root / f"afx-{arch}")], check=True)
     print("NVIDIA sample (MIT)")

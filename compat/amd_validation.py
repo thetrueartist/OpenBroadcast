@@ -331,16 +331,35 @@ def write_report(root: Path, record: dict) -> Path:
     return path
 
 
-def _private_patterns() -> list:
-    """Patterns that identify the user or machine, replaced in the archive: the home folder
-    (however its separators are written) anywhere, and the user, computer and domain names as
-    whole words only, so ordinary words that happen to contain them are left alone."""
+def _short_path(path: str) -> str:
+    """Windows' 8.3 short form of a path (C:\\Users\\JOHNSM~1), which tools sometimes log."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
+        return buf.value if 0 < n < len(buf) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _private_patterns(extra_paths: tuple = ()) -> list:
+    """Patterns that identify the user or machine, replaced in the archive: the home folder and any
+    extra paths (the --input photo), in their long and 8.3 short forms however their separators are
+    written, anywhere; and the user, computer and domain names as whole words only, so ordinary words
+    that happen to contain them are left alone."""
     import re
     pats = []
-    home = str(Path.home())
-    if len(home) > 3:
-        for form in {home, home.replace("\\", "/"), home.replace("\\", "\\\\")}:
-            pats.append(re.compile(re.escape(form), re.I))
+    paths = [str(Path.home())] + [str(p) for p in extra_paths if p]
+    for path in list(paths):
+        short = _short_path(path)
+        if short and short.lower() != path.lower():
+            paths.append(short)
+    for path in paths:
+        if len(path) > 3:
+            for form in {path, path.replace("\\", "/"), path.replace("\\", "\\\\")}:
+                pats.append(re.compile(re.escape(form), re.I))
     for var in ("USERNAME", "USER", "COMPUTERNAME", "USERDOMAIN"):
         v = os.environ.get(var, "")
         if len(v) >= 3:
@@ -348,14 +367,14 @@ def _private_patterns() -> list:
     return pats
 
 
-def write_archive(root: Path) -> Path:
+def write_archive(root: Path, extra_private: tuple = ()) -> Path:
     """results archive: reports, JSON, logs and processed audio of the public test clips. No
     binaries, models, images (the --input photo and video outputs), and with the user's home folder,
     user name and computer name replaced in every text file."""
     zpath = root / "amd_validation.zip"
     text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
     keep = text | {".wav"}
-    private = _private_patterns()
+    private = sorted(_private_patterns(extra_private), key=lambda p: -len(p.pattern))
     tops = ("report.md", "amd_validation.json", "translator_selftest.json", "state.json", "gpu",
             "logs", "part_a", "part_b", "part_c")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
@@ -423,7 +442,7 @@ def main() -> int:
         state_path.write_text(json.dumps(state, indent=1, default=str), encoding="utf-8")
         report = write_report(root, record)
         (root / "amd_validation.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
-        zpath = write_archive(root)
+        zpath = write_archive(root, (a.input, str(Path(a.input).resolve()) if a.input else ""))
         print(f"\nreport: {report}\nsend back: {zpath}")
         return rc
 

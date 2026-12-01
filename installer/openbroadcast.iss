@@ -1,6 +1,7 @@
 ; Inno Setup script — built by .github/workflows/build-windows.yml
 #define AppName "OpenBroadcast"
-#define HaveVcam FileExists(AddBackslash(SourcePath) + "..\dist\OpenBroadcast\vcam\UnityCaptureFilter64.dll")
+; PyInstaller 6 puts data files under _internal\
+#define HaveVcam FileExists(AddBackslash(SourcePath) + "..\dist\OpenBroadcast\_internal\vcam\UnityCaptureFilter64.dll")
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
@@ -29,7 +30,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
-Name: "startup"; Description: "Launch {#AppName} when I sign in (recommended, keeps the virtual camera and mic ready)"; GroupDescription: "Startup:"
+Name: "startup"; Description: "Launch {#AppName} when I sign in (keeps the virtual camera and mic ready)"; GroupDescription: "Startup:"; Flags: unchecked
 #if HaveVcam
 Name: "vcam"; Description: "Install the ""Camera ({#AppName})"" virtual camera"; GroupDescription: "Virtual devices:"; Check: IsAdminInstallMode
 #endif
@@ -47,13 +48,13 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 #if HaveVcam
-Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""/i:UnityCaptureName=Camera ({#AppName})"" ""{app}\vcam\UnityCaptureFilter64.dll"""; Tasks: vcam; Flags: runhidden
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""/i:UnityCaptureName=Camera ({#AppName})"" ""{app}\vcam\UnityCaptureFilter32.dll"""; Tasks: vcam; Flags: runhidden; Check: IsWin64
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""/i:UnityCaptureName=Camera ({#AppName})"" ""{app}\_internal\vcam\UnityCaptureFilter64.dll"""; Tasks: vcam; Flags: runhidden
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""/i:UnityCaptureName=Camera ({#AppName})"" ""{app}\_internal\vcam\UnityCaptureFilter32.dll"""; Tasks: vcam; Flags: runhidden; Check: IsWin64
 #endif
 Filename: "{app}\OpenBroadcast.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 #if HaveVcam
-Filename: "{sys}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter64.dll"""; Flags: runhidden; RunOnceId: "vcam64"; Check: IsAdminInstallMode
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter32.dll"""; Flags: runhidden; RunOnceId: "vcam32"; Check: IsWin64 and IsAdminInstallMode
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s /u ""{app}\_internal\vcam\UnityCaptureFilter64.dll"""; Flags: runhidden; RunOnceId: "vcam64"; Check: IsAdminInstallMode
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s /u ""{app}\_internal\vcam\UnityCaptureFilter32.dll"""; Flags: runhidden; RunOnceId: "vcam32"; Check: IsWin64 and IsAdminInstallMode
 #endif

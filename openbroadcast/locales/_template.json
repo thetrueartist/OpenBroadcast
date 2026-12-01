@@ -167,6 +167,7 @@
  "Noise removal": "",
  "Noise removal / Studio voice": "",
  "None": "",
+ "Not available: {reason}.": "",
  "Not downloaded": "",
  "Not recommended to use with games or GPU intensive apps.": "",
  "Not running": "",
@@ -318,6 +319,7 @@
  "none — turn on a microphone effect": "",
  "skipped": "",
  "stdio command (for clients without HTTP)": "",
+ "this copy of OpenBroadcast is not under Program Files; the virtual camera is installed only with an all-users install, because Windows loads it into every program that uses a camera": "",
  "{app} creates 'Microphone ({app})' and 'Speakers ({app})' through PipeWire/PulseAudio automatically (pactl).": "",
  "{app} upgrades your camera, microphone and speakers with AI effects — noise removal, room echo removal, studio voice, virtual backgrounds, eye contact, auto frame, virtual key light and more. Effects run on your AMD Radeon GPU through DirectML (Windows) or ROCm (Linux), and fall back to the CPU anywhere else.": "",
  "{ready} of {total} downloaded": ""

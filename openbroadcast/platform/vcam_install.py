@@ -15,8 +15,31 @@ def filter_dlls() -> list[Path]:
     return [p for p in (d / "UnityCaptureFilter64.dll", d / "UnityCaptureFilter32.dll") if p.is_file()]
 
 
+def protected_location(path: Path) -> bool:
+    """Whether `path` is under Program Files, which only administrators can change. Registering a
+    DirectShow filter loads it into every program that lists cameras, elevated ones and other users'
+    included, so it must not come from a folder the user (or anything running as the user) can
+    write to, such as a per-user install under %LOCALAPPDATA%."""
+    roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")]
+    try:
+        p = path.resolve()
+        return any(r and p.is_relative_to(Path(r).resolve()) for r in roots)
+    except OSError:
+        return False
+
+
 def available() -> bool:
-    return sys.platform == "win32" and bool(filter_dlls())
+    """The bundled filter can be registered: Windows, the DLLs present, in a protected location."""
+    dlls = filter_dlls()
+    return sys.platform == "win32" and bool(dlls) and all(protected_location(d) for d in dlls)
+
+
+def unavailable_reason() -> str:
+    if sys.platform != "win32" or not filter_dlls():
+        return ""
+    from ..i18n import tr
+    return tr("this copy of OpenBroadcast is not under Program Files; the virtual camera is installed only "
+              "with an all-users install, because Windows loads it into every program that uses a camera")
 
 
 def _regsvr(dll: Path, uninstall: bool) -> bool:

@@ -79,9 +79,10 @@ for any feature until the hardware test has been run.
 
 1. Download `OpenBroadcast-Setup-<version>.exe` (or the portable zip) from
    [Releases](https://github.com/thetrueartist/OpenBroadcast/releases). The models are bundled.
-   Installing for yourself needs no administrator rights; installing for all users also offers the
-   **Camera (OpenBroadcast)** virtual camera (it can be added later from Settings › Virtual devices, which
-   asks for elevation once).
+   Installing for yourself needs no administrator rights. The **Camera (OpenBroadcast)** virtual camera
+   comes only with an install for all users (in Program Files), because Windows loads it into every
+   program that uses a camera; it is offered by the installer and can be added later from
+   Settings › Virtual devices.
 2. Virtual microphone: install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free).
    OpenBroadcast sends your processed mic into `CABLE Input`; in Discord, Zoom, Teams or OBS choose
    `CABLE Output` as the microphone.
@@ -292,9 +293,9 @@ python -m pytest -q
 | workflow | what it does |
 |---|---|
 | CI | test suite on Ubuntu and Windows |
-| Build Windows | PyInstaller app, Inno Setup installer and portable zip, smoke test; attached to a release when it is published |
-| ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; attached to a release when it is published |
-| Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; attached to a release when it is published |
+| Build Windows | PyInstaller app, Inno Setup installer and portable zip, smoke test; built for each release by the Release workflow |
+| ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; built for each release by the Release workflow |
+| Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; built for each release by the Release workflow |
 | Release | runs the three builds above and publishes a release with all their files and `SHA256SUMS` |
 
 Dependencies of the Windows build are locked with wheel hashes in `locks/` (regenerate with
@@ -304,8 +305,17 @@ Dependencies of the Windows build are locked with wheel hashes in `locks/` (rege
 A release is made by running the **Release** workflow (Actions › Release › Run workflow) with the
 version: it builds the installer, the portable zip, the patched ZLUDA and the harnesses from one
 commit, checks them, and publishes `vX.Y.Z` with `docs/release-notes/X.Y.Z.md` as its description.
-Publishing a release by hand on GitHub also starts the three build workflows, which attach their files.
+It is the only workflow with write access; the builds themselves run with a read-only token.
 [CHANGELOG.md](CHANGELOG.md) lists the changes.
+
+## Security
+
+The code was reviewed independently for malicious or unsafe behaviour (findings and fixes in
+[CHANGELOG.md](CHANGELOG.md)). The app contacts the network only to download its models, each
+checked against a pinned SHA-256; it sends nothing. The agent gateway listens on `127.0.0.1` only
+and refuses web pages and network paths; any program running as you can still use it, as with
+Broadcast's own, so turn it off in Settings if you do not use AI agents. Every download the build and
+the hardware test make is pinned ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ## Licences and disclaimer
 

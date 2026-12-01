@@ -198,6 +198,9 @@ class SettingsPage(QWidget):
                 else tr("Virtual camera registration was cancelled."), "info"))
             d.row("Named virtual camera", ib, "Registers the bundled virtual camera driver (asks for administrator "
                                               "permission once). No OBS needed.")
+        elif vcam_install.unavailable_reason():
+            d.row("Named virtual camera", QWidget(),
+                  tr("Not available: {reason}.", reason=vcam_install.unavailable_reason()))
         if sys.platform == "win32":
             links = QHBoxLayout()
             for text, url in (("Get VB-Audio Cable", "https://vb-audio.com/Cable/"),

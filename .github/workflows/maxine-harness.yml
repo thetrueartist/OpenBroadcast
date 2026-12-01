@@ -9,17 +9,20 @@ on:
     paths:
       - "compat/maxine_harness/**"
       - ".github/workflows/maxine-harness.yml"
-  # publishing a release (on GitHub or through its API) builds and attaches this workflow's files
-  release:
-    types: [published]
   workflow_dispatch:
   # also run as a step of the Release workflow, which collects every build's files
   workflow_call:
+# read-only token: these workflows build and test; only release.yml publishes
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: MinGW-w64
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: Build
@@ -34,12 +37,5 @@ jobs:
         with:
           name: maxine-harness-win64
           path: |
-            maxine-harness-win64.zip
-            maxine-harness-win64.zip.sha256
-      - name: Release
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          files: |
             maxine-harness-win64.zip
             maxine-harness-win64.zip.sha256
