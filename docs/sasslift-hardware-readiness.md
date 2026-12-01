@@ -38,9 +38,9 @@ device and driver details, and any crash output.
 
 ## What it tests
 
-The corpus has 83 kernels: 53 written by hand to cover specific instruction semantics and 30 produced by
-the fuzzer. Together they use 221 distinct opcode-and-modifier forms across 6,360 SASS instructions. Nine
-use shared memory (one of them sized at launch) and twelve run as whole warps (tensor cores, shuffles,
+The corpus has 87 kernels: 57 written by hand to cover specific instruction semantics and 30 produced by
+the fuzzer. Together they use 231 distinct opcode-and-modifier forms across 6,976 SASS instructions. Nine
+use shared memory (one of them sized at launch) and thirteen run as whole warps (tensor cores, shuffles,
 matrix loads). Each kernel comes with its lifted PTX, NVIDIA's own PTX for the same source, the input
 buffers and the expected outputs.
 
@@ -55,16 +55,17 @@ time for the first and second load of the same PTX, and device, driver and HIP v
 
 ## Expected results
 
-With this repository's patched ZLUDA: 87 of 87 correct (83 kernels and 4 rewritten variants). Upstream
+With this repository's patched ZLUDA: 91 of 91 correct (87 kernels and 4 rewritten variants). Upstream
 ZLUDA has not been tried on this corpus; it lacks `%clock64` (`warp_sync_clock`) and several `mma`
-forms, so some failures there are expected. A `--simulate` run of the script passes 87 of 87.
+forms, so some failures there are expected. A `--simulate` run of the script passed 87 of 87 on the
+previous 83-kernel corpus.
 
 Expected values come from running NVIDIA's PTX in this project's interpreter. A kernel is only included if
 its lifted PTX gives the same results in the interpreter, and, where one exists, if both match an
 independent NumPy model. A wrong result on the GPU therefore points at the GPU, the driver or ZLUDA
 rather than at the expected values.
 
-Fifteen kernels contain `MUFU`, the hardware approximation unit, whose exact results differ between
+Nineteen kernels contain `MUFU`, the hardware approximation unit, whose exact results differ between
 vendors. Their float outputs are compared with a tolerance of about 8 ulp, and the report lists which
 outputs were compared that way. Integer outputs are always compared exactly: integer division also uses
 a `MUFU.RCP` estimate, but corrects the quotient exactly afterwards.
@@ -75,10 +76,10 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 
 | claim | evidence |
 |---|---|
-| Lifted PTX computes what the SASS computes | 53 of 53 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| Lifted PTX computes what the SASS computes | 57 of 57 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
 | The `wmma`/`red` rewrite matches ptxas | Every f16 `wmma` form and the `red` forms NVIDIA's runtimes use give bit-identical results to ptxas's sm_86 SASS for the same kernels (lifted), and the matrix products match NumPy. Mutations of the fragment layout are detected. |
 | Holds on unusual inputs | About 12,800 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 1,000 found no mismatches. |
-| ZLUDA accepts the lifted PTX | 83 of 83 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
+| ZLUDA accepts the lifted PTX | 87 of 87 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
 | Unsupported input is rejected | Unknown opcodes and modifiers are rejected by name; 11 kinds of malformed input are tested. |

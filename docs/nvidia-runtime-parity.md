@@ -53,16 +53,16 @@ and SASS-only kernels translated out of those the run used.
 | Room echo removal | AFX dereverb_48k | whole file processed | 48/48; 38/38 | not tested | |
 | Noise and echo removal | AFX dereverb_denoiser_48k | whole file processed | 44/44; 31/31 | not tested | |
 | Studio Voice | none public | - | - | - | **not available**: no Studio Voice model in any public AFX package |
-| Audio super resolution (not a Broadcast feature) | AFX superres_16kto48k | stops in initialisation (NULL call after the driver's integrity check) | 25/25 of what loaded; 8/18 kernels | not tested | 10 kernels: 6 inline `FMUL.RZ` refinements, 3 `FCHK` without a slow path, 1 other; the crash needs a backtrace |
+| Audio super resolution (not a Broadcast feature) | AFX superres_16kto48k | stops in initialisation (NULL call after the driver's integrity check) | 34/34 of what loaded; 18/18 kernels | not tested | the crash needs a backtrace; the 10 kernels refused before were `__sinf` misread as a MUFU refinement and the `-ftz` division slow path, both handled now |
 | Background removal | VFX GreenScreen, modes 0-3 | runs | mode 0 52/52, 14/14; mode 1 67/67, 22/22; mode 2 53/53, 14/14; mode 3 65/65, 20/20 | not tested | |
 | Background replacement | GreenScreen + compositing (NvCVImage) | segmentation runs | as above | not tested | compositing path not exercised by the harness |
 | Background blur | VFX BackgroundBlur (+ GreenScreen mask) | runs | 4/4 (PTX only) | not tested | |
 | Video noise removal | VFX Denoising | runs | strength 0: 23/23, 9/9; strength 1: 24/24, 10/10 | not tested | |
-| Video super resolution | VFX SuperRes / Upscale | runs | _pending_ | not tested | Broadcast 2.3's "RTX Video Super Resolution" may use a different (NGX) model |
-| Video artifact reduction | VFX ArtifactReduction | runs | _pending_ | not tested | not a separate Broadcast toggle |
-| Auto frame | AR FaceBoxDetection (+ BodyDetection) | runs | _pending_ | not tested | the framing logic is the application's |
-| Eye contact | AR GazeRedirection (with LandmarkDetection) | runs | _pending_ | not tested | |
-| Face expressions / body pose (AR features, not Broadcast toggles) | AR FaceExpressions, BodyPoseEstimation | runs | _pending_ | not tested | |
+| Video super resolution | VFX SuperRes / Upscale | runs | SuperRes mode 0: 18/18, 10/10; mode 1: 18/18, 10/10; Upscale: 2/2 (PTX only; its `wmma` and `tld4`, see below) | not tested | Broadcast 2.3's "RTX Video Super Resolution" may use a different (NGX) model; Upscale's texture gather is not checked numerically offline |
+| Video artifact reduction | VFX ArtifactReduction | runs | mode 0: 12/12; mode 1: 11/11 (PTX only) | not tested | not a separate Broadcast toggle |
+| Auto frame | AR FaceBoxDetection (+ BodyDetection) | runs | FaceBox: 25/25, 2/2; BodyDetection: 31/31, 7/7 (its `red` rewritten) | not tested | the framing logic is the application's |
+| Eye contact | AR GazeRedirection (with LandmarkDetection) | runs | LandmarkDetection: 60/60, 33/33; GazeRedirection: 110/110, 43/43 | not tested | |
+| Face expressions / body pose (AR features, not Broadcast toggles) | AR FaceExpressions, BodyPoseEstimation | runs | FaceExpressions: 68/68, 32/32; BodyPoseEstimation: 74/74, 30/30 | not tested | |
 | Virtual key light | none public | - | - | - | **not available**: no relighting effect in the public VFX/AR runtimes |
 | Low-light enhancement | none public | - | - | - | **not available** |
 | Vignette | Broadcast's own shader code | - | the core's own kernels ship PTX (sm_52) [S] | - | the core itself cannot be run (below) |
