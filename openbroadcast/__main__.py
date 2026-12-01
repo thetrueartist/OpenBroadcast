@@ -69,6 +69,11 @@ def _process_cli(args) -> int:
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--nvidia-worker"]:
+        # the NVIDIA worker process (openbroadcast/nvidia/worker), started by the app itself
+        from .nvidia.worker.server import main as worker_main
+        return worker_main(argv[1:])
     ap = argparse.ArgumentParser(prog="openbroadcast")
     ap.add_argument("--minimized", action="store_true")
     ap.add_argument("--launch-hidden", action="store_true", help="alias of --minimized")

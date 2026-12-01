@@ -62,6 +62,11 @@ def load_video_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
     loadable; (None, None) if OpenBroadcast's engine is chosen."""
     if setting_engine != "nvidia":
         return None, None
+    if video_factory() is not None:               # NVIDIA's runtime in the worker process
+        try:
+            return video_factory()(), None
+        except Exception as e:  # noqa: BLE001
+            return None, str(e)
     runtime = vfx_runtime_dir(setting_dir)
     if runtime is None:
         why = "no NVIDIA Video Effects folder is set (Settings > AI processing)"
@@ -92,6 +97,11 @@ def load_ar_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
     """As load_video_engine, for NVIDIA's AR features (auto frame, eye contact)."""
     if setting_engine != "nvidia":
         return None, None
+    if ar_factory() is not None:
+        try:
+            return ar_factory()(), None
+        except Exception as e:  # noqa: BLE001
+            return None, str(e)
     runtime = ar_runtime_dir(setting_dir)
     if runtime is None:
         return None, "no NVIDIA AR folder is set (Settings > AI processing)"

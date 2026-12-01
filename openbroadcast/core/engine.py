@@ -45,6 +45,10 @@ class Engine:
         self._spk_lock = threading.Lock()
         self._cam_config = None
         self.started = False
+        from ..nvidia.worker.service import NvidiaService
+        from .paths import logs_dir
+        self.nvidia = NvidiaService(self._nvidia_launch, self._nvidia_runtimes, self._on_nvidia_change,
+                                    logs_dir() / "nvidia-worker.log")
         self.state.subscribe(self._on_state)
 
     # ----------------------------------------------------------------- events
@@ -71,6 +75,7 @@ class Engine:
         if self.started:
             return
         self.started = True
+        self._apply_nvidia()
         if self.enable_audio:
             self._start_audio()
         if self.enable_video:
@@ -118,8 +123,51 @@ class Engine:
             self.files.shutdown()
         if self.gateway is not None:
             self.gateway.stop()
+        self.nvidia.stop()
+        from .. import nvidia
+        nvidia.set_factories()
         self.state.flush()
         self.started = False
+
+    # ----------------------------------------------------------------- NVIDIA
+    def _nvidia_launch(self):
+        from ..nvidia import runtime_env
+        return runtime_env.launch_spec(self.state.settings())
+
+    def _nvidia_runtimes(self) -> dict:
+        from ..nvidia import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
+        s = self.state.settings()
+        dirs = {"afx": afx_runtime_dir(s.get("nvidia_afx_dir") or None),
+                "vfx": vfx_runtime_dir(s.get("nvidia_vfx_dir") or None),
+                "ar": ar_runtime_dir(s.get("nvidia_ar_dir") or None)}
+        return {k: str(v) if v else None for k, v in dirs.items()}
+
+    def _apply_nvidia(self) -> None:
+        """NVIDIA modes: NVIDIA's effects come from the worker process, which starts in the
+        background; open models only: no worker."""
+        from .. import nvidia
+        if modes.wants_nvidia(modes.mode(self.state.settings())):
+            nvidia.set_factories(audio=self.nvidia.audio, video=self.nvidia.video, ar=self.nvidia.ar)
+            self.nvidia.ensure_started()
+        else:
+            nvidia.set_factories()
+            self.nvidia.stop()
+
+    def _on_nvidia_change(self) -> None:
+        """The worker became ready, failed or restarted: rebuild the effects so each one runs, and
+        reports, what is now available."""
+        self.emit("nvidia", self.nvidia.status())
+        if not self.started:
+            return
+        s = self.state.settings()
+        m = modes.mode(s)
+        for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):
+            if route is not None:
+                route.chain.reload(modes.legacy_engine(m), s.get("nvidia_afx_dir") or "",
+                                   strict=m == modes.NVIDIA_ONLY)
+                self._apply_audio_effects(section)
+        if self.video is not None:
+            self._apply_video_engine()
 
     # ---------------------------------------------------------------- audio
     def _start_audio(self) -> None:
@@ -364,6 +412,12 @@ class Engine:
                 self.video.vcam.enabled = p["virtual_camera_backend"] != "none"
             if ("inference_mode" in p or "nvidia_vfx_dir" in p or "nvidia_ar_dir" in p) and self.video is not None:
                 self._apply_video_engine()
+            if any(k in p for k in ("inference_mode", "nvidia_afx_dir", "nvidia_vfx_dir", "nvidia_ar_dir",
+                                    "hip_dir", "nvdisasm_path")):
+                if any(k in p for k in ("nvidia_afx_dir", "nvidia_vfx_dir", "nvidia_ar_dir", "hip_dir",
+                                        "nvdisasm_path")):
+                    self.nvidia.stop()            # restart with the new runtimes
+                self._apply_nvidia()
             if "inference_mode" in p or "nvidia_afx_dir" in p:
                 s = self.state.settings()
                 for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):

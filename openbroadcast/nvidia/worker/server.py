@@ -1,0 +1,278 @@
+"""The NVIDIA worker process: hosts NVIDIA's runtimes for the application.
+
+    <python or OpenBroadcast.exe> -m openbroadcast.nvidia.worker --address ADDR --family F --parent PID
+
+On an AMD GPU the application starts it under ZLUDA (openbroadcast/nvidia/runtime_env.py), so the
+CUDA calls NVIDIA's runtimes make reach the AMD GPU and their SASS-only modules go through the
+translator. A crash, hang or driver fault here ends this process only; the application notices,
+reports it per effect and can start a new one.
+
+The process listens on ADDR (private to this user, authenticated with the key in
+OPENBROADCAST_WORKER_KEY) and serves each connection on its own thread, so audio and video never
+wait for each other. It exits when its parent does.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import sys
+import threading
+import time
+import traceback
+from multiprocessing.connection import Listener
+from pathlib import Path
+
+import numpy as np
+
+from . import protocol
+
+FAKE_ENV = "OPENBROADCAST_WORKER_FAKE"
+
+#: what each kind of object may be asked to do
+METHODS = {
+    "afx": {"configure", "process", "reset"},
+    "vfx": {"matte", "blur", "denoise", "composite", "remove"},
+    "ar": {"face_boxes", "eye_contact"},
+}
+
+
+def _fake_enabled() -> bool:
+    """A stand-in for NVIDIA's runtimes, for testing the transport and crash handling only. It is
+    reachable only through this environment variable, and every object it makes says so."""
+    return os.environ.get(FAKE_ENV) == "1"
+
+
+class _FakeAudio:
+    model_name = "FAKE (transport test, not NVIDIA)"
+    latency = 0
+    frame = 480
+
+    def __init__(self, effect_id: str, runtime: str):
+        self.effect_id = effect_id
+        self.gain = 0.5
+
+    def configure(self, params):
+        if params.get("crash"):
+            os._exit(3)
+        if params.get("hang"):
+            time.sleep(3600)
+        self.gain = 0.5 * float(params.get("strength", 1.0))
+
+    def process(self, x):
+        return np.asarray(x, np.float32) * self.gain
+
+    def reset(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class _FakeVideo:
+    model_name = "FAKE (transport test, not NVIDIA)"
+
+    def __init__(self, runtime: str):
+        pass
+
+    def matte(self, frame, mode=0):
+        return np.full(frame.shape[:2], 0.5, np.float32)
+
+    def blur(self, frame, matte, strength):
+        return (255 - frame).astype(np.uint8)
+
+    def denoise(self, frame, strength):
+        return frame // 2
+
+    def composite(self, frame, matte, background):
+        return background.copy()
+
+    def remove(self, frame, matte, color_bgr):
+        out = np.empty_like(frame)
+        out[:] = np.asarray(color_bgr, np.uint8)
+        return out
+
+    def face_boxes(self, frame):
+        return [(10.0, 20.0, 30.0, 40.0)]
+
+    def eye_contact(self, frame):
+        return frame.copy()
+
+    def close(self):
+        pass
+
+
+def _make(kind: str, params: dict):
+    runtime = str(params.get("runtime", ""))
+    if _fake_enabled():
+        if kind == "afx":
+            return _FakeAudio(str(params.get("effect_id", "")), runtime)
+        return _FakeVideo(runtime)
+    if kind == "afx":
+        from ..afx import MaxineAudioEffect
+        return MaxineAudioEffect(str(params["effect_id"]), Path(runtime))
+    if kind == "vfx":
+        from ..vfx import MaxineVideo
+        return MaxineVideo(Path(runtime))
+    if kind == "ar":
+        from ..ar import MaxineAR
+        return MaxineAR(Path(runtime))
+    raise ValueError(f"unknown object kind {kind!r}")
+
+
+def _info(obj) -> dict:
+    return {k: getattr(obj, k) for k in ("model_name", "latency") if isinstance(getattr(obj, k, None), (str, int))}
+
+
+def cuda_probe() -> dict:
+    """What the CUDA driver this process sees reports (ZLUDA's, under ZLUDA): for diagnostics."""
+    out: dict = {}
+    try:
+        lib = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    except OSError as e:
+        return {"error": f"no CUDA driver: {e}"}
+    try:
+        r = lib.cuInit(0)
+        if r != 0:
+            return {"error": f"cuInit returned {r}"}
+        v, n = ctypes.c_int(), ctypes.c_int()
+        lib.cuDriverGetVersion(ctypes.byref(v))
+        lib.cuDeviceGetCount(ctypes.byref(n))
+        out.update(driver_version=v.value, devices=n.value)
+        if n.value:
+            dev = ctypes.c_int()
+            lib.cuDeviceGet(ctypes.byref(dev), 0)
+            name = ctypes.create_string_buffer(256)
+            lib.cuDeviceGetName(name, 256, dev)
+            mem = ctypes.c_size_t()
+            fn = getattr(lib, "cuDeviceTotalMem_v2", None) or lib.cuDeviceTotalMem
+            fn(ctypes.byref(mem), dev)
+            major, minor = ctypes.c_int(), ctypes.c_int()
+            lib.cuDeviceGetAttribute(ctypes.byref(major), 75, dev)   # COMPUTE_CAPABILITY_MAJOR
+            lib.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev)   # COMPUTE_CAPABILITY_MINOR
+            out.update(name=name.value.decode(errors="replace"), memory_mb=mem.value >> 20,
+                       compute_capability=f"{major.value}.{minor.value}")
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def _hello() -> dict:
+    return {"ok": True, "pid": os.getpid(), "python": sys.version.split()[0], "fake": _fake_enabled(),
+            "zluda": bool(os.environ.get("ZLUDA_SASS_TRANSLATOR")),
+            "cuda": {"error": "not probed (test stand-in)"} if _fake_enabled() else cuda_probe()}
+
+
+def serve(conn) -> None:
+    objs: dict[int, tuple[str, object]] = {}
+    blocks: dict[str, object] = {}
+    next_id = 1
+    while True:
+        try:
+            msg = protocol.recv(conn)
+        except (EOFError, OSError):
+            break
+        except ValueError as e:
+            protocol.send(conn, {"ok": False, "error": f"malformed request: {e}"})
+            continue
+        op = msg.get("op")
+        try:
+            if op == "hello":
+                protocol.send(conn, _hello())
+            elif op == "open":
+                kind = msg.get("kind")
+                if kind not in METHODS:
+                    raise ValueError(f"unknown object kind {kind!r}")
+                obj = _make(kind, msg.get("params") or {})
+                oid, next_id = next_id, next_id + 1
+                objs[oid] = (kind, obj)
+                protocol.send(conn, {"ok": True, "id": oid, "info": _info(obj)})
+            elif op == "call":
+                kind, obj = objs[int(msg["id"])]
+                method = msg.get("method")
+                if method not in METHODS[kind]:
+                    raise ValueError(f"{kind} has no method {method!r}")
+                name = str(msg.get("shm", ""))
+                if name and name not in blocks:
+                    for old in list(blocks):        # the channel replaced its block
+                        blocks.pop(old).close()
+                    blocks[name] = protocol.attach(name)
+                buf = blocks[name].buf if name else memoryview(b"")
+                arrays = protocol.unpack(buf, msg.get("arrays") or [])
+                args = msg.get("args") or {}
+                if not isinstance(args, dict):
+                    raise ValueError("args must be an object")
+                if method == "configure":
+                    getattr(obj, method)(args)
+                    res = None
+                else:
+                    res = getattr(obj, method)(*arrays, **args)
+                if isinstance(res, np.ndarray):
+                    protocol.send(conn, {"ok": True, "arrays": protocol.pack(buf, [res])})
+                else:
+                    value = [list(map(float, b)) for b in res] if isinstance(res, list) else None
+                    protocol.send(conn, {"ok": True, "value": value})
+            elif op == "close":
+                kind, obj = objs.pop(int(msg["id"]), (None, None))
+                if obj is not None:
+                    obj.close()
+                protocol.send(conn, {"ok": True})
+            elif op == "shutdown":
+                protocol.send(conn, {"ok": True})
+                os._exit(0)
+            elif op == "crash" and _fake_enabled():
+                os._exit(3)
+            else:
+                raise ValueError(f"unknown operation {op!r}")
+        except Exception as e:  # noqa: BLE001
+            tb = traceback.extract_tb(e.__traceback__)
+            where = f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""
+            try:
+                protocol.send(conn, {"ok": False, "error": f"{type(e).__name__}: {e}{where}"})
+            except OSError:
+                break
+    for _, obj in objs.values():
+        try:
+            obj.close()
+        except Exception:  # noqa: BLE001
+            pass
+    for b in blocks.values():
+        b.close()
+
+
+def _watch_parent(pid: int) -> None:
+    """Exit when the application exits, however it ends."""
+    if sys.platform == "win32":
+        k32 = ctypes.WinDLL("kernel32")
+        h = k32.OpenProcess(0x00100000, False, pid)          # SYNCHRONIZE
+        if h:
+            k32.WaitForSingleObject(h, 0xFFFFFFFF)
+            os._exit(0)
+    while True:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            os._exit(0)
+        time.sleep(1.0)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="openbroadcast-nvidia-worker")
+    ap.add_argument("--address", required=True)
+    ap.add_argument("--family", required=True, choices=["AF_PIPE", "AF_UNIX"])
+    ap.add_argument("--parent", type=int, required=True)
+    a = ap.parse_args(argv)
+    key = os.environ.pop(protocol.KEY_ENV, "")
+    if len(key) != 64:
+        print("missing worker key", file=sys.stderr)
+        return 2
+    listener = Listener(a.address, a.family, authkey=bytes.fromhex(key))
+    threading.Thread(target=_watch_parent, args=(a.parent,), daemon=True).start()
+    print(f"worker {os.getpid()} listening", file=sys.stderr, flush=True)
+    while True:
+        try:
+            conn = listener.accept()
+        except Exception as e:  # noqa: BLE001  (a client that failed authentication)
+            print(f"rejected a connection: {type(e).__name__}", file=sys.stderr, flush=True)
+            continue
+        threading.Thread(target=serve, args=(conn,), daemon=True).start()
