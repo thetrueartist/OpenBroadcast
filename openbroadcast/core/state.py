@@ -47,6 +47,9 @@ DEFAULT_SETTINGS = {
     # "openbroadcast" runs the open models, "nvidia" runs NVIDIA's where a public model exists
     "audio_engine": "openbroadcast",
     "nvidia_afx_dir": "",
+    # and the Video Effects runtime: background matte, background blur, video noise removal
+    "video_engine": "openbroadcast",
+    "nvidia_vfx_dir": "",
 }
 
 

@@ -262,5 +262,8 @@ class VideoPipeline:
                 "outFps": round(self.stats["outFps"], 1), "procMs": round(self.stats["procMs"], 1),
                 "effects": self.runner.enabled_ids + (["video_frame_generation"] if self.framegen else []),
                 "effectMs": {k: round(v, 1) for k, v in self.runner.timings.items()},
-                "segmenter": self.runner.hub.segmenter_backend, "virtualCamera": self.vcam.device_name,
+                "segmenter": self.runner.hub.segmenter_backend,
+                # "nvidia-maxine" when NVIDIA's video models run the matte, blur and denoising
+                "engine": "nvidia-maxine" if self.runner.hub.maxine is not None else "openbroadcast",
+                "virtualCamera": self.vcam.device_name,
                 "virtualCameraError": self.vcam.error, "error": self.capture.error}

@@ -269,6 +269,14 @@ class VisionContext:
     def mask(self, mode: Optional[str] = None) -> Optional[np.ndarray]:
         if not self._mask_done:
             self._mask_done = True
+            maxine = self.hub.maxine
+            if maxine is not None:
+                try:   # NVIDIA's matte is full resolution and already refined
+                    self._mask = maxine.matte(self.frame, 1 if mode == "performance" else 0)
+                    return self._mask
+                except Exception as e:  # noqa: BLE001
+                    log.warning("NVIDIA GreenScreen failed (%s); using OpenBroadcast's segmentation", e)
+                    self.hub.set_maxine(None)
             low = self.hub.segment(self.frame, mode)
             self._mask = refine_mask(self.frame, low) if low is not None else None
         return self._mask
@@ -300,8 +308,28 @@ class VisionHub:
         self._face_cache: list[Face] = []
         self._face_age = 99
         self.face_interval = 2  # detect every N frames, track in between
+        #: NVIDIA's original video models (openbroadcast.nvidia.vfx.MaxineVideo), when the user has
+        #: chosen that engine; the matte then comes from NVIDIA's GreenScreen
+        self.maxine = None
+        self._retired: list = []
+
+    def set_maxine(self, maxine) -> None:
+        """Swap the NVIDIA engine. The old one is closed by the pipeline thread at its next frame
+        (context()), never while a frame may still be using it."""
+        with self._lock:
+            if self.maxine is not None and self.maxine is not maxine:
+                self._retired.append(self.maxine)
+            self.maxine = maxine
+
+    @property
+    def matte_backend(self) -> str:
+        return "nvidia-maxine" if self.maxine is not None else self.segmenter_backend
 
     def context(self, frame: np.ndarray) -> VisionContext:
+        with self._lock:
+            retired, self._retired = self._retired, []
+        for old in retired:
+            old.close()
         return VisionContext(self, frame)
 
     def segment(self, frame: np.ndarray, mode: Optional[str]) -> Optional[np.ndarray]:

@@ -137,6 +137,19 @@ class SettingsPage(QWidget):
         self.afx_btn.clicked.connect(self._choose_afx)
         p.row("NVIDIA Audio Effects folder", self.afx_btn, "The folder holding NVAudioEffects.dll and its models "
                                                          "folder, from NVIDIA's public Audio Effects download.")
+        ve = QComboBox()
+        ve.addItem(tr("OpenBroadcast models"), "openbroadcast")
+        ve.addItem(tr("NVIDIA Maxine (original models)"), "nvidia")
+        ve.setCurrentIndex(max(0, ve.findData(s.get("video_engine", "openbroadcast"))))
+        ve.currentIndexChanged.connect(lambda i: engine.state.update_settings(video_engine=ve.itemData(i)))
+        p.row("Video effects engine", ve, "NVIDIA's own background matte, background blur and video noise "
+                                          "removal, run through NVIDIA's Video Effects runtime (on AMD GPUs "
+                                          "through ZLUDA). The other camera effects keep using OpenBroadcast's.")
+        self.vfx_btn = QPushButton(s.get("nvidia_vfx_dir") or tr("Choose folder…"))
+        self.vfx_btn.clicked.connect(self._choose_vfx)
+        p.row("NVIDIA Video Effects folder", self.vfx_btn, "The folder holding NVVideoEffects.dll, NVCVImage.dll "
+                                                         "and its models folder, from NVIDIA's public Video "
+                                                         "Effects download.")
         mb = QPushButton(tr("Manage models…"))
         mb.clicked.connect(self.showModels.emit)
         ready = sum(1 for m in models.status() if m.available)
@@ -314,6 +327,17 @@ class SettingsPage(QWidget):
                 return
             self.engine.state.update_settings(nvidia_afx_dir=d)
             self.afx_btn.setText(d)
+
+    def _choose_vfx(self):
+        d = QFileDialog.getExistingDirectory(self, tr("Select the NVIDIA Video Effects folder"))
+        if d:
+            from ..nvidia import vfx_runtime_dir
+            if vfx_runtime_dir(d) is None:
+                self.engine.notify(tr("That folder has no models folder; pick the folder that holds "
+                                      "NVVideoEffects.dll and models."), "warning")
+                return
+            self.engine.state.update_settings(nvidia_vfx_dir=d)
+            self.vfx_btn.setText(d)
 
     def _choose_out(self):
         d = QFileDialog.getExistingDirectory(self, tr("Select output folder"))

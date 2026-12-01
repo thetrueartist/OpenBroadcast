@@ -68,6 +68,12 @@ class VideoNoiseRemoval(VideoEffect):
         self.prev = None
 
     def process(self, frame, ctx):
+        maxine = getattr(ctx.hub, "maxine", None)
+        if maxine is not None:
+            try:
+                return maxine.denoise(frame, self.strength)
+            except Exception as e:  # noqa: BLE001
+                log.warning("NVIDIA Denoising failed (%s); using OpenBroadcast's", e)
         s = self.strength
         f = frame.astype(np.float32)
         if self.prev is None or self.prev.shape != f.shape:
@@ -609,6 +615,12 @@ class Background(VideoEffect):
         a = np.ascontiguousarray(m, dtype=np.float32)
         inv = 1.0 - a
         fg = frame
+        maxine = getattr(ctx.hub, "maxine", None)
+        if self.effect_id == "background_blur" and maxine is not None:
+            try:   # NVIDIA's BackgroundBlur composites the frame itself
+                return maxine.blur(frame, m, self.strength)
+            except Exception as e:  # noqa: BLE001
+                log.warning("NVIDIA BackgroundBlur failed (%s); using OpenBroadcast's blur", e)
         if self.effect_id == "background_blur":
             bg = np.clip(self._blur(frame, m), 0, 255).astype(np.uint8)
         elif self.effect_id == "background_replace":

@@ -159,3 +159,150 @@ def test_command_line_processes_a_file_and_compares(runtime, tmp_path):
     r2 = subprocess.run(cmd + ["--out", str(out2), "--strength", "0.5", "--compare", str(out1)],
                         capture_output=True, text=True, cwd=root)
     assert json.loads(r2.stdout.strip().splitlines()[-1])["compare"]["identical"] is True
+
+
+# -- Video Effects ------------------------------------------------------------------------
+VFX_STUB = r"""
+#include <stdlib.h>
+#include <string.h>
+typedef struct { unsigned width, height; int pitch; int pixelFormat, componentType;
+  unsigned char pixelBytes, componentBytes, numComponents, planar, gpuMem, colorspace, reserved[2];
+  void *pixels, *deletePtr, *deleteProc; unsigned long long bufferBytes; } Img;
+static int ncomp(int f) { return f == 2 ? 1 : 3; }
+static int cbytes(int t) { return t == 7 ? 4 : 1; }
+int NvCVImage_Init(Img *im, unsigned w, unsigned h, int pitch, void *px, int f, int t, unsigned layout, unsigned mem) {
+  memset(im, 0, sizeof *im); im->width = w; im->height = h; im->pitch = pitch; im->pixels = px;
+  im->pixelFormat = f; im->componentType = t; im->numComponents = ncomp(f); im->componentBytes = cbytes(t);
+  im->planar = layout; im->gpuMem = mem;
+  im->pixelBytes = layout ? cbytes(t) : ncomp(f) * cbytes(t); return 0; }
+int NvCVImage_Alloc(Img *im, unsigned w, unsigned h, int f, int t, unsigned layout, unsigned mem, unsigned align) {
+  (void)align; int pb = layout ? cbytes(t) : ncomp(f) * cbytes(t);
+  size_t bytes = (size_t)w * pb * h * (layout ? ncomp(f) : 1);
+  void *p = calloc(1, bytes); NvCVImage_Init(im, w, h, w * pb, p, f, t, layout, mem);
+  im->deletePtr = p; im->bufferBytes = bytes; return 0; }
+void NvCVImage_Dealloc(Img *im) { free(im->deletePtr); im->deletePtr = im->pixels = 0; }
+static float get(const Img *im, unsigned x, unsigned y, int c) {
+  const unsigned char *row = (const unsigned char *)im->pixels + (size_t)y * im->pitch
+      + (im->planar ? (size_t)c * im->pitch * im->height : 0);
+  size_t off = im->planar ? (size_t)x * im->componentBytes : (size_t)x * im->pixelBytes + c * im->componentBytes;
+  return im->componentType == 7 ? *(const float *)(row + off) : (float)row[off]; }
+static void put(Img *im, unsigned x, unsigned y, int c, float v) {
+  unsigned char *row = (unsigned char *)im->pixels + (size_t)y * im->pitch
+      + (im->planar ? (size_t)c * im->pitch * im->height : 0);
+  size_t off = im->planar ? (size_t)x * im->componentBytes : (size_t)x * im->pixelBytes + c * im->componentBytes;
+  if (im->componentType == 7) *(float *)(row + off) = v;
+  else row[off] = (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f); }
+int NvCVImage_Transfer(const Img *s, Img *d, float scale, void *stream, Img *tmp) {
+  (void)stream; (void)tmp;
+  if (s->width != d->width || s->height != d->height || s->numComponents != d->numComponents) return 1;
+  for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x)
+    for (int c = 0; c < s->numComponents; ++c) put(d, x, y, c, get(s, x, y, c) * scale);
+  return 0; }
+typedef struct { char name[32]; int has_dir, has_state; unsigned mode; float strength;
+                 Img *src, *src1, *dst; } Fx;
+int NvVFX_CreateEffect(const char *n, void **h) {
+  if (strcmp(n, "GreenScreen") && strcmp(n, "BackgroundBlur") && strcmp(n, "Denoising")) return 1;
+  Fx *f = calloc(1, sizeof(Fx)); strncpy(f->name, n, 31); *h = f; return 0; }
+void NvVFX_DestroyEffect(void *h) { free(h); }
+int NvVFX_SetString(void *h, const char *p, const char *v) { (void)v; if (strcmp(p, "ModelDir")) return 1; ((Fx *)h)->has_dir = 1; return 0; }
+int NvVFX_SetU32(void *h, const char *p, unsigned v) { if (strcmp(p, "Mode")) return 1; ((Fx *)h)->mode = v; return 0; }
+int NvVFX_SetF32(void *h, const char *p, float v) { if (strcmp(p, "Strength")) return 1; ((Fx *)h)->strength = v; return 0; }
+int NvVFX_SetImage(void *h, const char *p, Img *im) { Fx *f = h;
+  if (!strcmp(p, "SrcImage0")) f->src = im; else if (!strcmp(p, "SrcImage1")) f->src1 = im;
+  else if (!strcmp(p, "DstImage0")) f->dst = im; else return 1; return 0; }
+int NvVFX_SetCudaStream(void *h, const char *p, void *s) { (void)h; (void)s; return strcmp(p, "CudaStream") ? 1 : 0; }
+int NvVFX_AllocateState(void *h, void **s) { (void)h; *s = malloc(8); return 0; }
+int NvVFX_DeallocateState(void *h, void *s) { (void)h; free(s); return 0; }
+int NvVFX_SetStateObjectHandleArray(void *h, const char *p, void **s) { ((Fx *)h)->has_state = s && s[0] && !strcmp(p, "State"); return 0; }
+int NvVFX_Load(void *h) { Fx *f = h; return f->has_dir && f->src && f->dst ? 0 : 1; }
+int NvVFX_CudaStreamCreate(void **s) { *s = (void *)1; return 0; }
+int NvVFX_CudaStreamDestroy(void *s) { (void)s; return 0; }
+int NvVFX_CudaStreamSynchronize(void *s) { (void)s; return 0; }
+int NvVFX_Run(void *h, int async) { Fx *f = h; (void)async; Img *s = f->src, *d = f->dst;
+  for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x) {
+    if (!strcmp(f->name, "GreenScreen")) put(d, x, y, 0, get(s, x, y, 1) > 100 ? 255 : 0);
+    else if (!strcmp(f->name, "BackgroundBlur")) { float m = get(f->src1, x, y, 0);
+      for (int c = 0; c < 3; ++c) put(d, x, y, c, m > 127 ? get(s, x, y, c) : 0); }
+    else { if (!f->has_state) return 1; for (int c = 0; c < 3; ++c) put(d, x, y, c, 1.0f - get(s, x, y, c)); } }
+  return 0; }
+"""
+
+
+@pytest.fixture(scope="module")
+def vfx_runtime(tmp_path_factory):
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if cc is None:
+        pytest.skip("no C compiler")
+    d = tmp_path_factory.mktemp("vfx-runtime")
+    (d / "stub.c").write_text(VFX_STUB)
+    for name in ("libNVCVImage.so", "libNVVideoEffects.so"):
+        subprocess.run([cc, "-shared", "-fPIC", "-O1", "-o", str(d / name), str(d / "stub.c")], check=True)
+    (d / "models").mkdir()
+    return d
+
+
+def _frame(h=36, w=64, seed=4):
+    return np.random.default_rng(seed).integers(0, 256, (h, w, 3), dtype=np.uint8)
+
+
+def test_video_models_marshal_frames(vfx_runtime):
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    mv = MaxineVideo(vfx_runtime)
+    f = _frame()
+    matte = mv.matte(f)
+    np.testing.assert_array_equal(matte, (f[..., 1] > 100).astype(np.float32))
+    blurred = mv.blur(f, matte, 0.5)
+    np.testing.assert_array_equal(blurred, np.where(matte[..., None] > 0.5, f, 0))
+    # Denoising works on f32 planar images scaled by 1/255; the stand-in inverts them
+    np.testing.assert_array_equal(mv.denoise(f, 1.0), 255 - f)
+    # a new frame size reloads the effect
+    g = _frame(20, 30, 5)
+    np.testing.assert_array_equal(mv.denoise(g, 1.0), 255 - g)
+    mv.close()
+
+
+def test_video_engine_feeds_the_camera_effects(vfx_runtime):
+    from openbroadcast.nvidia import video_engine
+    from openbroadcast.video import effects as fx
+    from openbroadcast.video.vision import VisionHub
+    assert video_engine("openbroadcast", str(vfx_runtime)) is None
+    mv = video_engine("nvidia", str(vfx_runtime))
+    assert mv is not None and mv.backend == "nvidia-maxine"
+    hub = VisionHub()
+    hub.set_maxine(mv)
+    f = _frame()
+    ctx = hub.context(f)
+    np.testing.assert_array_equal(ctx.mask(), (f[..., 1] > 100).astype(np.float32))
+    blur = fx.create_effect("background_blur")
+    blur.configure({"strength": 0.5})
+    np.testing.assert_array_equal(blur.process(f, hub.context(f)),
+                                  np.where((f[..., 1] > 100)[..., None], f, 0))
+    dn = fx.create_effect("video_noise_removal")
+    dn.configure({"strength": 1.0})
+    np.testing.assert_array_equal(dn.process(f, hub.context(f)), 255 - f)
+    hub.set_maxine(None)
+    hub.context(f)          # the old engine is closed here, between frames
+    assert mv._fx == {}
+
+
+def test_vfx_command_line_matches_its_own_output(vfx_runtime, tmp_path):
+    import json
+    import sys
+    from openbroadcast.nvidia.vfx import _read_ppm, _write_pnm, harness_mask
+    f = _frame(30, 40, 7)
+    src = tmp_path / "in.ppm"
+    _write_pnm(src, f)
+    np.testing.assert_array_equal(_read_ppm(src), f)
+    root = Path(__file__).resolve().parents[1]
+    base = [sys.executable, "-m", "openbroadcast.nvidia.vfx", "--runtime", str(vfx_runtime), "--input", str(src)]
+    for effect, out, extra in (("GreenScreen", "m.pgm", ["--mode", "0"]), ("BackgroundBlur", "b.ppm", ["--strength", "0.5"]),
+                               ("Denoising", "d.ppm", ["--strength", "1"])):
+        r = subprocess.run(base + ["--effect", effect, "--out", str(tmp_path / out)] + extra,
+                           capture_output=True, text=True, cwd=root)
+        assert json.loads(r.stdout.strip().splitlines()[-1])["status"] == "ok", r.stdout + r.stderr
+        r2 = subprocess.run(base + ["--effect", effect, "--out", str(tmp_path / ("2" + out)),
+                                    "--compare", str(tmp_path / out)] + extra, capture_output=True, text=True, cwd=root)
+        assert json.loads(r2.stdout.strip().splitlines()[-1])["compare"]["identical"] is True
+    blur = _read_ppm(tmp_path / "b.ppm")
+    np.testing.assert_array_equal(blur, np.where(harness_mask(40, 30)[..., None] > 127, f, 0))
+    np.testing.assert_array_equal(_read_ppm(tmp_path / "d.ppm"), 255 - f)

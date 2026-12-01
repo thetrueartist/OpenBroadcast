@@ -331,6 +331,12 @@ def compare(out_dir: Path, ref_dir: Path) -> dict:
 
 # -- report ----------------------------------------------------------------------------------------
 
+#: configurations OpenBroadcast's own VFX binding repeats, with the harness's arguments
+APP_CHECKS = [("greenscreen_m0", "GreenScreen", ["--mode", "0", "--frames", "5"]),
+              ("bgblur", "BackgroundBlur", ["--strength", "0.5", "--frames", "5"]),
+              ("denoise_s1", "Denoising", ["--strength", "1", "--frames", "5"])]
+
+
 def report(record: dict) -> str:
     lines = ["# Video Effects and AR: NVIDIA's runtimes " + ("natively" if record["native"] else "through ZLUDA"), ""]
     if record.get("input") is None:
@@ -343,6 +349,16 @@ def report(record: dict) -> str:
         lines.append(f"| {r['name']} | {FEATURE.get(fam, '')} | {'ok' if r['ok'] else 'FAILED'} | "
                      f"{r['ms_per_frame'] if r['ms_per_frame'] is not None else '-'} | "
                      f"{(fail or {}).get('step', '') + ' ' + str((fail or {}).get('error', '')) if fail else ''} |")
+    if record.get("app_engine"):
+        lines += ["", "## OpenBroadcast's NVIDIA engine", "",
+                  "The app's own binding (openbroadcast/nvidia/vfx.py) on the same runtime and photo, "
+                  "compared with the harness's output.", "",
+                  "| configuration | result | same as the harness |", "|---|---|---|"]
+        for r in record["app_engine"]:
+            c = r.get("compare") or {}
+            same = ("identical" if c.get("identical") else
+                    f"max difference {c.get('max_abs_diff')}" if c else "not compared")
+            lines.append(f"| {r['name']} | {r.get('status', 'no output')} {r.get('error', '')} | {same} |")
     if record.get("translator"):
         t = record["translator"]
         lines += ["", "## Load-time translation", "", "```", json.dumps(t, indent=1)[:4000], "```"]
@@ -396,6 +412,20 @@ def main() -> int:
         r = run_one(cmd, env, root / "logs", name, a.timeout)
         print(f"    {'ok' if r['ok'] else 'FAILED'} ({r['seconds']} s)", flush=True)
         record["runs"].append(r)
+    # OpenBroadcast's own binding (openbroadcast/nvidia/vfx.py) on the same runtime and photo: its
+    # outputs should equal the harness's, since both drive the same effect the same way
+    record["app_engine"] = []
+    if picture and not only:
+        for name, effect, args in APP_CHECKS:
+            ext = "pgm" if effect == "GreenScreen" else "ppm"
+            cmd = prefix + [sys.executable, "-m", "openbroadcast.nvidia.vfx", "--runtime", str(rts["vfx"]),
+                            "--effect", effect, "--input", str(picture), "--out", str(outputs / f"{name}_app.{ext}"),
+                            "--compare", str(outputs / f"{name}_output.{ext}")] + args
+            print(f"  app engine: {name}", flush=True)
+            r = run_one(cmd, dict(env, PYTHONPATH=str(HERE.parent)), root / "logs", f"app_{name}", a.timeout)
+            log_ = (root / "logs" / f"app_{name}.stdout.txt").read_text(encoding="utf-8", errors="replace")
+            rec_ = next((json.loads(ln) for ln in reversed(log_.splitlines()) if ln.startswith("{")), {})
+            record["app_engine"].append({"name": name, "exit_code": r["exit_code"], **rec_})
     if not a.native:
         sys.path.insert(0, str(HERE))
         from run_matrix import translator_summary

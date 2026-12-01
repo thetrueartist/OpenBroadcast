@@ -1,0 +1,338 @@
+"""NVIDIA Video Effects (NvVFX) through its public C API, with ctypes.
+
+Declarations follow NVIDIA's MIT-licensed ``nvVideoEffects.h`` and ``nvCVImage.h`` (Maxine VFX
+SDK); the image formats and the call sequence follow this project's harness
+(compat/maxine_harness/vfx_harness.c), which runs every effect under the mock driver:
+
+* GreenScreen: BGR u8 frame in, alpha u8 matte out.
+* BackgroundBlur: BGR u8 frame and alpha u8 matte in, BGR u8 frame out.
+* Denoising: BGR f32 planar in and out (scaled by 1/255), with a state object for its temporal
+  filter.
+
+Frames cross to and from the GPU with NvCVImage_Transfer from numpy buffers wrapped in place
+(NvCVImage_Init), so there is one copy each way.
+"""
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from . import ENGINE
+
+log = logging.getLogger("openbroadcast.nvidia.vfx")
+
+# NvCVImage_PixelFormat / NvCVImage_ComponentType / layout / memory space (nvCVImage.h)
+NVCV_A, NVCV_BGR = 2, 5
+NVCV_U8, NVCV_F32 = 1, 7
+NVCV_CHUNKY, NVCV_PLANAR = 0, 1
+NVCV_CPU, NVCV_GPU = 0, 1
+
+
+class NvCVImage(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_uint), ("height", ctypes.c_uint), ("pitch", ctypes.c_int),
+                ("pixelFormat", ctypes.c_int), ("componentType", ctypes.c_int),
+                ("pixelBytes", ctypes.c_ubyte), ("componentBytes", ctypes.c_ubyte),
+                ("numComponents", ctypes.c_ubyte), ("planar", ctypes.c_ubyte), ("gpuMem", ctypes.c_ubyte),
+                ("colorspace", ctypes.c_ubyte), ("reserved", ctypes.c_ubyte * 2),
+                ("pixels", ctypes.c_void_p), ("deletePtr", ctypes.c_void_p), ("deleteProc", ctypes.c_void_p),
+                ("bufferBytes", ctypes.c_ulonglong)]
+
+
+assert ctypes.sizeof(NvCVImage) == 64, "NvCVImage layout differs from nvCVImage.h"
+
+
+class NvVFXError(RuntimeError):
+    pass
+
+
+class NvVFX:
+    """NVVideoEffects and NVCVImage, with every function this module uses declared."""
+
+    LIBS = (("NVCVImage.dll", "NVVideoEffects.dll") if sys.platform == "win32"
+            else ("libNVCVImage.so", "libNVVideoEffects.so"))
+
+    def __init__(self, runtime_dir: Path):
+        runtime_dir = Path(runtime_dir)
+        if sys.platform == "win32":
+            os.add_dll_directory(str(runtime_dir))
+        cv = ctypes.CDLL(str(runtime_dir / self.LIBS[0]))
+        vfx = ctypes.CDLL(str(runtime_dir / self.LIBS[1]))
+        H, S, P = ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(NvCVImage)
+        sig = {
+            (vfx, "NvVFX_CreateEffect"): [S, ctypes.POINTER(H)],
+            (vfx, "NvVFX_DestroyEffect"): [H],
+            (vfx, "NvVFX_SetString"): [H, S, S],
+            (vfx, "NvVFX_SetU32"): [H, S, ctypes.c_uint],
+            (vfx, "NvVFX_SetF32"): [H, S, ctypes.c_float],
+            (vfx, "NvVFX_SetImage"): [H, S, P],
+            (vfx, "NvVFX_SetCudaStream"): [H, S, H],
+            (vfx, "NvVFX_SetStateObjectHandleArray"): [H, S, ctypes.POINTER(H)],
+            (vfx, "NvVFX_AllocateState"): [H, ctypes.POINTER(H)],
+            (vfx, "NvVFX_DeallocateState"): [H, H],
+            (vfx, "NvVFX_Load"): [H],
+            (vfx, "NvVFX_Run"): [H, ctypes.c_int],
+            (vfx, "NvVFX_CudaStreamCreate"): [ctypes.POINTER(H)],
+            (vfx, "NvVFX_CudaStreamDestroy"): [H],
+            (cv, "NvCVImage_Init"): [P, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, H, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_uint, ctypes.c_uint],
+            (cv, "NvCVImage_Alloc"): [P, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_uint, ctypes.c_uint, ctypes.c_uint],
+            (cv, "NvCVImage_Dealloc"): [P],
+            (cv, "NvCVImage_Transfer"): [P, P, ctypes.c_float, H, P],
+        }
+        for (lib, name), args in sig.items():
+            fn = getattr(lib, name)
+            fn.argtypes = args
+            fn.restype = None if name in ("NvVFX_DestroyEffect", "NvCVImage_Dealloc") else ctypes.c_int
+            setattr(self, name.split("_", 1)[1] if lib is vfx else name, fn)
+        # exported by the runtime though not declared in every header version
+        self.sync = getattr(vfx, "NvVFX_CudaStreamSynchronize", None)
+        if self.sync is not None:
+            self.sync.argtypes, self.sync.restype = [H], ctypes.c_int
+
+    @staticmethod
+    def check(status: int, what: str) -> None:
+        if status != 0:
+            raise NvVFXError(f"{what} failed: NvCV status {status}")
+
+
+class NvVfxEffect:
+    """One loaded NvVFX effect at a fixed frame size."""
+
+    def __init__(self, api: NvVFX, effect: str, model_dir: Path, width: int, height: int,
+                 mode: Optional[int] = None, strength: Optional[float] = None):
+        self.api, self.effect, self.width, self.height = api, effect, width, height
+        self.handle, self.stream = ctypes.c_void_p(), ctypes.c_void_p()
+        self.state = (ctypes.c_void_p * 1)()
+        self.tmp = NvCVImage()
+        self._gpu: list[NvCVImage] = []
+        c = api.check
+        c(api.CudaStreamCreate(ctypes.byref(self.stream)), "NvVFX_CudaStreamCreate")
+        c(api.CreateEffect(effect.encode(), ctypes.byref(self.handle)), f"NvVFX_CreateEffect({effect})")
+        try:
+            self.planar_f32 = effect == "Denoising"
+            if self.planar_f32:
+                self.src = self._gpu_image(NVCV_BGR, NVCV_F32, NVCV_PLANAR)
+                self.dst = self._gpu_image(NVCV_BGR, NVCV_F32, NVCV_PLANAR)
+            elif effect == "GreenScreen":
+                self.src = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
+                self.dst = self._gpu_image(NVCV_A, NVCV_U8, NVCV_CHUNKY)
+            elif effect == "BackgroundBlur":
+                self.src = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
+                self.mask = self._gpu_image(NVCV_A, NVCV_U8, NVCV_CHUNKY)
+                self.dst = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
+            else:
+                raise NvVFXError(f"{effect}: not wired into OpenBroadcast")
+            c(api.SetString(self.handle, b"ModelDir", str(model_dir).encode()), "NvVFX_SetString(ModelDir)")
+            c(api.SetCudaStream(self.handle, b"CudaStream", self.stream), "NvVFX_SetCudaStream")
+            c(api.SetImage(self.handle, b"SrcImage0", ctypes.byref(self.src)), "NvVFX_SetImage(SrcImage0)")
+            if effect == "BackgroundBlur":
+                c(api.SetImage(self.handle, b"SrcImage1", ctypes.byref(self.mask)), "NvVFX_SetImage(SrcImage1)")
+            c(api.SetImage(self.handle, b"DstImage0", ctypes.byref(self.dst)), "NvVFX_SetImage(DstImage0)")
+            if mode is not None:
+                c(api.SetU32(self.handle, b"Mode", int(mode)), "NvVFX_SetU32(Mode)")
+            if strength is not None:
+                c(api.SetF32(self.handle, b"Strength", float(strength)), "NvVFX_SetF32(Strength)")
+            c(api.Load(self.handle), "NvVFX_Load")
+            if self.planar_f32:
+                c(api.AllocateState(self.handle, self.state), "NvVFX_AllocateState")
+                c(api.SetStateObjectHandleArray(self.handle, b"State", self.state),
+                  "NvVFX_SetStateObjectHandleArray(State)")
+        except Exception:
+            self.close()
+            raise
+
+    def _gpu_image(self, fmt: int, ctype: int, layout: int) -> NvCVImage:
+        im = NvCVImage()
+        self.api.check(self.api.NvCVImage_Alloc(ctypes.byref(im), self.width, self.height, fmt, ctype, layout,
+                                                NVCV_GPU, 1), "NvCVImage_Alloc")
+        self._gpu.append(im)
+        return im
+
+    def _wrap(self, arr: np.ndarray, fmt: int) -> NvCVImage:
+        """A CPU NvCVImage over a contiguous uint8 numpy image, without copying."""
+        im = NvCVImage()
+        self.api.check(self.api.NvCVImage_Init(ctypes.byref(im), arr.shape[1], arr.shape[0], arr.strides[0],
+                                               arr.ctypes.data_as(ctypes.c_void_p), fmt, NVCV_U8, NVCV_CHUNKY,
+                                               NVCV_CPU), "NvCVImage_Init")
+        return im
+
+    def _up(self, arr: np.ndarray, fmt: int, gpu: NvCVImage, scale: float) -> None:
+        src = self._wrap(arr, fmt)
+        self.api.check(self.api.NvCVImage_Transfer(ctypes.byref(src), ctypes.byref(gpu), scale, self.stream,
+                                                   ctypes.byref(self.tmp)), "NvCVImage_Transfer (upload)")
+
+    def run(self, frame_bgr: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
+        frame = np.ascontiguousarray(frame_bgr, np.uint8)
+        if frame.shape[:2] != (self.height, self.width):
+            raise NvVFXError(f"frame {frame.shape[1]}x{frame.shape[0]}, effect loaded for {self.width}x{self.height}")
+        self._up(frame, NVCV_BGR, self.src, 1.0 / 255.0 if self.planar_f32 else 1.0)
+        if self.effect == "BackgroundBlur":
+            self._up(np.ascontiguousarray(mask, np.uint8), NVCV_A, self.mask, 1.0)
+        self.api.check(self.api.Run(self.handle, 0), "NvVFX_Run")
+        channels = 1 if self.effect == "GreenScreen" else 3
+        out = np.empty((self.height, self.width) if channels == 1 else (self.height, self.width, 3), np.uint8)
+        dst = self._wrap(out, NVCV_A if channels == 1 else NVCV_BGR)
+        self.api.check(self.api.NvCVImage_Transfer(ctypes.byref(self.dst), ctypes.byref(dst),
+                                                   255.0 if self.planar_f32 else 1.0, self.stream,
+                                                   ctypes.byref(self.tmp)), "NvCVImage_Transfer (download)")
+        if self.api.sync is not None:
+            self.api.check(self.api.sync(self.stream), "NvVFX_CudaStreamSynchronize")
+        return out
+
+    def close(self) -> None:
+        api = self.api
+        if self.handle and self.state[0]:
+            api.DeallocateState(self.handle, self.state[0])
+            self.state[0] = None
+        if self.handle:
+            api.DestroyEffect(self.handle)
+            self.handle = ctypes.c_void_p()
+        for im in self._gpu + [self.tmp]:
+            api.NvCVImage_Dealloc(ctypes.byref(im))
+        self._gpu = []
+        if self.stream:
+            api.CudaStreamDestroy(self.stream)
+            self.stream = ctypes.c_void_p()
+
+
+class MaxineVideo:
+    """NVIDIA's video models for OpenBroadcast: a matte (GreenScreen), a blurred background
+    (BackgroundBlur) and video noise removal (Denoising). Effects are created for the frame size
+    they first see and recreated when it changes."""
+
+    backend = ENGINE
+
+    def __init__(self, runtime_dir: Path, api: Optional[NvVFX] = None):
+        self.runtime_dir = Path(runtime_dir)
+        self.model_dir = self.runtime_dir / "models"
+        self.api = api or NvVFX(self.runtime_dir)
+        self._fx: dict[tuple, NvVfxEffect] = {}
+
+    def _effect(self, name: str, w: int, h: int, **params) -> NvVfxEffect:
+        key = (name, w, h, tuple(sorted(params.items())))
+        fx = self._fx.get(key)
+        if fx is None:
+            for old in [k for k in self._fx if k[0] == name]:
+                self._fx.pop(old).close()
+            fx = self._fx[key] = NvVfxEffect(self.api, name, self.model_dir, w, h, **params)
+            log.info("NVIDIA %s loaded at %dx%d %s", name, w, h, params or "")
+        return fx
+
+    def matte(self, frame: np.ndarray, mode: int = 0) -> np.ndarray:
+        """Person matte in [0, 1] at the frame's size (GreenScreen; mode 0 quality, 1 performance)."""
+        h, w = frame.shape[:2]
+        return self._effect("GreenScreen", w, h, mode=mode).run(frame).astype(np.float32) / 255.0
+
+    def blur(self, frame: np.ndarray, matte: np.ndarray, strength: float) -> np.ndarray:
+        h, w = frame.shape[:2]
+        m = np.clip(matte * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        return self._effect("BackgroundBlur", w, h, strength=round(float(strength), 2)).run(frame, m)
+
+    def denoise(self, frame: np.ndarray, strength: float) -> np.ndarray:
+        h, w = frame.shape[:2]
+        # Denoising has two strengths, 0 (weak) and 1 (strong)
+        return self._effect("Denoising", w, h, strength=1.0 if strength >= 0.5 else 0.0).run(frame)
+
+    def close(self) -> None:
+        for fx in self._fx.values():
+            fx.close()
+        self._fx = {}
+
+
+# -- command line: the harness's runs through OpenBroadcast's binding, for the hardware test -------
+def _read_ppm(path: Path) -> np.ndarray:
+    data = Path(path).read_bytes()
+    parts, pos = [], 0
+    while len(parts) < 4:
+        while data[pos:pos + 1].isspace():
+            pos += 1
+        if data[pos:pos + 1] == b"#":
+            pos = data.index(b"\n", pos) + 1
+            continue
+        end = pos
+        while not data[end:end + 1].isspace():
+            end += 1
+        parts.append(data[pos:end])
+        pos = end
+    magic, w, h = parts[0], int(parts[1]), int(parts[2])
+    pix = np.frombuffer(data, np.uint8, offset=pos + 1)
+    if magic == b"P6":
+        return pix[:w * h * 3].reshape(h, w, 3)[:, :, ::-1].copy()      # RGB file -> BGR
+    if magic == b"P5":
+        return pix[:w * h].reshape(h, w).copy()
+    raise ValueError(f"{path}: not a binary PPM/PGM")
+
+
+def _write_pnm(path: Path, img: np.ndarray) -> None:
+    h, w = img.shape[:2]
+    if img.ndim == 2:
+        Path(path).write_bytes(f"P5\n{w} {h}\n255\n".encode() + img.tobytes())
+    else:
+        Path(path).write_bytes(f"P6\n{w} {h}\n255\n".encode() + img[:, :, ::-1].tobytes())
+
+
+def harness_mask(w: int, h: int) -> np.ndarray:
+    """The matte compat/maxine_harness/vfx_harness.c gives BackgroundBlur: an ellipse."""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float64)
+    dx, dy = (x - w * 0.5) / (w * 0.22), (y - h * 0.55) / (h * 0.38)
+    return np.where(dx * dx + dy * dy < 1.0, 255, 0).astype(np.uint8)
+
+
+def main(argv: Optional[list] = None) -> int:
+    import argparse
+    import json
+    import time
+    ap = argparse.ArgumentParser(description="Run one VFX effect on an image through OpenBroadcast's "
+                                             "binding, as vfx_harness does.")
+    ap.add_argument("--runtime", required=True)
+    ap.add_argument("--effect", required=True, choices=["GreenScreen", "BackgroundBlur", "Denoising"])
+    ap.add_argument("--input", required=True, help="binary PPM")
+    ap.add_argument("--out", required=True, help="output PGM (GreenScreen) or PPM")
+    ap.add_argument("--mode", type=int, default=None)
+    ap.add_argument("--strength", type=float, default=None)
+    ap.add_argument("--frames", type=int, default=5, help="runs on the same frame (Denoising is temporal)")
+    ap.add_argument("--compare", default="", help="the harness's output for the same configuration")
+    a = ap.parse_args(argv)
+    rec: dict = {"engine": ENGINE, "effect": a.effect}
+    try:
+        frame = _read_ppm(Path(a.input))
+        h, w = frame.shape[:2]
+        api = NvVFX(Path(a.runtime))
+        params = {}
+        if a.mode is not None:
+            params["mode"] = a.mode
+        if a.strength is not None:
+            params["strength"] = a.strength
+        fx = NvVfxEffect(api, a.effect, Path(a.runtime) / "models", w, h, **params)
+        mask = harness_mask(w, h) if a.effect == "BackgroundBlur" else None
+        times = []
+        for _ in range(max(1, a.frames)):
+            t0 = time.perf_counter()
+            out = fx.run(frame, mask)
+            times.append((time.perf_counter() - t0) * 1e3)
+        fx.close()
+        _write_pnm(Path(a.out), out)
+        rec.update(status="ok", frames=len(times), ms_median=float(np.median(times)))
+        if a.compare and Path(a.compare).exists():
+            ref = _read_ppm(Path(a.compare))
+            ref = ref if ref.ndim == out.ndim else ref
+            same_shape = ref.shape == out.shape
+            d = np.abs(ref.astype(np.int16) - out.astype(np.int16)) if same_shape else None
+            rec["compare"] = {"reference": a.compare, "same_shape": same_shape,
+                              "max_abs_diff": int(d.max()) if d is not None else None,
+                              "identical": bool(d is not None and not d.any())}
+    except Exception as e:  # noqa: BLE001
+        rec.update(status="failed", error=f"{type(e).__name__}: {e}")
+    print(json.dumps(rec))
+    return 0 if rec["status"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

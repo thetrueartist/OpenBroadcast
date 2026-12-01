@@ -92,7 +92,18 @@ OpenBroadcast's. The engine status (`engines` in each audio route's status, also
 API) names which engine runs each effect, and a failure to load NVIDIA's falls back to
 OpenBroadcast's with a warning, never silently. The binding is tested against a stand-in library
 implementing NvAFX's API (`tests/test_nvidia_engine.py`), not yet against NVIDIA's runtime on a GPU.
-The same for the video and AR runtimes (NvVFX, NvAR) is not written yet.
+
+Video works the same way ("Video effects engine", `openbroadcast/nvidia/vfx.py`): NVIDIA's
+GreenScreen supplies the person matte for background removal, replacement and blur, BackgroundBlur
+produces the blurred background, and Denoising replaces video noise removal. Compositing a
+replacement background, and the camera effects with no public NVIDIA model (virtual key light,
+low-light enhancement, frame generation), stay OpenBroadcast's; the camera status reports
+`engine: nvidia-maxine` while NVIDIA's models are in use. The AR features (auto frame, eye contact)
+are not wired into the app yet.
+
+The hardware test checks both bindings against NVIDIA's own code path on the same runtime: part B
+runs the audio binding under ZLUDA and compares its output with the NvAFX probe's, and part C runs
+the video binding on the same photo as the VFX harness and compares the images.
 
 ## Translator coverage
 

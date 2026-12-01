@@ -15,6 +15,7 @@ from typing import Optional
 
 ENGINE = "nvidia-maxine"
 ENV_DIR = "OPENBROADCAST_NVIDIA_AFX"
+ENV_VFX_DIR = "OPENBROADCAST_NVIDIA_VFX"
 
 
 def afx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
@@ -24,3 +25,30 @@ def afx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
         if cand and (Path(cand) / "models").is_dir():
             return Path(cand)
     return None
+
+
+def vfx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
+    """The Video Effects runtime folder: NVVideoEffects.dll and NVCVImage.dll with models/."""
+    for cand in (setting, os.environ.get(ENV_VFX_DIR)):
+        if cand and (Path(cand) / "models").is_dir():
+            return Path(cand)
+    return None
+
+
+def video_engine(setting_engine: str, setting_dir: Optional[str]):
+    """NVIDIA's video models if chosen and loadable, else None (OpenBroadcast's own run)."""
+    if setting_engine != "nvidia":
+        return None
+    runtime = vfx_runtime_dir(setting_dir)
+    if runtime is None:
+        import logging
+        logging.getLogger("openbroadcast.nvidia").warning(
+            "NVIDIA video engine selected but no Video Effects runtime is configured")
+        return None
+    try:
+        from .vfx import MaxineVideo
+        return MaxineVideo(runtime)
+    except Exception as e:  # noqa: BLE001
+        import logging
+        logging.getLogger("openbroadcast.nvidia").warning("NVIDIA video engine unavailable (%s)", e)
+        return None

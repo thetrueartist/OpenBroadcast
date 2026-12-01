@@ -225,9 +225,19 @@ class Engine:
         from ..video.vcam import VirtualCamera
         s = self.state.settings()
         self.video = VideoPipeline(vcam=VirtualCamera(s.get("virtual_camera_backend", "auto")))
+        self._apply_video_engine()
         self._apply_video_effects()
         self.video.start()
         threading.Thread(target=self._restart_camera, daemon=True).start()
+
+    def _apply_video_engine(self) -> None:
+        """NVIDIA's video models when the user chose them (Settings), else OpenBroadcast's."""
+        if self.video is None:
+            return
+        from ..nvidia import video_engine
+        s = self.state.settings()
+        self.video.runner.hub.set_maxine(video_engine(s.get("video_engine", "openbroadcast"),
+                                                      s.get("nvidia_vfx_dir") or None))
 
     def cameras(self, refresh: bool = False) -> list:
         from ..video.camera import list_cameras
@@ -340,6 +350,8 @@ class Engine:
                 self.video.vcam.close()
                 self.video.vcam.backend = p["virtual_camera_backend"]
                 self.video.vcam.enabled = p["virtual_camera_backend"] != "none"
+            if ("video_engine" in p or "nvidia_vfx_dir" in p) and self.video is not None:
+                self._apply_video_engine()
             if "audio_engine" in p or "nvidia_afx_dir" in p:
                 s = self.state.settings()
                 for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):
