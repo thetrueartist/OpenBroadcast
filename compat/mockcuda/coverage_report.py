@@ -6,7 +6,9 @@ Reads the driver log and the module images NVIDIA's runtime handed the mock driv
 the run directory, outside the repository). For every module it records how ZLUDA would get code
 for it:
 
-  ptx         the image carries PTX; ZLUDA compiles that (checked with --zoc)
+  ptx         the image carries PTX; ZLUDA compiles that (checked with --zoc), after
+              ptx_rewrite.py has rewritten the forms ZLUDA cannot parse (wmma, red), as the
+              patched ZLUDA does at load time
   sass        SASS only; the kernels the run actually resolved are lifted with the translator
               (only those: TensorRT loads libraries of hundreds of kernels and uses a few)
   unused      SASS only, and no kernel of it was resolved in this run
@@ -29,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "sasslift"))
 sys.path.insert(0, str(HERE.parent))
 import fatbin_census as fb  # noqa: E402
+import ptx_rewrite  # noqa: E402
 import translate_module as tm  # noqa: E402
 
 
@@ -85,6 +88,12 @@ def analyse(run: Path, zoc: str | None) -> dict:
         if elf is None:
             ptx = best_ptx(image) if status == "use_ptx" else None
             rec["kind"] = "ptx" if ptx else status
+            if ptx and ptx_rewrite.needs_rewrite(ptx):
+                try:
+                    ptx, counts = ptx_rewrite.rewrite(ptx)
+                    rec["rewritten"] = dict(counts)
+                except ptx_rewrite.Unsupported as e:
+                    rec["rewrite_refused"] = str(e)
             if ptx and zoc:
                 rec["compiles"], rec["compile_error"] = zoc_compile(zoc, ptx)
         elif not used:

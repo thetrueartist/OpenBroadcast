@@ -802,6 +802,91 @@ def test_mufu_used_as_a_plain_approximation_is_not_refused():
     assert lift.hardware_dependent_refinement(kern) == ""
 
 
+def test_mufu_taint_follows_a_local_call():
+    """A MUFU estimate that passes through a routine in the same section and comes back to a
+    directed-rounding FFMA is still refused; the analysis follows CALL into the routine and
+    RET back to the call site."""
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=24"
+        /*0000*/                   MUFU.RCP R6, R5 ;
+        /*0010*/                   MOV R20, 0x30 ;
+        /*0020*/                   CALL.REL.NOINC `(helper) ;
+        /*0030*/                   FFMA.RM R8, R7, R5, R6 ;
+        /*0040*/                   EXIT ;
+helper:
+        /*0050*/                   FADD R7, R6, 1 ;
+        /*0060*/                   RET.REL.NODEC R20 `(k) ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    reason = lift.hardware_dependent_refinement(kern)
+    assert "FFMA.RM" in reason
+
+
+def test_directed_rounding_after_a_local_call_on_clean_values_is_not_refused():
+    """The routine overwrites the tainted register with a clean value before returning, so the
+    directed rounding after the call does not read a MUFU result (expf after a shuffle helper)."""
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=24"
+        /*0000*/                   MUFU.EX2 R7, R5 ;
+        /*0010*/                   STG.E [R2.64], R7 ;
+        /*0020*/                   MOV R20, 0x40 ;
+        /*0030*/                   CALL.REL.NOINC `(helper) ;
+        /*0040*/                   FFMA.RM R8, R7, R4, 12582913 ;
+        /*0050*/                   EXIT ;
+helper:
+        /*0060*/                   MOV R7, R9 ;
+        /*0070*/                   RET.REL.NODEC R20 `(k) ;
+"""
+    kern = sassir.parse_sass(sass)[0]
+    assert lift.hardware_dependent_refinement(kern) == ""
+
+
+def _taint_kernel(body: list[str]):
+    import sassir
+    text, n = '\t.section\t.text.k,"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=24"\n', 0
+    for line in body:
+        if line.endswith(":"):
+            text += line + "\n"
+        else:
+            text += f"        /*{16 * n:04x}*/                   {line} ;\n"
+            n += 1
+    return sassir.parse_sass(text)[0]
+
+
+# integer division's MUFU.RCP leaves R4 tainted; a predicated load then reuses R4
+_DIV_TAINT = ["I2F.U32.RP R5, R9", "MUFU.RCP R4, R5", "ISETP.GE.AND P0, PT, R8, R9, PT"]
+
+
+@pytest.mark.parametrize("body, refused", [
+    # the load under @!P0 replaces R4 for every reader guarded by @!P0 (__sinf after a division)
+    (["@!P0 LDG.E R4, [R2.64]", "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], False),
+    # a reader under the opposite predicate still sees the MUFU-derived value
+    (["@P0 LDG.E R4, [R2.64]", "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], True),
+    # rewriting P0 in between ends what the load's predicate tells
+    (["@!P0 LDG.E R4, [R2.64]", "ISETP.GE.AND P0, PT, R7, R9, PT",
+      "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], True),
+    # writing another predicate does not
+    (["@!P0 LDG.E R4, [R2.64]", "ISETP.GE.AND P1, PT, R7, R9, PT",
+      "@!P0 FMUL.RZ R6, R4, 0.15915493667125701904", "EXIT"], False),
+    # past `@P0 BRA`, !P0 holds, so the load happened and an unguarded reader is clean
+    (["@!P0 LDG.E R4, [R2.64]", "@P0 BRA `(.L_x_1)", "FMUL.RZ R6, R4, 0.15915493667125701904",
+      ".L_x_1:", "EXIT"], False),
+    # past `@!P0 BRA`, P0 holds: the load did not happen
+    (["@!P0 LDG.E R4, [R2.64]", "@!P0 BRA `(.L_x_1)", "FMUL.RZ R6, R4, 0.15915493667125701904",
+      ".L_x_1:", "EXIT"], True),
+])
+def test_predicated_writes_and_branches_in_the_mufu_taint_analysis(body, refused):
+    import lift
+    reason = lift.hardware_dependent_refinement(_taint_kernel(_DIV_TAINT + body))
+    assert bool(reason) == refused, reason
+
+
 def test_directed_rounding_without_mufu_is_not_refused():
     """Directed rounding on its own is fine: only a MUFU-derived value is hardware-dependent."""
     import lift
@@ -1897,7 +1982,7 @@ fn round_trip() {
     r = subprocess.run(["cargo", "test", "--quiet", "--offline"], cwd=crate, env=env,
                        capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
-    assert "4 passed" in r.stdout
+    assert "5 passed" in r.stdout
     log = (tmp_path / "log.jsonl").read_text()
     assert '"status":"translated"' in log and '"status":"unknown"' in log
 
@@ -1993,6 +2078,19 @@ def test_p2r_byte_select_and_r2p_round_trip():
          "STG.E [R2.64], R5", "STG.E [R2.64+0x4], R6", "STG.E [R2.64+0x8], R7",
          "STG.E [R2.64+0xc], R8", "STG.E [R2.64+0x10], R9", "EXIT"], 5)
     assert got == [0x1858, 0xDA, 0x1A, 0x5A, 0x58]
+
+
+def test_lone_mufu_sin_and_cos_take_revolutions():
+    """MUFU.SIN/COS compute sin/cos of 2*pi times their argument (ptxas scales by 1/2pi with
+    FMUL.RZ first). Without that FMUL in view, the argument is converted back to radians:
+    a quarter turn gives sin = 1, half a turn cos = -1."""
+    import struct
+    got = _run_synthetic_sass(
+        ["MOV R4, 0x3e800000", "MUFU.SIN R5, R4", "MOV R6, 0x3f000000", "MUFU.COS R7, R6",
+         "MOV R2, c[0x0][0x160]", "MOV R3, c[0x0][0x164]",
+         "STG.E [R2.64], R5", "STG.E [R2.64+0x4], R7", "EXIT"], 2)
+    sin_q, cos_h = (struct.unpack("<f", struct.pack("<I", v))[0] for v in got)
+    assert abs(sin_q - 1.0) < 1e-6 and abs(cos_h + 1.0) < 1e-6
 
 
 def test_r2p_refuses_unknown_selectors():
@@ -2173,6 +2271,35 @@ def test_r2ur_copies_a_uniform_value():
     got = _run_warp_sass(["S2R R0, SR_TID.X", "S2R R7, SR_CTAID.X", "IADD3 R7, R7, 0x29, RZ",
                           "R2UR UR4, R7", "IMAD R5, R0, 0x2, RZ", "IADD3 R5, R5, UR4, RZ"] + _STORE_R5)
     assert got == [2 * t + 41 for t in range(32)]
+
+
+def test_local_frame_addressed_through_a_uniform_register():
+    """NVIDIA's AR kernels copy the stack pointer into a uniform register (R2UR UR8, R1) and
+    load from the frame at a warp-uniform offset, LDL [UR4+0x4]. ptxas 12.6 does not emit this
+    from source, so it is checked on synthetic SASS: each thread stores four words to its own
+    frame and reads one back through the uniform address."""
+    lines = ["S2R R0, SR_TID.X", "MOV R1, c[0x0][0x28]", "IADD3 R1, R1, -0x10, RZ",
+             "R2UR UR8, R1", "IMAD R4, R0, 0x10, RZ", "IADD3 R6, R0, 0x64, RZ", "MOV R7, 0x7",
+             "STL [R1], R4", "STL [R1+0x4], R0", "STL [R1+0x8], R7", "STL [R1+0xc], R6",
+             "MOV R8, 0x2", "R2UR UR5, R8", "ULEA UR4, UR5, UR8, 0x2",
+             "LDL R5, [UR4+0x4]"] + _STORE_R5
+    text, n = '\t.section\t.text.k,"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=32"\n', 0
+    for line in lines:
+        if line.endswith(":"):
+            text += line + "\n"
+        else:
+            text += f"        /*{16 * n:04x}*/                   {line} ;\n"
+            n += 1
+    kernel = sassir.parse_sass(text)[0]
+    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=8,
+                                   params=[toolchain.Param(ordinal=0, offset=0, size=8)])
+    res = lift.lift_kernel(kernel, layout, "sm_86", 0, 16)
+    assert res.ok, res.error
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4 * 32)
+    ptxinterp.run_kernel(res.ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1), (32, 1, 1))
+    got = [int.from_bytes(mem.read(base + 4 * t, 4), "little") for t in range(32)]
+    assert got == [t + 100 for t in range(32)]
 
 
 def test_parameter_block_with_a_leading_gap_is_accepted_and_reported():

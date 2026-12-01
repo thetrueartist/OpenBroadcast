@@ -11,7 +11,7 @@ git -C ZLUDA apply ../compat/zluda-patches/0002-translate-sass-only-modules.patc
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
 
-## 0002: load-time translation of SASS-only modules
+## 0002: load-time translation of SASS-only modules, and of PTX ZLUDA cannot parse
 
 ZLUDA compiles PTX and ignores NVIDIA machine code, so a module that carries only an sm_86 cubin
 used to load as an empty module, and every kernel lookup in it failed. TensorRT loads the
@@ -27,6 +27,20 @@ and loaded like any other. Modules that carry PTX are not affected.
 | `ZLUDA_SASS_TRANSLATOR` | path of `translate_module.py`; unset turns the feature off |
 | `ZLUDA_SASS_PYTHON` | Python to run it with (default `python`) |
 | `ZLUDA_SASS_TRANSLATOR_LOG` | file to append the translator's one-line JSON reports to (default: standard error) |
+
+PTX that ZLUDA's parser does not accept is handled by the same hook: a PTX module with a `wmma` or
+`red` statement is piped through `translate_module.py --stdin`, which rewrites those statements
+(`compat/sasslift/ptx_rewrite.py`) and returns PTX that ZLUDA compiles. NVIDIA's Video Effects
+Upscale kernels use f16 `wmma` (m16n16k16, m32n8k16) with fragments built by hand, so the rewrite
+reproduces the fragment layout ptxas uses for sm_86 (two `mma.m16n8k16` per `wmma.mma`, per-lane
+loads and stores in the `mma` fragment layouts); the AR BodyDetection/BodyPoseEstimation kernels use
+`red.global.add.noftz.f16x2`, rewritten as `atom` with a scratch result. Every f16 `wmma` form
+(three shapes, both layouts, f16/f32 accumulators, shared/global/generic addresses, with and without
+a stride) is compared bit for bit with ptxas's own SASS for the same kernels, lifted by the
+translator, and with NumPy matrix products (`wmma_products`, `wmma_memory`, `wmma_matmul` in
+`compat/sasslift/testkernels.py`); swapping a tile, dropping the duplicated registers or
+transposing a fragment makes those tests fail. Other `wmma` types (bf16, tf32, integer, f64) are
+refused, and the module is then compiled unchanged and fails as before.
 
 Since a raw cubin reaches the driver as a bare pointer, the patch computes its length from the ELF
 section and program headers. That length equals the file length for all 37 cubins NVIDIA's loader
@@ -45,6 +59,7 @@ both pass. It has not run inside ZLUDA on a GPU.
 | `fma` (parser) | scalar `.bf16` accepted alongside `.bf16x2`/`.f16x2` | PTX ISA allows it; one TensorRT plugin uses it |
 | `prefetch` (AST) | address operand no longer `relaxed_type_check` | a plain 64-bit address (`prefetch.global.L1 [%rd1]`) was rejected as `MismatchedType` while `[%rd1+128]` worked; 10 of 11 such failures in a TensorRT sample |
 | `set` into packed-half registers (AST, implicit conversions) | `set`/`set.bool` destinations use relaxed checking, and same-size integer results may be stored into `.f16x2`/`.bf16x2` registers as a bit copy | NVIDIA's cuda_fp16 NaN-aware max/min: `{.reg .f16x2 sela; set.gtu.u32.f16x2 sela, a, b; and.b32 d, sela, a;}` |
+| `tld4` (parser, AST, call naming, GPU library) | `tld4.{r,g,b,a}.2d.v4.{f32,s32,u32}.f32` without offset, depth compare or residency predicate, lowered to `image_gather4_lz` with the component as its dmask. PTX returns the footprint "in counter-clockwise order starting at lower left", which is also the order of AMD's gather. `.r`/`.g`/`.a` become keywords, so vector member suffixes now accept those tokens as well as identifiers | NVIDIA's VFX Upscale kernels gather r, g and b of the bilinear footprint |
 | `ldmatrix` (call naming, GPU library) | `.x1`, `.x1.trans` and `.x2.trans` (only `.x2`, `.x4`, `.x4.trans` existed; `.x1` returned `Todo`) | used by TensorRT's tensor-core kernels |
 | `%clock`, `%clock64` (passes, GPU library) | `%clock64` special register added; both implemented with the shader cycle counter (`sreg_clock` was referenced but never defined, so `%clock` failed at link) | TensorRT's `delayKernelEx` uses `%clock64`; an untranslatable module can break module registration |
 | private driver table `{D2688BF2-8371-E24F-9469-8177C8CCEC27}` (`dark_api`, `zluda/src/impl/driver.rs`) | new `dark_api` module `c4g` with slot 1 `c4g_create_context(CUcontext*, params, CUdevice)`, implemented as ordinary context creation; served by `cuGetExportTable` | NVAudioEffects creates its CUDA context only through this table; without it `NvAFX_CreateEffect` fails (found by the mock-driver run, `docs/compat-research.md` section 5a) |
@@ -79,7 +94,8 @@ University of Illinois/NCSA Open Source License, alongside ZLUDA's Apache-2.0/MI
   | TensorRT 10.4.0.26 `nvinfer_10.dll` (155) | 153 | 155 |
   | TensorRT 10.4.0.26 builder library (7,408) | 5,064 | 6,936 |
 
-  The remaining 472 builder modules are almost all sparse `mma.sp` (not implemented yet).
+  The remaining 472 builder modules are almost all sparse `mma.sp` (not implemented yet). Adding
+  `tld4` changed no result: the same files parse cleanly before and after (7,569 modules).
 - **Fragment algorithm** (`mma_fragment_sim.py`): a 32-lane simulation of the DPP/`ds_bpermute`
   gather reproduces A·B+C exactly for all four new shapes and both existing ones.
 - **cuBLASLt algorithm handling** (`blaslt_algo_test/`): the marker/configuration encoding is unit

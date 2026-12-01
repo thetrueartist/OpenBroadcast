@@ -159,15 +159,20 @@ def _backend(simulate: bool):
 
 def run_single(corpus: Path, name: str, library: str, device: int, iterations: int,
                simulate: bool = False) -> dict:
-    """Executed in a subprocess so that a crash or hang is attributed to one kernel."""
+    """Executed in a subprocess so that a crash or hang is attributed to one kernel.
+
+    `name@rewritten` runs the kernel's NVIDIA PTX as ptx_rewrite.py rewrote it (wmma, red)
+    instead of the lifted PTX, against the same expected outputs."""
     import numpy as np
 
     Cuda, run_ptx = _backend(simulate)
 
+    label = name
+    name, _, variant = name.partition("@")
     manifest = json.loads((corpus / "manifest.json").read_text())
     entry = next(k for k in manifest["kernels"] if k["name"] == name)
     kdir = corpus / name
-    ptx = (kdir / "lifted.ptx").read_text()
+    ptx = (kdir / ("rewritten.ptx" if variant == "rewritten" else "lifted.ptx")).read_text()
     data = np.load(kdir / "data.npz")
     buffers = {k[len("in_"):]: data[k] for k in data.files if k.startswith("in_")}
     expected = {k[len("expected_"):]: data[k] for k in data.files if k.startswith("expected_")}
@@ -191,7 +196,7 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
         res = run_ptx(cuda, ptx, name, buffers, outputs, scalars,
                       entry["parameter_order"], tuple(entry["grid"]), tuple(entry["block"]),
                       iterations=iterations, warmup=1, **extra)
-        rec: dict = {"name": name, "device": info.name, "simulated": simulate,
+        rec: dict = {"name": label, "device": info.name, "simulated": simulate,
                      "module_load_seconds": res.module_load_seconds,
                      "launch_seconds_total": res.launch_seconds,
                      "launches": res.launches}
@@ -429,10 +434,14 @@ def main() -> int:
         print(f"5. corpus ({len([k for k in manifest['kernels'] if k['status'] == 'ok'])} kernels,"
               f" each in its own process)")
         results = []
+        runs = []
         for entry in manifest["kernels"]:
             if entry["status"] != "ok":
                 continue
-            name = entry["name"]
+            runs.append((entry, entry["name"]))
+            if entry.get("rewritten_variant"):
+                runs.append((entry, entry["name"] + "@rewritten"))
+        for entry, name in runs:
             cmd = [sys.executable, str(HERE / "hw_validate.py"), "--run-one", name,
                    "--corpus", str(corpus), "--device", str(a.device),
                    "--iterations", str(a.iterations)]

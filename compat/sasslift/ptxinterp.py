@@ -63,9 +63,11 @@ def _clamp_f16(x: float) -> float:
     """Values past the half range become infinities, which is what round-to-nearest gives."""
     if math.isnan(x) or math.isinf(x):
         return x
-    if x > 65519.0:          # the rounding boundary above which f16 gives +inf
+    # 65520 is the midpoint between the largest half (65504) and 2^16; it and everything above
+    # round to infinity (ties to even), everything below to 65504 or less
+    if x >= 65520.0:
         return math.inf
-    if x < -65519.0:
+    if x <= -65520.0:
         return -math.inf
     return x
 
@@ -130,6 +132,37 @@ def _f16_bits_of(x: float) -> int:
         return int.from_bytes(struct.pack("<e", x), "little")
     except OverflowError:
         return 0x7C00 if x > 0 else 0xFC00
+
+
+def _f16_directed_bits(x: float, mode: str) -> int:
+    """A double rounded once to binary16 toward zero (rz), down (rm) or up (rp)."""
+    if math.isnan(x):
+        return 0x7E00
+    if math.isinf(x):
+        return 0x7C00 if x > 0 else 0xFC00
+    bits = _f16_bits_of(x)
+    v = struct.unpack("<e", bits.to_bytes(2, "little"))[0]
+    if v == x:
+        return bits
+    if mode == "rz":
+        mode = "rm" if x > 0 else "rp"
+    order = bits if bits < 0x8000 else -(bits & 0x7FFF)
+    if mode == "rp" and v < x:
+        order += 1
+    elif mode == "rm" and v > x:
+        order -= 1
+    return order if order >= 0 else 0x8000 | -order
+
+
+def _int_to_float_bits(x: int, ty: str, mode: str) -> int:
+    """An integer of any width rounded once to binary32 or binary64. Converting through a
+    Python float first would round 64-bit integers twice."""
+    if x == 0:
+        return 0
+    from fractions import Fraction
+    from exactmath import round_to
+    v = round_to(Fraction(x), ty, mode)
+    return _f32_bits(v) if ty == "f32" else _f64_bits(v)
 
 
 def _flush_subnormal(x: float) -> float:
@@ -760,6 +793,9 @@ class Interpreter:
             width = 64 if ty == "f64" else 32
             unpack, pack = (_bits_f64, _f64_bits) if width == 64 else (_bits_f32, _f32_bits)
             x = unpack(self.read(a[1], width))
+            ftz = "ftz" in mods and width == 32
+            if ftz:   # .ftz flushes a subnormal operand and a subnormal result to zero
+                x = _flush_subnormal(x)
             try:
                 v = {"rcp": lambda z: 1.0 / z, "sqrt": math.sqrt,
                      "rsqrt": lambda z: 1.0 / math.sqrt(z), "ex2": lambda z: 2.0 ** z,
@@ -774,6 +810,8 @@ class Interpreter:
                     v = math.inf
                 else:
                     v = math.nan
+            if ftz:
+                v = _flush_subnormal(_bits_f32(_f32_bits(float(v))))
             self.write(a[0], pack(float(v)), width)
             return pc + 1
 
@@ -1192,6 +1230,17 @@ class Interpreter:
         addr_tok = a[1] if returning else a[0]
         vals = a[2:] if returning else a[1:]
         old = int.from_bytes(self.load(addr_tok, nbytes), "little")
+        if ty == "f16x2":
+            # each half separately, rounded to nearest (.noftz: subnormals kept)
+            if kind != "add" or "noftz" not in mods:
+                raise InterpError(f"f16x2 atomic form not modelled: {i.raw}")
+            y = self.read(vals[0], 32)
+            halves = [_f16_bits(_bits_f16((old >> s_) & 0xFFFF) + _bits_f16((y >> s_) & 0xFFFF)) & 0xFFFF
+                      for s_ in (0, 16)]
+            self.store(addr_tok, (halves[0] | halves[1] << 16).to_bytes(4, "little"))
+            if returning and dst is not None:
+                self.write(dst, old, 32)
+            return pc + 1
         is_float = ty in ("f32", "f64", "f16")
         if is_float:
             to_f = {"f32": _bits_f32, "f64": _bits_f64, "f16": _bits_f16}[ty]
@@ -1260,6 +1309,15 @@ class Interpreter:
                 # -0.0, not +0.0. Python's trunc/floor/ceil return ints and drop that sign,
                 # which made this interpreter disagree with a correct translation of -RZ.
                 x = math.copysign(0.0, x) if rounded == 0.0 else rounded
+            if dst_t == "f16" and rounding in ("rz", "rm", "rp"):
+                self.write(a[0], _f16_directed_bits(x, rounding), 16)
+                return pc + 1
+            if dst_t == "f32" and src_t == "f64" and rounding in ("rz", "rm", "rp") \
+                    and math.isfinite(x) and x != 0:
+                from fractions import Fraction
+                from exactmath import round_to
+                self.write(a[0], _f32_bits(round_to(Fraction(x), "f32", rounding)), 32)
+                return pc + 1
             self._wrf(a[0], x, dst_t)
             return pc + 1
         if self._is_float(src_t):  # float -> integer
@@ -1284,8 +1342,8 @@ class Interpreter:
         if self._is_float(dst_t):  # integer -> float
             raw = self.read(a[1], sw)
             x = _signed(raw, sw) if src_t.startswith("s") else raw
-            if dst_t == "f32" and rounding in ("rp", "rm", "rz"):
-                self.write(a[0], _int_to_f32_bits(int(x), rounding), 32)
+            if dst_t in ("f32", "f64"):
+                self.write(a[0], _int_to_float_bits(int(x), dst_t, rounding or "rn"), dw)
                 return pc + 1
             self._wrf(a[0], float(x), dst_t)
             return pc + 1
@@ -1451,6 +1509,21 @@ class Group:
                         hi = h(rows[8 * m + g] + 4 * q + 2)
                     self.lanes[w + t].write(dsts[m], lo | hi << 16, 32)
 
+    def _movmatrix(self, insn: Insn, active: list[bool]) -> None:
+        """movmatrix.sync.aligned.m8n8.trans.b16: transpose an 8x8 b16 matrix held one row per
+        four lanes, two elements each (the ldmatrix layout)."""
+        if not {"m8n8", "trans", "b16"} <= set(insn.mods):
+            raise InterpError(f"movmatrix form not modelled: {insn.raw}")
+        dst, src = insn.args[0].strip(), insn.args[1].strip()
+        for w in self._whole_warps(insn, active):
+            vals = [self.lanes[w + t].read(src, 32) for t in range(self.WARP)]
+
+            def elem(r: int, c: int) -> int:
+                return (vals[r * 4 + c // 2] >> (16 * (c % 2))) & 0xFFFF
+            for t in range(self.WARP):
+                g, q = t >> 2, t % 4
+                self.lanes[w + t].write(dst, elem(2 * q, g) | elem(2 * q + 1, g) << 16, 32)
+
     def _mma(self, insn: Insn, active: list[bool]) -> None:
         mods = insn.mods
         types = [m for m in mods if m in ("f16", "f32", "bf16", "s8", "u8", "s32")]
@@ -1576,6 +1649,10 @@ class Group:
                 continue
             if insn.op == "ldmatrix":
                 self._ldmatrix(insn, running)
+                pc += 1
+                continue
+            if insn.op == "movmatrix":
+                self._movmatrix(insn, running)
                 pc += 1
                 continue
             if insn.op == "mma":

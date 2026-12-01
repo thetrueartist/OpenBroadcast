@@ -88,7 +88,7 @@ yet, and when it is, the UI must label which engine produced each effect.
 
 ## Translator coverage
 
-Instruction-level coverage is in [sasslift-coverage.md](sasslift-coverage.md) (84 Ampere opcodes
+Instruction-level coverage is in [sasslift-coverage.md](sasslift-coverage.md) (85 Ampere opcodes
 validated, with every other opcode listed with its status and reason) and the hardware-readiness
 summary in [sasslift-hardware-readiness.md](sasslift-hardware-readiness.md). Constructs validated
 on this project's own kernels for the video runtimes:
@@ -102,11 +102,32 @@ on this project's own kernels for the video runtimes:
   defined in the translated module under their original names;
 - register-indexed parameter reads (`LDC c[0x0][Rn]`, including sub-word forms), bank 2 constants;
 - `IDP`, `BMSK`, `F2IP`/`I2IP`, `F2I` to sub-word types, `FMUL.D2`/`.D4`/`.D8`, `FMNMX.NAN`,
-  `.STRONG` memory ordering, `CCTL`, `R2P`/`P2R.B1`, `BRA.CONV`/`.DIV`, `R2UR`.
+  `.STRONG` memory ordering, `CCTL`, `R2P`/`P2R.B1`, `BRA.CONV`/`.DIV`, `R2UR`;
+- for the AR kernels: `F2FP.PACK_AB.RZ`, `I2F` from 64-bit integers and to f64 under every rounding
+  mode, `RED`/`ATOM` `.ADD.F16x2`, `MOVM.16.MT88` (as shuffles), local frames addressed through a
+  uniform register;
+- ptxas's division, reciprocal and square-root slow paths when their result is copied before the
+  fast path rejoins, comes back in a register written only under complementary predicates, or is
+  followed by 64-bit address arithmetic; and `expf` after calls to ptxas's shuffle helper routines,
+  which was wrongly refused as a MUFU refinement.
 
 Some forms have only synthetic-SASS tests because no available ptxas (11.8, 12.6, 12.9) emits them
-from source: `R2P`, `LEPC`, `BRA.CONV`/`.DIV`, `R2UR`, register-indexed sub-word `LDC`. The
-coverage matrix lists them as untested with that reason.
+from source: `R2P`, `LEPC`, `BRA.CONV`/`.DIV`, `R2UR`, register-indexed sub-word `LDC`, uniform-register
+local addressing. The coverage matrix lists them as untested with that reason.
+
+## PTX that ZLUDA could not parse
+
+Some of NVIDIA's video and AR modules ship PTX rather than SASS, and use instructions ZLUDA's parser
+rejects. Every such failure in the mock runs is now handled:
+
+| form | where | handling | evidence |
+|---|---|---|---|
+| `wmma.load.c`, `wmma.mma` f16 (m16n16k16, m32n8k16) | VFX Upscale | `ptx_rewrite.py`, called by ZLUDA patch 0002 at load time, lowers every f16 `wmma` to `mma.m16n8k16` and per-lane accesses in the fragment layout ptxas uses for sm_86. NVIDIA's kernels build fragments by hand, so the layout has to be the hardware's, not just any consistent one | [V]: all f16 `wmma` forms bit-identical to ptxas's lifted SASS for own kernels, matrix products equal to NumPy; layout mutations detected; [C] |
+| `red.global.add.noftz.f16x2` | AR BodyDetection, BodyPoseEstimation | rewritten as `atom` with a scratch result | [V] own kernel; [C] |
+| `tld4.{r,g,b}.2d` (texture gather) | VFX Upscale | ZLUDA patch 0001: parsed and lowered to AMD's `image_gather4`; PTX defines the order as "counter-clockwise starting at lower left", the order AMD's gather returns | [C] only: the interpreter has no texture model, so this needs the hardware test |
+
+The rewritten forms also run on the GPU in the hardware test (part A runs each `wmma`/`red` test
+kernel a second time as rewritten NVIDIA PTX).
 
 ## Known constraints
 

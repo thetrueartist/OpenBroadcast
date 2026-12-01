@@ -141,6 +141,10 @@ EXACT_SLOWPATHS = [
     (re.compile(r"__cuda_sm3x_div_rn_noftz_f32_slowpath$"), "div.rn.f32", 2),
     (re.compile(r"__cuda_sm20_rcp_rn_f32_slowpath$"), "rcp.rn.f32", 1),
     (re.compile(r"__cuda_sm20_sqrt_rn_f32_slowpath$"), "sqrt.rn.f32", 1),
+    # the flush-to-zero variants, from code built with -ftz=true (NVIDIA's audio kernels)
+    (re.compile(r"__cuda_sm3x_div_rn_ftz_f32_slowpath$"), "div.rn.ftz.f32", 2),
+    (re.compile(r"__cuda_sm20_rcp_rn_ftz_f32_slowpath$"), "rcp.rn.ftz.f32", 1),
+    (re.compile(r"__cuda_sm20_sqrt_rn_ftz_f32_slowpath$"), "sqrt.rn.ftz.f32", 1),
 ]
 
 
@@ -168,7 +172,8 @@ class ExactCall:
 
 
 #: MUFU variant feeding each fast path
-_FAST_MUFU = {"rcp.rn.f32": "RCP", "sqrt.rn.f32": "RSQ"}
+_FAST_MUFU = {"rcp.rn.f32": "RCP", "sqrt.rn.f32": "RSQ", "rcp.rn.ftz.f32": "RCP",
+              "sqrt.rn.ftz.f32": "RSQ"}
 
 
 def _fast_path_join(kernel: Kernel, call: int, ec: ExactCall, label: str) -> None:
@@ -260,6 +265,40 @@ _PRED_ONLY_DST = {"ISETP", "FSETP", "DSETP", "HSETP2", "PSETP", "PLOP3", "FCHK",
                   "BRA", "EXIT", "RET", "BSSY", "BSYNC", "STG", "STS", "ST", "STL", "RED", "BAR"}
 
 
+_WIDE_LOADS = {"LDG", "LDS", "LD", "LDL", "LDC", "ULDC", "ATOM", "ATOMG", "ATOMS"}
+_DOUBLE_OPS = {"DADD", "DMUL", "DFMA", "DMNMX"}
+
+
+def _dst_width(instr) -> int:
+    """How many consecutive registers an instruction's destination covers. The parser gives
+    every register operand 32 bits; the width of a pair or quad comes from the opcode."""
+    m, op = instr.mods, instr.op
+    if op == "IMAD" and "WIDE" in m:
+        return 2
+    if op in _WIDE_LOADS:
+        return 4 if "128" in m else 2 if "64" in m else 1
+    if op in _DOUBLE_OPS:
+        return 2
+    if op in ("F2F", "I2F", "F2I"):
+        dst_t = next((x for x in m if x in ("F64", "F32", "F16", "S64", "U64", "S32", "U32")), "")
+        return 2 if dst_t in ("F64", "S64", "U64") else 1
+    if op == "LDSM":
+        return next((int(x) for x in m if x in ("2", "4")), 1)
+    if op == "HMMA":
+        return 4 if "F32" in m else 2
+    if op == "IMMA":
+        return 4
+    return 1
+
+
+def _reg_defs(instr) -> list[int]:
+    """Every register an instruction writes, pairs and quads included."""
+    dst = _reg_def_use(instr)[0]
+    if dst is None or dst == RZ_NUM:
+        return []
+    return list(range(dst, dst + _dst_width(instr)))
+
+
 def _reg_def_use(instr) -> tuple[int | None, list[int]]:
     """Exact register definition and uses, for the slow-path interface analysis.
 
@@ -280,10 +319,8 @@ def _routine_inputs(kernel: Kernel, lo: int, hi: int) -> list[int]:
     """
     written: set[int] = set()
     live_in: list[int] = []
-    ret_regs: set[int] = set()
     for instr in kernel.instrs[lo:hi]:
         if instr.op == "RET":
-            ret_regs.update(o.num for o in instr.operands if isinstance(o, Reg))
             continue
         dst, srcs = _reg_def_use(instr)
         for r in srcs:
@@ -291,16 +328,105 @@ def _routine_inputs(kernel: Kernel, lo: int, hi: int) -> list[int]:
                 live_in.append(r)
         if dst is not None:
             written.add(dst)
-    changed = True
-    while changed:
-        changed = False
-        for instr in kernel.instrs[lo:hi]:
-            dst = _reg_def_use(instr)[0]
-            src = _copy_source(instr)
-            if dst in ret_regs and src is not None and src not in ret_regs:
-                ret_regs.add(src)
-                changed = True
+    # The register holding the return address on entry: follow the copies that feed RET's
+    # register backwards. RET's own register may be an input that the routine overwrites with
+    # the return address just before returning (sqrt: input R6, `MOV R6, R11; RET R6`).
+    ret_regs: set[int] = set()
+    for r in range(lo, hi):
+        if kernel.instrs[r].op != "RET":
+            continue
+        reg = next((o.num for o in kernel.instrs[r].operands if isinstance(o, Reg)), None)
+        for j in range(r - 1, lo - 1, -1):
+            if reg is None:
+                break
+            ins = kernel.instrs[j]
+            if ins.op in ("BRA", "RET", "EXIT") or any(isinstance(o, sassir.Label) for o in ins.operands):
+                break
+            if _reg_def_use(ins)[0] == reg:
+                reg = _copy_source(ins)
+        if reg is not None:
+            ret_regs.add(reg)
     return [r for r in live_in if r not in ret_regs]
+
+
+def _must_define(kernel: Kernel, lo: int, hi: int) -> set[int]:
+    """Registers a routine writes on every path from its entry to a RET, minus the return
+    address (the register RET reads and the one above it, which holds the high half).
+
+    A slow path returns one value, so its result register is written on every path; scratch
+    registers written only on some branches are not results even if the caller reuses them.
+    """
+    n = hi - lo
+    succ: list[list[int]] = []
+    for i in range(lo, hi):
+        ins = kernel.instrs[i]
+        cond = ins.pred is not None and not ins.pred.is_true
+        out = []
+        if ins.op == "BRA":
+            tgt = next((o.name for o in ins.operands if isinstance(o, sassir.Label)), None)
+            if tgt in kernel.labels and lo <= kernel.labels[tgt] < hi:
+                out.append(kernel.labels[tgt] - lo)
+            if cond and i + 1 < hi:
+                out.append(i + 1 - lo)
+        elif ins.op in ("RET", "EXIT"):
+            if cond and i + 1 < hi:
+                out.append(i + 1 - lo)
+        elif i + 1 < hi:
+            out.append(i + 1 - lo)
+        succ.append(out)
+    state: list[set[int] | None] = [None] * n
+    state[0] = set()
+    work = [0]
+    at_ret: set[int] | None = None
+    ret_addr: set[int] = set()
+    while work:
+        j = work.pop()
+        ins = kernel.instrs[lo + j]
+        cur = set(state[j])
+        if ins.op == "RET":
+            reg = next((o.num for o in ins.operands if isinstance(o, Reg)), None)
+            if reg is not None:
+                ret_addr.update((reg, reg + 1))
+            at_ret = set(cur) if at_ret is None else at_ret & cur
+        if ins.pred is None or ins.pred.is_true:
+            cur.update(_reg_defs(ins))
+        for k in succ[j]:
+            if state[k] is None:
+                state[k] = cur
+                work.append(k)
+            elif not state[k] <= cur:
+                state[k] = state[k] & cur
+                work.append(k)
+    return (at_ret or set()) - ret_addr
+
+
+def _reads_before_join(kernel: Kernel, call: int, candidates: set[int]) -> list[int]:
+    """Candidates read between a slow-path call and the point where the fast path rejoins.
+
+    ptxas branches around the call with a conditional BRA whose target is the join; when the
+    caller copies the routine's result into the fast path's register before that join
+    (`IMAD.MOV.U32 R3, RZ, RZ, R7` after a division), the copy names the result.
+    """
+    join = None
+    for j in range(call - 1, max(-1, call - 24), -1):
+        ins = kernel.instrs[j]
+        if ins.op == "BRA" and ins.pred is not None and not ins.pred.is_true:
+            tgt = next((o.name for o in ins.operands if isinstance(o, sassir.Label)), None)
+            if tgt in kernel.labels and kernel.labels[tgt] > call:
+                join = kernel.labels[tgt]
+                break
+    if join is None:
+        return []
+    reads, written = [], set()
+    for ins in kernel.instrs[call + 1:join]:
+        if ins.op in ("BRA", "CALL", "EXIT", "RET"):
+            break
+        for r in _reg_def_use(ins)[1]:
+            if r in candidates and r not in written and r not in reads:
+                reads.append(r)
+        if ins.pred is None or ins.pred.is_true:
+            written.update(_reg_defs(ins))
+    return reads
 
 
 def _reads_after(kernel: Kernel, start: int, candidates: set[int], limit: int = 96) -> list[int]:
@@ -312,12 +438,13 @@ def _reads_after(kernel: Kernel, start: int, candidates: set[int], limit: int = 
         steps += 1
         if instr.op == "CALL":
             break               # the next call defines its own result registers
-        dst, srcs = _reg_def_use(instr)
+        srcs = _reg_def_use(instr)[1]
         for r in srcs:
             if r in candidates and r not in written and r not in reads:
                 reads.append(r)
-        if dst is not None:
-            written.add(dst)
+        # a predicated write may not happen, so only an unconditional one ends a register's life
+        if instr.pred is None or instr.pred.is_true:
+            written.update(_reg_defs(instr))
         if instr.op in ("EXIT", "RET"):
             break
         if instr.op == "BRA" and (instr.pred is None or instr.pred.is_true):
@@ -398,9 +525,21 @@ def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set
         inputs = _routine_inputs(kernel, lo, hi)
         if not op.startswith("div") and len(inputs) != n_inputs:
             raise LiftError(f"{label}: expected {n_inputs} input register(s), found {inputs}")
-        written = {d for d in (_reg_def_use(i)[0] for i in kernel.instrs[lo:hi])
-                   if d is not None and d != RZ_NUM}
-        outs = _reads_after(kernel, idx + 1, written)
+        # The result register, by the first rule that names exactly one:
+        # 1. read between the call and the fast path's join (ptxas copies the result there),
+        #    among the registers the routine may write;
+        # 2. read after the call, among those it writes on every path to RET;
+        # 3. read after the call, among those it may write.
+        # The return address (RET's register pair) is never the result.
+        must = _must_define(kernel, lo, hi)
+        ret_addr = {r for i in kernel.instrs[lo:hi] if i.op == "RET"
+                    for o in i.operands if isinstance(o, Reg) for r in (o.num, o.num + 1)}
+        may = {d for i in kernel.instrs[lo:hi] for d in _reg_defs(i)} - ret_addr
+        outs = _reads_before_join(kernel, idx, may)
+        if len(outs) != 1:
+            outs = _reads_after(kernel, idx + 1, must)
+        if len(outs) != 1:
+            outs = _reads_after(kernel, idx + 1, may)
         if len(outs) != 1:
             raise LiftError(f"{label}: cannot tell which register returns the result "
                             f"(the caller reads {outs} after the call)")
@@ -432,45 +571,140 @@ def _flow_taint_hit(kernel: Kernel, exclude: set[int]):
     directed-rounding instruction that reads a tainted register, or None.
     """
     n = len(kernel.instrs)
+    # Calls to routines in the kernel's own section (other than the recognised slow paths,
+    # which are replaced) are followed: CALL enters the routine, and its RET returns to every
+    # site that calls it. A recognised slow path's call just falls through.
+    def label_of(ins):
+        return next((o.name for o in ins.operands if isinstance(o, sassir.Label)), None)
+    starts = sorted({kernel.labels[label_of(ins)] for ins in kernel.instrs
+                     if ins.op == "CALL" and label_of(ins) in kernel.labels})
+    return_sites: dict[int, list[int]] = {}
+    for i, ins in enumerate(kernel.instrs):
+        if ins.op == "CALL" and label_of(ins) in kernel.labels and i not in exclude \
+                and kernel.labels[label_of(ins)] not in exclude and i + 1 < n:
+            return_sites.setdefault(kernel.labels[label_of(ins)], []).append(i + 1)
+
+    def routine_of(i: int) -> int | None:
+        owner = [x for x in starts if x <= i]
+        return owner[-1] if owner else None
     succ: list[list[int]] = []
     for i, ins in enumerate(kernel.instrs):
         out = []
         cond = ins.pred is not None and not ins.pred.is_true
         if ins.op == "BRA":
-            tgt = next((o.name for o in ins.operands if isinstance(o, sassir.Label)), None)
+            tgt = label_of(ins)
             if tgt in kernel.labels:
                 out.append(kernel.labels[tgt])
             if cond and i + 1 < n:
                 out.append(i + 1)
-        elif ins.op in ("EXIT", "RET"):
+        elif ins.op == "CALL" and label_of(ins) in kernel.labels \
+                and kernel.labels[label_of(ins)] in return_sites and i not in exclude:
+            out.append(kernel.labels[label_of(ins)])
+            if cond and i + 1 < n:
+                out.append(i + 1)
+        elif ins.op == "RET":
+            out.extend(return_sites.get(routine_of(i), []))
+            if cond and i + 1 < n:
+                out.append(i + 1)
+        elif ins.op == "EXIT":
             if cond and i + 1 < n:
                 out.append(i + 1)
         elif i + 1 < n:
             out.append(i + 1)
         succ.append(out)
-    state: list[set[int] | None] = [None] * n
-    state[0] = set()
+    # State per instruction: (tainted registers, {register: predicate}). The second part records
+    # a clean value written under a predicate (`@!P1 LDG.E R4`): an instruction guarded by the
+    # same predicate reads that clean value even though the register stays tainted on the path
+    # where the predicate is false. Any instruction that writes a predicate forgets these.
+    state: list[tuple[frozenset, dict] | None] = [None] * n
+    state[0] = (frozenset(), {})
     work = [0]
     while work:
         i = work.pop()
-        tainted = set(state[i])
+        tainted, clean = set(state[i][0]), dict(state[i][1])
         ins = kernel.instrs[i]
+        guard = None if ins.pred is None or ins.pred.is_true else (ins.pred.num, ins.pred.negated)
         if i not in exclude:
             dst_op = next((o for o in ins.operands if isinstance(o, Reg)), None) \
                 if _reg_def_use(ins)[0] is not None else None
-            dsts = _taint_regs(dst_op) if dst_op is not None else []
+            # every register written, so a 128-bit load clears the taint of all four
+            dsts = [] if dst_op is None or dst_op.num == RZ_NUM else \
+                list(range(dst_op.num, dst_op.num + max(_dst_width(ins), len(_taint_regs(dst_op)))))
             srcs = [r for o in ins.operands[1 if dsts else 0:] for r in _taint_regs(o)]
-            if ins.op in _DIRECTED_FP and ins.mod(*_DIRECTED_MODS) and tainted & set(srcs):
+            live = {r for r in tainted if guard is None or clean.get(r) != guard}
+            if ins.op in _DIRECTED_FP and ins.mod(*_DIRECTED_MODS) and live & set(srcs):
                 return ins
-            if ins.op == "MUFU" or tainted & set(srcs):
+            if ins.op == "MUFU" or live & set(srcs):
                 tainted |= set(dsts)
-            elif dsts and (ins.pred is None or ins.pred.is_true):
+                for d in dsts:
+                    clean.pop(d, None)
+            elif dsts and guard is None:
                 tainted -= set(dsts)
+                for d in dsts:
+                    clean.pop(d, None)
+            elif dsts:
+                for d in dsts:
+                    if d in tainted:
+                        clean[d] = guard
+            written_preds = _predicates_written(ins)
+            if written_preds is None:
+                clean.clear()
+            elif written_preds:
+                clean = {r: g for r, g in clean.items() if g[0] not in written_preds}
+        # A conditional branch tells each successor which way its predicate went: past
+        # `@P0 BRA`, !P0 holds, so a value written under @!P0 was written.
+        implied: dict[int, tuple[int, bool]] = {}
+        if ins.op == "BRA" and guard is not None:
+            tgt = kernel.labels.get(label_of(ins))
+            if tgt is not None and tgt != i + 1:
+                implied[tgt] = guard
+                implied[i + 1] = (guard[0], not guard[1])
         for j in succ[i]:
-            if state[j] is None or not tainted <= state[j]:
-                state[j] = tainted | (state[j] or set())
+            t_out, c_out = set(tainted), dict(clean)
+            fact = implied.get(j)
+            if fact is not None:
+                for r in [r for r, g in c_out.items() if g == fact]:
+                    t_out.discard(r)
+                    del c_out[r]
+            if state[j] is None:
+                state[j] = (frozenset(t_out), c_out)
+                work.append(j)
+                continue
+            old_t, old_c = state[j]
+            new_t = old_t | frozenset(t_out)
+            # A register clean on one path (untainted there) keeps the other path's guard.
+            merged_c = {}
+            for r in new_t:
+                if r not in old_t:
+                    g = c_out.get(r)
+                elif r not in t_out:
+                    g = old_c.get(r)
+                else:
+                    g = old_c.get(r) if old_c.get(r) == c_out.get(r) else None
+                if g is not None:
+                    merged_c[r] = g
+            if new_t != old_t or merged_c != {r: g for r, g in old_c.items() if r in old_t}:
+                state[j] = (new_t, merged_c)
                 work.append(j)
     return None
+
+
+#: Compares that write two predicates (the first two operands); single-output predicate writers.
+_PRED_PAIR_WRITERS = {"ISETP", "FSETP", "DSETP", "HSETP2", "PSETP", "PLOP3", "UISETP", "UPLOP3"}
+_PRED_ONE_WRITERS = {"FCHK", "DCHK", "VOTE", "LOP3", "SHFL", "MATCH"}
+
+
+def _predicates_written(ins) -> set[int] | None:
+    """Predicate registers an instruction writes (PT excluded); None for "possibly any"."""
+    if ins.op in ("R2P", "UR2UP", "BMOV"):
+        return None
+    if ins.op in _PRED_PAIR_WRITERS:
+        lead = ins.operands[:2]
+    elif ins.op in _PRED_ONE_WRITERS:
+        lead = ins.operands[:1]
+    else:
+        return set()
+    return {o.num for o in lead if isinstance(o, Pred) and o.num != 7}
 
 
 def hardware_dependent_refinement(kernel: Kernel, exclude: set[int] = frozenset()) -> str:
@@ -489,10 +723,12 @@ def hardware_dependent_refinement(kernel: Kernel, exclude: set[int] = frozenset(
     Returns the reason as text, or "" if the kernel has no such sequence.
     """
 
+    # Calls within the kernel's section are followed by the flow-sensitive analysis; calls into
+    # other sections (inlined from elsewhere) are not, so they keep the conservative check.
     calls_elsewhere = any(
         ins.op == "CALL" and i not in exclude for i, ins in enumerate(kernel.instrs)
-        if not any(rx.search(next((o.name for o in ins.operands if isinstance(o, sassir.Label)),
-                                  "")) for rx, _, _ in EXACT_SLOWPATHS))
+        if next((o.name for o in ins.operands if isinstance(o, sassir.Label)), None)
+        not in kernel.labels)
     if not calls_elsewhere:
         hit = _flow_taint_hit(kernel, exclude)
         if hit is None:
@@ -596,6 +832,51 @@ def _stack_below(kernel: Kernel, functions: dict[str, Kernel], frames: dict[str,
     return deepest
 
 
+_INV_2PI_F32 = 0.15915493667125701904    # 1/(2 pi) rounded to f32, as ptxas writes it
+
+
+def _trig_sources(kernel: Kernel) -> dict:
+    """MUFU.SIN/COS fed by `FMUL.RZ y, x, 1/2pi` in the same basic block, with y not rewritten
+    in between and the same guard: {id(MUFU instr): (id(FMUL instr), the x operand)}."""
+    out = {}
+    starts = set(kernel.labels.values())
+    for m, ins in enumerate(kernel.instrs):
+        if ins.op != "MUFU" or not ins.mod("SIN", "COS"):
+            continue
+        ops = _drop_preds(ins)
+        if len(ops) < 2 or not isinstance(ops[1], Reg) or ops[1].neg or ops[1].absolute:
+            continue
+        y = ops[1].num
+        for j in range(m - 1, -1, -1):
+            prev = kernel.instrs[j]
+            if prev.op in ("BRA", "EXIT", "RET", "CALL"):
+                break
+            d = _reg_def_use(prev)[0]
+            if d == y:
+                pops = _drop_preds(prev)
+                if (prev.op == "FMUL" and prev.mod("RZ") and len(pops) == 3
+                        and isinstance(pops[1], Reg) and isinstance(pops[2], sassir.Imm)
+                        and pops[2].is_float and pops[2].value == _INV_2PI_F32
+                        and _same_guard(prev, ins)):
+                    # x may be overwritten before the MUFU, so its value is saved when the
+                    # FMUL is lifted (keyed by the FMUL) and read back at the MUFU
+                    out[id(ins)] = (id(prev), pops[1])
+                break
+            if j in starts:
+                break
+    return out
+
+
+def _drop_preds(ins) -> list:
+    return [o for o in ins.operands if not isinstance(o, Pred)]
+
+
+def _same_guard(a, b) -> bool:
+    ga = None if a.pred is None or a.pred.is_true else (a.pred.num, a.pred.negated)
+    gb = None if b.pred is None or b.pred.is_true else (b.pred.num, b.pred.negated)
+    return ga is None or ga == gb
+
+
 def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 shared_bytes: int = 0, local_bytes: int = 0,
                 functions: dict[str, Kernel] | None = None,
@@ -634,6 +915,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     for fn in callees.values():
         res.device_specific = sorted(set(res.device_specific) | set(hardware_sensitive_ops(fn, set())))
     b = PtxBuilder(kernel.name, layout)
+    for k in [kernel, *callees.values()]:
+        b.trig_sources.update(_trig_sources(k))
     # FCHK picks a division's slow path. With the slow path now an exact div.rn, always taking
     # it is correct, which removes the need to know FCHK's undocumented condition.
     b.fchk_takes_slow_path = any(c.op.startswith("div") for c in exact_calls.values())

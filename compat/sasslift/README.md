@@ -52,6 +52,8 @@ aligned pair as `R2.64`. The lifter does no type inference.
 | `sim_driver.py` | interpreter-backed stand-in for the driver, to test the harness without a GPU |
 | `windows_hw_test.py` | the translator's corpus on the GPU (part A of `compat/amd_validation.py`) |
 | `translate_module.py` | run-time entry point: a module image in, one PTX module out; used by ZLUDA patch 0002 |
+| `ptx_rewrite.py` | rewrites PTX that ZLUDA cannot parse (f16 `wmma` in sm_86's fragment layout, `red`) into PTX it can; called through `translate_module.py` by the same patch |
+| `exactmath.py` | exact rational rounding used by the interpreter and the NumPy models |
 
 ```bash
 python compat/sasslift/toolchain.py

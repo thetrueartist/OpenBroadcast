@@ -14,6 +14,9 @@ when nothing could be translated; exit 30 when the image is not SASS-only (it ca
 the driver should use, or is not a CUDA image at all). One line of JSON describing the result
 goes to stderr in every case.
 
+PTX text with statements ZLUDA cannot parse (`wmma`, `red`) is rewritten by ptx_rewrite.py: exit 0
+and the rewritten PTX on stdout, or exit 20 when a statement has a form the rewrite does not cover.
+
 Only sm_86 SASS is accepted: it is the architecture every validation in this project used.
 """
 from __future__ import annotations
@@ -33,6 +36,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import lift  # noqa: E402
+import ptx_rewrite  # noqa: E402
 import sassir  # noqa: E402
 from toolchain import (disassemble_with, fetch_nvdisasm, frame_size, kernel_params,  # noqa: E402
                        module_data, shared_size, symbol_names)
@@ -321,6 +325,29 @@ def translate(image: bytes, nvdisasm: Path | None = None,
     return tr
 
 
+def _rewrite_ptx(text: str, out: str, report_path: str) -> int:
+    t0 = time.perf_counter()
+    try:
+        new, counts = ptx_rewrite.rewrite(text)
+    except ptx_rewrite.Unsupported as e:
+        report = {"status": "rewrite_refused", "reason": str(e)}
+        code, new = 20, ""
+    else:
+        report = {"status": "rewritten", "rewritten": dict(counts)}
+        code = 0
+    report["seconds"] = round(time.perf_counter() - t0, 3)
+    print(json.dumps(report, separators=(",", ":")), file=sys.stderr)
+    if report_path:
+        Path(report_path).write_text(json.dumps(report, indent=1))
+    if new:
+        if out:
+            Path(out).write_text(new)
+        else:
+            sys.stdout.write(new)
+            sys.stdout.flush()
+    return code
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -333,6 +360,10 @@ def main() -> int:
     if a.stdin == bool(a.image):
         ap.error("give an IMAGE path or --stdin, not both")
     image = sys.stdin.buffer.read() if a.stdin else Path(a.image).read_bytes()
+    if _looks_like_ptx(image):
+        text = image.split(b"\0", 1)[0].decode(errors="replace")
+        if ptx_rewrite.needs_rewrite(text):
+            return _rewrite_ptx(text, a.out, a.report)
     tr = translate(image, Path(a.nvdisasm) if a.nvdisasm else None)
     report = tr.report()
     print(json.dumps(report, separators=(",", ":")), file=sys.stderr)

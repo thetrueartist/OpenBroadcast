@@ -38,10 +38,16 @@ device and driver details, and any crash output.
 
 ## What it tests
 
-The corpus has 61 kernels: 31 written by hand to cover specific instruction semantics and 30 produced by
-the fuzzer. Together they use 141 distinct opcode-and-modifier forms across 3,688 SASS instructions. Five
-use shared memory (one of them sized at launch) and one uses local memory. Each kernel comes with its lifted PTX, NVIDIA's own PTX for
-the same source, the input buffers and the expected outputs.
+The corpus has 83 kernels: 53 written by hand to cover specific instruction semantics and 30 produced by
+the fuzzer. Together they use 221 distinct opcode-and-modifier forms across 6,360 SASS instructions. Nine
+use shared memory (one of them sized at launch) and twelve run as whole warps (tensor cores, shuffles,
+matrix loads). Each kernel comes with its lifted PTX, NVIDIA's own PTX for the same source, the input
+buffers and the expected outputs.
+
+Four kernels (`wmma_products`, `wmma_memory`, `wmma_matmul`, `reductions`) also carry their NVIDIA PTX
+as `ptx_rewrite.py` rewrites it (`wmma` and `red`, which ZLUDA cannot parse). The script runs that
+version as a second variant, `<name>@rewritten`, against the same expected outputs, so the rewrite that
+NVIDIA's Upscale and body-tracking kernels depend on is tested on the GPU independently of the lifter.
 
 The script also checks host-to-device and device-to-host copies at 4 KiB and 1 MiB, `cuMemsetD8`, and a
 hand-written smoke kernel that does not go through the lifter. It records launch latency, module load
@@ -49,17 +55,16 @@ time for the first and second load of the same PTX, and device, driver and HIP v
 
 ## Expected results
 
-With this repository's patched ZLUDA: 61 of 61 correct. With upstream ZLUDA, probably 60 of 61 (the newest
-kernels have not been compiled with upstream). `warp_sync_clock`
-uses `%clock64`, which upstream ZLUDA does not define, so that module fails to link with `UnknownSymbol`.
-That failure is expected.
+With this repository's patched ZLUDA: 87 of 87 correct (83 kernels and 4 rewritten variants). Upstream
+ZLUDA has not been tried on this corpus; it lacks `%clock64` (`warp_sync_clock`) and several `mma`
+forms, so some failures there are expected. A `--simulate` run of the script passes 87 of 87.
 
 Expected values come from running NVIDIA's PTX in this project's interpreter. A kernel is only included if
 its lifted PTX gives the same results in the interpreter, and, where one exists, if both match an
 independent NumPy model. A wrong result on the GPU therefore points at the GPU, the driver or ZLUDA
 rather than at the expected values.
 
-Thirteen kernels contain `MUFU`, the hardware approximation unit, whose exact results differ between
+Fifteen kernels contain `MUFU`, the hardware approximation unit, whose exact results differ between
 vendors. Their float outputs are compared with a tolerance of about 8 ulp, and the report lists which
 outputs were compared that way. Integer outputs are always compared exactly: integer division also uses
 a `MUFU.RCP` estimate, but corrects the quotient exactly afterwards.
@@ -70,9 +75,10 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 
 | claim | evidence |
 |---|---|
-| Lifted PTX computes what the SASS computes | 46 of 46 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| Lifted PTX computes what the SASS computes | 53 of 53 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| The `wmma`/`red` rewrite matches ptxas | Every f16 `wmma` form and the `red` forms NVIDIA's runtimes use give bit-identical results to ptxas's sm_86 SASS for the same kernels (lifted), and the matrix products match NumPy. Mutations of the fragment layout are detected. |
 | Holds on unusual inputs | About 12,800 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 1,000 found no mismatches. |
-| ZLUDA accepts the lifted PTX | 76 of 76 compile to gfx1201 with this repository's patch. Upstream ZLUDA compiled 53 of the earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
+| ZLUDA accepts the lifted PTX | 83 of 83 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
 | Unsupported input is rejected | Unknown opcodes and modifiers are rejected by name; 11 kinds of malformed input are tested. |
@@ -117,6 +123,47 @@ reciprocal: in `c ? __frcp_rn(a) : __frcp_rn(-b)` the second construct was match
 branch's `MUFU` estimate, because it looked for the estimate in straight-line order, and the
 negation folded into `MUFU.RCP R0, -R5` was dropped. Estimates must now be on the path to the call,
 and the routine's input is followed through ptxas's exact negated copy (`FADD Rd, -Rs, -RZ`).
+
+### Defects found by the tensor-core and conversion kernels
+
+The kernels written for `wmma`, `red`, `MOVM` and 64-bit conversions (needed by the Upscale and AR
+kernels) found three more interpreter defects, again only through their NumPy models:
+
+* `atom`/`red` on `.f16x2` added the 32-bit word as an integer instead of each half as a float.
+* `cvt.rz`/`.rm`/`.rp` to f16 rounded to nearest; and 64-bit integers converted to float went
+  through a double first, rounding twice, with the f64 directed modes ignored. Both are now rounded
+  once, exactly.
+* Values between 65519 and 65520 overflowed to infinity when rounded to f16; only 65520 and above
+  do (65520 is the tie between 65504 and 2^16, which rounds to even, i.e. to infinity).
+
+### Defects found by NVIDIA's AR and audio kernels
+
+Translating every kernel the AR features and the audio super-resolution effect load found one
+wrong translation and several needless refusals. Each fix came with a kernel of this project's own
+that reproduces the pattern from source, or with synthetic SASS where ptxas 12.6 does not emit it.
+
+* **Wrong results**: `MUFU.SIN`/`MUFU.COS` take their argument in revolutions (ptxas scales by 1/2pi
+  with `FMUL.RZ` first), but were lifted as PTX `sin`/`cos.approx`, which take radians. No earlier
+  kernel used `__sinf`/`__cosf`. The pair is now lifted as `sin.approx` of the original argument,
+  saved at the `FMUL.RZ` because ptxas may reuse its register before the `MUFU`
+  (`sin_after_division`); a lone `MUFU.SIN` converts revolutions to radians.
+* Registers written as pairs or quads (`IMAD.WIDE`, 64- and 128-bit loads, double operations) were
+  counted as one register in two analyses. A 128-bit load did not clear the MUFU taint of the
+  three upper registers, and a 64-bit result looked like a read of a slow path's output.
+* The MUFU taint check was flow-insensitive whenever a kernel called a local routine (ptxas's
+  shuffle helpers), and ignored predicates, so `expf` after a warp shuffle and `__sinf` on values
+  loaded under the same predicate as a stale integer-division estimate were refused. It now follows
+  calls and returns, treats a value written under a predicate as clean for readers under the same
+  predicate until that predicate is rewritten, and uses what a conditional branch implies on each
+  edge. Synthetic cases check both directions (still refused when the predicates differ).
+* A slow path's result register was found by scanning the caller's code after the call, which
+  picked up scratch registers. It is now the register copied before the fast path rejoins, else one
+  the routine writes on every path to `RET`, excluding the return address; and a routine whose
+  input register also carries its return address no longer loses that input (`slowpath_results`).
+* The `-ftz=true` slow paths (`*_ftz_f32_slowpath`) were not recognised (`ftz_slowpaths`).
+
+The interpreter had one more defect, again caught only by a model: `.ftz` on `rcp`, `sqrt` and the
+other unary operations did not flush a subnormal result.
 
 ### Signed integers
 

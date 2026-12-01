@@ -1941,3 +1941,618 @@ def _local_array_model(x):
             s = as_s32(s + as_s32(buf[idx] ^ j))
         out[i] = s
     return out.astype(np.int32)
+
+
+# -- wmma: ptxas's sm_86 lowering against this project's PTX rewrite ------------------------
+# NVIDIA's Upscale kernels use f16 `wmma` PTX, which ZLUDA does not parse; ptx_rewrite.py lowers
+# it to mma.m16n8k16 and per-lane accesses in the fragment layout ptxas uses for sm_86. These
+# kernels put every f16 form through ptxas (whose SASS the translator lifts) and through the
+# rewrite (validate.py rewrites the reference PTX before interpreting it), and compare.
+
+_WMMA_SHAPES = {"m16n16k16": (16, 16, 16), "m32n8k16": (32, 8, 16), "m8n32k16": (8, 32, 16)}
+_WMMA_MMA_FORMS = [  # shape, layouts, D type, C type
+    ("m16n16k16", "row.col", "f16", "f16"), ("m16n16k16", "col.row", "f16", "f16"),
+    ("m16n16k16", "row.row", "f32", "f32"), ("m16n16k16", "row.col", "f32", "f16"),
+    ("m16n16k16", "col.col", "f16", "f32"), ("m32n8k16", "row.col", "f16", "f16"),
+    ("m32n8k16", "col.col", "f32", "f32"), ("m32n8k16", "row.col", "f16", "f32"),
+    ("m8n32k16", "row.col", "f16", "f16"), ("m8n32k16", "row.col", "f32", "f16"),
+    ("m8n32k16", "col.row", "f32", "f32"),
+]
+
+
+def _wmma_asm(text: str, outs: list[str], ins: list[str]) -> str:
+    return (f'    asm volatile("{text}"\n        : {", ".join(outs) if outs else ""}'
+            f'\n        : {", ".join(ins)} : "memory");\n')
+
+
+def _wmma_mma_source() -> str:
+    body = []
+    for k, (shape, lay, dt, ct) in enumerate(_WMMA_MMA_FORMS):
+        nd, nc = (8 if dt == "f32" else 4), (8 if ct == "f32" else 4)
+        n = 0
+        dregs = ",".join(f"%{n + i}" for i in range(nd)); n += nd
+        aregs = ",".join(f"%{n + i}" for i in range(8)); n += 8
+        bregs = ",".join(f"%{n + i}" for i in range(8)); n += 8
+        cregs = ",".join(f"%{n + i}" for i in range(nc))
+        dcon = "f" if dt == "f32" else "r"
+        outs = [f'"={dcon}"(D{k}[{i}])' for i in range(nd)]
+        ins = [f'"r"(A[{i}])' for i in range(8)] + [f'"r"(B[{i}])' for i in range(8)]
+        ins += [f'"f"(F[{i}])' if ct == "f32" else f'"r"(H[{i}])' for i in range(nc)]
+        decl = f"float D{k}[8];" if dt == "f32" else f"unsigned D{k}[8];"
+        body.append(f"    {decl}\n" + _wmma_asm(
+            f"wmma.mma.sync.aligned.{lay}.{shape}.{dt}.{ct} {{{dregs}}}, {{{aregs}}}, "
+            f"{{{bregs}}}, {{{cregs}}};", outs, ins))
+        store = f"__float_as_uint(D{k}[i])" if dt == "f32" else f"D{k}[i]"
+        body.append(f"    for (int i = 0; i < {nd}; ++i) d[({k} * 32 + t) * 8 + i] = {store};\n")
+    return ("""
+extern "C" __global__ void wmma_products(const unsigned *a, const unsigned *b, const unsigned *c16,
+        const float *c32, unsigned *d, int n) {
+    int t = threadIdx.x;
+    unsigned A[8], B[8], H[4];
+    float F[8];
+    for (int i = 0; i < 8; ++i) { A[i] = a[t * 8 + i]; B[i] = b[t * 8 + i]; F[i] = c32[t * 8 + i]; }
+    for (int i = 0; i < 4; ++i) H[i] = c16[t * 4 + i];
+""" + "".join(body) + "}\n")
+
+
+def _wmma_mma_inputs():
+    rng = np.random.default_rng(60)
+    halves = lambda n, lo, hi: rng.integers(lo, hi, n).astype(np.float16).view(np.uint32)  # noqa: E731
+    k = len(_WMMA_MMA_FORMS)
+    return {"a": halves(32 * 8 * 2, -4, 5), "b": halves(32 * 8 * 2, -4, 5),
+            "c16": halves(32 * 4 * 2, -16, 17), "c32": rng.integers(-16, 17, 32 * 8).astype(np.float32),
+            "d": np.zeros(k * 32 * 8, np.uint32)}
+
+
+spec(KernelSpec(
+    name="wmma_products",
+    source=_wmma_mma_source(),
+    params=[Buf("a", U32), Buf("b", U32), Buf("c16", U32), Buf("c32", F32), Buf("d", U32, out=True),
+            Scalar("n", I32, 32)],
+    n=32,
+    block=32,
+    exercises=("HMMA.16816.F16", "HMMA.16816.F32", "HADD2.F32", "F2FP.PACK_AB"),
+    seed=60,
+    extra={"warp": True, "inputs": _wmma_mma_inputs()},
+    notes="every f16 wmma.mma shape and accumulator combination on fragments given register by "
+          "register: the rewrite's register routing against ptxas's",
+))
+
+
+# loads: (which, layout, shape, type, space, stride or None, address offset in bytes)
+def _wmma_memory_forms():
+    loads, stores = [], []
+    for shape, (m, n, k) in _WMMA_SHAPES.items():
+        for lay in ("row", "col"):
+            for which, rows, cols in (("a", m, k), ("b", k, n)):
+                ld = (cols if lay == "row" else rows) + 8
+                loads.append((which, lay, shape, "f16", "shared", ld, 0))
+            for ty, pad in (("f16", 8), ("f32", 4)):
+                ld = (n if lay == "row" else m) + pad
+                loads.append(("c", lay, shape, ty, "shared", ld, 0))
+                stores.append((lay, shape, ty, "shared", ld, 0))
+    loads += [("a", "row", "m16n16k16", "f16", "global", 24, 64), ("b", "col", "m32n8k16", "f16", "", 40, 0),
+              ("c", "row", "m8n32k16", "f32", "global", None, 0), ("a", "col", "m8n32k16", "f16", "shared", None, 32),
+              ("c", "col", "m16n16k16", "f16", "shared", None, 0)]
+    stores += [("row", "m16n16k16", "f16", "global", 24, 64), ("col", "m8n32k16", "f32", "", None, 0),
+               ("row", "m32n8k16", "f16", "shared", None, 32)]
+    return loads, stores
+
+
+_WMMA_REGION = 4096        # bytes of the matrix the loads read
+_WMMA_STORE = 2048         # bytes per store form
+
+
+def _wmma_memory_source() -> str:
+    loads, stores = _wmma_memory_forms()
+    body = []
+    for k, (which, lay, shape, ty, space, ld, off) in enumerate(loads):
+        nr = 4 if (which == "c" and ty == "f16") else 8
+        con = "f" if ty == "f32" else "r"
+        regs = ",".join(f"%{i}" for i in range(nr))
+        ss = f".{space}" if space else ""
+        addr = f"%{nr}"
+        stride = f", {ld}" if ld is not None else ""
+        if space == "shared":
+            ain = '"r"(sbase)'
+        else:
+            ain = '"l"(m)'
+        mem = f"[{addr}+{off}]" if off else f"[{addr}]"
+        decl = f"float L{k}[8];" if ty == "f32" else f"unsigned L{k}[8];"
+        outs = [f'"={con}"(L{k}[{i}])' for i in range(nr)]
+        body.append(f"    {decl}\n" + _wmma_asm(
+            f"wmma.load.{which}.sync.aligned.{lay}.{shape}{ss}.{ty} {{{regs}}}, {mem}{stride};", outs, [ain]))
+        val = f"__float_as_uint(L{k}[i])" if ty == "f32" else f"L{k}[i]"
+        body.append(f"    for (int i = 0; i < {nr}; ++i) lo[({k} * 32 + t) * 8 + i] = {val};\n")
+    for k, (lay, shape, ty, space, ld, off) in enumerate(stores):
+        nr = 8 if ty == "f32" else 4
+        con = "f" if ty == "f32" else "r"
+        ss = f".{space}" if space else ""
+        regs = ",".join(f"%{i + 1}" for i in range(nr))
+        stride = f", {ld}" if ld is not None else ""
+        mem = f"[%0+{off}]" if off else "[%0]"
+        src = (f"__uint_as_float(fr[t * 8 + {{i}}])" if ty == "f32" else "fr[t * 8 + {i}]")
+        if space == "shared":
+            ain = f'"r"(sstore + {k} * {_WMMA_STORE})'
+        else:
+            ain = f'"l"((char *)gs + {k} * {_WMMA_STORE})'
+        ins = [ain] + [f'"{con}"({src.format(i=i)})' for i in range(nr)]
+        body.append(_wmma_asm(f"wmma.store.d.sync.aligned.{lay}.{shape}{ss}.{ty} {mem}, {{{regs}}}{stride};",
+                              [], ins))
+    nst = len(stores)
+    return f"""
+extern "C" __global__ void wmma_memory(const unsigned *m, const unsigned *fr, unsigned *lo,
+        unsigned *gs, unsigned *so, int n) {{
+    __shared__ __align__(128) unsigned sm[{_WMMA_REGION // 4}];
+    __shared__ __align__(128) unsigned st[{nst} * {_WMMA_STORE // 4}];
+    int t = threadIdx.x;
+    for (int i = t; i < {_WMMA_REGION // 4}; i += 32) sm[i] = m[i];
+    for (int i = t; i < {nst} * {_WMMA_STORE // 4}; i += 32) st[i] = ~m[i % {_WMMA_STORE // 4}];
+    __syncthreads();
+    unsigned sbase = (unsigned)__cvta_generic_to_shared(sm);
+    unsigned sstore = (unsigned)__cvta_generic_to_shared(st);
+""" + "".join(body) + f"""    __syncthreads();
+    for (int i = t; i < {nst} * {_WMMA_STORE // 4}; i += 32) so[i] = st[i];
+}}
+"""
+
+
+def _wmma_memory_inputs():
+    rng = np.random.default_rng(61)
+    loads, stores = _wmma_memory_forms()
+    words = _WMMA_STORE // 4
+    # any bit pattern: loads and stores only move bits
+    m = rng.integers(0, 2 ** 32, _WMMA_REGION // 4, dtype=np.uint32)
+    gs = np.tile(~m[:words], len(stores)).astype(np.uint32)
+    return {"m": m, "fr": rng.integers(0, 2 ** 32, 32 * 8, dtype=np.uint32),
+            "lo": np.zeros(len(loads) * 32 * 8, np.uint32), "gs": gs,
+            "so": np.zeros(len(stores) * words, np.uint32)}
+
+
+spec(KernelSpec(
+    name="wmma_memory",
+    source=_wmma_memory_source(),
+    params=[Buf("m", U32), Buf("fr", U32), Buf("lo", U32, out=True), Buf("gs", U32, out=True),
+            Buf("so", U32, out=True), Scalar("n", I32, 32)],
+    n=32,
+    block=32,
+    exercises=("LDSM.16.M88.4", "LDSM.16.MT88.4", "LDSM.16.M88.2", "MOVM.16.MT88", "LDS", "STS"),
+    seed=61,
+    extra={"warp": True, "inputs": _wmma_memory_inputs()},
+    notes="every f16 wmma.load (a, b, c) and wmma.store.d form, both layouts, three shapes, f16 and "
+          "f32 accumulators, shared, global and generic addresses, with and without a stride",
+))
+
+
+_WMMA_MATMUL = [  # shape, A layout, B layout, C/D layout, accumulator
+    ("m16n16k16", "row", "col", "row", "f32"), ("m16n16k16", "col", "row", "col", "f16"),
+    ("m32n8k16", "row", "row", "row", "f16"), ("m32n8k16", "col", "col", "col", "f32"),
+    ("m8n32k16", "row", "col", "col", "f16"), ("m8n32k16", "col", "row", "row", "f32"),
+]
+
+
+def _wmma_matmul_source() -> str:
+    body = []
+    for k, (shape, la, lb, lc, acc) in enumerate(_WMMA_MATMUL):
+        m, n, kk = _WMMA_SHAPES[shape]
+        at = "wmma::row_major" if la == "row" else "wmma::col_major"
+        bt = "wmma::row_major" if lb == "row" else "wmma::col_major"
+        ct = "wmma::mem_row_major" if lc == "row" else "wmma::mem_col_major"
+        cty = "float" if acc == "f32" else "__half"
+        lda = kk if la == "row" else m
+        ldb = n if lb == "row" else kk
+        ldc = n if lc == "row" else m
+        body.append(f"""    {{
+        wmma::fragment<wmma::matrix_a, {m}, {n}, {kk}, __half, {at}> fa;
+        wmma::fragment<wmma::matrix_b, {m}, {n}, {kk}, __half, {bt}> fb;
+        wmma::fragment<wmma::accumulator, {m}, {n}, {kk}, {cty}> fc;
+        wmma::load_matrix_sync(fa, ha + {k * 512}, {lda});
+        wmma::load_matrix_sync(fb, hb + {k * 512}, {ldb});
+        wmma::load_matrix_sync(fc, ({cty} *)(c{'32' if acc == 'f32' else '16'} + {k * 256}), {ldc}, {ct});
+        wmma::mma_sync(fc, fa, fb, fc);
+        wmma::store_matrix_sync(({cty} *)(d{'32' if acc == 'f32' else '16'} + {k * 256}), fc, {ldc}, {ct});
+    }}
+""")
+    return """
+#include <cuda_fp16.h>
+#include <mma.h>
+using namespace nvcuda;
+extern "C" __global__ void wmma_matmul(const __half *a, const __half *b, const __half *c16,
+        const float *c32, __half *d16, float *d32, int n) {
+    __shared__ __align__(128) __half ha[6 * 512], hb[6 * 512];
+    int t = threadIdx.x;
+    for (int i = t; i < 6 * 512; i += 32) { ha[i] = a[i]; hb[i] = b[i]; }
+    __syncthreads();
+""" + "".join(body) + "}\n"
+
+
+def _wmma_matmul_inputs():
+    rng = np.random.default_rng(62)
+    small = lambda n, lo, hi: rng.integers(lo, hi, n).astype(np.float16)  # noqa: E731
+    return {"a": small(6 * 512, -3, 4), "b": small(6 * 512, -3, 4), "c16": small(6 * 256, -16, 17),
+            "c32": rng.integers(-16, 17, 6 * 256).astype(np.float32),
+            "d16": np.zeros(6 * 256, np.float16), "d32": np.zeros(6 * 256, np.float32)}
+
+
+def _wmma_matmul_model(bufs):
+    d16 = np.zeros(6 * 256, np.float16)
+    d32 = np.zeros(6 * 256, np.float32)
+    for k, (shape, la, lb, lc, acc) in enumerate(_WMMA_MATMUL):
+        m, n, kk = _WMMA_SHAPES[shape]
+
+        def mat(buf, off, rows, cols, lay):
+            v = buf[off:off + rows * cols].astype(np.float64)
+            return v.reshape(rows, cols) if lay == "row" else v.reshape(cols, rows).T
+        A = mat(bufs["a"], k * 512, m, kk, la)
+        B = mat(bufs["b"], k * 512, kk, n, lb)
+        csrc = bufs["c32"] if acc == "f32" else bufs["c16"]
+        C = mat(csrc, k * 256, m, n, lc)
+        D = A @ B + C                      # small integers: exact in f16 and f32
+        flat = (D if lc == "row" else D.T).reshape(-1)
+        if acc == "f32":
+            d32[k * 256:k * 256 + m * n] = flat.astype(np.float32)
+        else:
+            d16[k * 256:k * 256 + m * n] = flat.astype(np.float16)
+    return {"d16": d16, "d32": d32}
+
+
+spec(KernelSpec(
+    name="wmma_matmul",
+    source=_wmma_matmul_source(),
+    params=[Buf("a", F16), Buf("b", F16), Buf("c16", F16), Buf("c32", F32), Buf("d16", F16, out=True),
+            Buf("d32", F32, out=True), Scalar("n", I32, 32)],
+    n=32,
+    block=32,
+    exercises=("HMMA.16816.F16", "HMMA.16816.F32", "LDSM.16.M88.4", "MOVM.16.MT88"),
+    oracle=lambda b, s, n: _wmma_matmul_model(b),
+    seed=62,
+    extra={"warp": True, "inputs": _wmma_matmul_inputs()},
+    notes="CUDA's nvcuda::wmma API (load_matrix_sync, mma_sync, store_matrix_sync) for each f16 "
+          "shape, mixing layouts and accumulator types; the model is A @ B + C",
+))
+
+
+# -- red: reductions without a result (ZLUDA parses only atom) ------------------------------
+def _reductions_inputs():
+    rng = np.random.default_rng(63)
+    n = 256
+    return {"h2": rng.integers(-4, 5, 16).astype(np.float16).view(np.uint32).copy(),
+            "x": rng.integers(-4, 5, 2 * n).astype(np.float16).view(np.uint32).copy(),
+            "h": rng.integers(-4, 5, 8).astype(np.float16), "w": rng.integers(-4, 5, n).astype(np.float16),
+            "f": rng.integers(-8, 9, 8).astype(np.float32), "y": rng.integers(-8, 9, n).astype(np.float32),
+            "s": np.concatenate([rng.integers(-100, 100, 8), np.zeros(8, np.int64)]).astype(np.int32),
+            "z": rng.integers(-5000, 5000, n).astype(np.int32)}
+
+
+def _reductions_model(b):
+    n = 256
+    slot = np.arange(n) & 7
+    h2 = b["h2"].view(np.float16).astype(np.float64).reshape(8, 2)
+    x = b["x"].view(np.float16).astype(np.float64).reshape(n, 2)
+    h = b["h"].astype(np.float64)
+    f = b["f"].astype(np.float64)
+    s = b["s"].astype(np.int64).copy()
+    for t in range(n):
+        h2[slot[t]] += x[t]
+        h[slot[t]] += float(b["w"][t])
+        f[slot[t]] += float(b["y"][t])
+        s[slot[t]] = max(s[slot[t]], int(b["z"][t]))
+        s[8 + slot[t]] += 1
+    return {"h2": h2.astype(np.float16).reshape(-1).view(np.uint32), "h": h.astype(np.float16),
+            "f": f.astype(np.float32), "s": s.astype(np.int32)}
+
+
+spec(KernelSpec(
+    name="reductions",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void reductions(unsigned *h2, const unsigned *x, __half *h, const __half *w,
+        float *f, const float *y, int *s, const int *z, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n) {
+        asm volatile("red.global.add.noftz.f16x2 [%0], %1;" :: "l"(h2 + (t & 7)), "r"(x[t]) : "memory");
+        asm volatile("red.global.add.noftz.f16 [%0], %1;" :: "l"(h + (t & 7)), "h"(__half_as_ushort(w[t])) : "memory");
+        asm volatile("red.global.add.f32 [%0], %1;" :: "l"(f + (t & 7)), "f"(y[t]) : "memory");
+        asm volatile("red.global.max.s32 [%0], %1;" :: "l"(s + (t & 7)), "r"(z[t]) : "memory");
+        asm volatile("red.add.u32 [%0], %1;" :: "l"(s + 8 + (t & 7)), "r"(1) : "memory");
+    }
+}
+""",
+    params=[Buf("h2", U32, out=True), Buf("x", U32), Buf("h", F16, out=True), Buf("w", F16),
+            Buf("f", F32, out=True), Buf("y", F32), Buf("s", I32, out=True), Buf("z", I32),
+            Scalar("n", I32, 256)],
+    n=256,
+    exercises=("RED.E.ADD.F16x2.RN", "RED.E.ADD.F32.FTZ.RN", "RED.E.MAX.S32", "RED.E.ADD"),
+    oracle=lambda b, s, n: _reductions_model(b),
+    seed=63,
+    extra={"inputs": _reductions_inputs()},
+    notes="red in the forms NVIDIA's AR runtime uses (red.global.add.noftz.f16x2) and others; the "
+          "reference PTX runs as ptx_rewrite.py turns it into atom; small integers keep every sum exact",
+))
+
+
+# -- 64-bit integer to float conversions, and the round-toward-zero half pack ---------------
+# The AR runtime's kernels use I2F.F64.S64 and F2FP.PACK_AB.RZ. 64-bit data travels in U32
+# buffers (pairs of words) so the comparison stays bit for bit.
+def _wide_conv_inputs():
+    rng = np.random.default_rng(64)
+    n = 256
+    x = rng.uniform(-70000, 70000, 2 * n).astype(np.float32)
+    x[:64] = rng.uniform(-2, 2, 64).astype(np.float32) * np.float32(2.0 ** -14)  # f16 subnormal range
+    x[64:72] = np.array([np.nan, np.inf, -np.inf, 65504, 65519.996, 65520, -65520, 0.0], np.float32)
+    big = rng.integers(-2 ** 63, 2 ** 63 - 1, n, dtype=np.int64)
+    big[:32] = rng.integers(-2 ** 40, 2 ** 40, 32)
+    big[32:40] = [2 ** 53 + 1, -(2 ** 53 + 1), 2 ** 63 - 1, -2 ** 63, 2 ** 54 + 2, 2 ** 24 + 1, -1, 0]
+    ubig = rng.integers(0, 2 ** 63, n, dtype=np.int64).astype(np.uint64) * np.uint64(2) + np.uint64(1)
+    ubig[:8] = np.array([0, 1, 2 ** 64 - 1, 2 ** 63, 2 ** 53 + 1, 2 ** 24 + 1, 2 ** 63 + 1, 12345], np.uint64)
+    return {"x": x, "l": big.view(np.uint32).copy(), "u": ubig.view(np.uint32).copy(),
+            "i": rng.integers(-2 ** 31, 2 ** 31 - 1, n, dtype=np.int64).astype(np.int32),
+            "h": np.zeros(2 * n, np.uint32), "d": np.zeros(6 * n * 2, np.uint32), "f": np.zeros(2 * n, np.float32)}
+
+
+def _f16_rz(v: np.float32) -> np.float16:
+    if np.isnan(v):
+        return np.float16(np.nan)
+    r = np.float16(v)
+    if abs(float(r)) > abs(float(v)):
+        r = np.nextafter(r, np.float16(0))
+    return r
+
+
+def _wide_conv_model(b):
+    from fractions import Fraction
+    from exactmath import round_to
+    n = 256
+    x = b["x"]
+    l = b["l"].view(np.int64)
+    u = b["u"].view(np.uint64)
+
+    def r(q: int, ty: str, mode: str) -> float:
+        return 0.0 if q == 0 else round_to(Fraction(q), ty, mode)
+    h = np.zeros(2 * n, np.uint32)
+    for t in range(n):
+        lo, hi = x[2 * t], x[2 * t + 1]
+        rz = np.array([_f16_rz(lo), _f16_rz(hi)], np.float16).view(np.uint16).astype(np.uint32)
+        rn = np.array([lo, hi], np.float32).astype(np.float16).view(np.uint16).astype(np.uint32)
+        h[t] = rz[0] | rz[1] << 16
+        h[n + t] = rn[0] | rn[1] << 16
+    d = np.zeros(6 * n, np.float64)
+    f = np.zeros(2 * n, np.float32)
+    for t in range(n):
+        li, ui = int(l[t]), int(u[t])
+        d[t] = r(li, "f64", "rn")
+        d[n + t] = r(ui, "f64", "rn")
+        d[2 * n + t] = r(li, "f64", "rz")
+        d[3 * n + t] = r(ui, "f64", "rm")
+        d[4 * n + t] = r(li, "f64", "rp")
+        d[5 * n + t] = float(int(b["i"][t]))
+        f[t] = r(li, "f32", "rn")
+        f[n + t] = r(ui, "f32", "rz")
+    return {"h": h, "d": d.view(np.uint32), "f": f}
+
+
+spec(KernelSpec(
+    name="wide_int_conversions",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void wide_int_conversions(const float *x, const long long *l,
+        const unsigned long long *u, const int *i, unsigned *h, double *d, float *f, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    __half2 p = __halves2half2(__float2half_rz(x[2 * t]), __float2half_rz(x[2 * t + 1]));
+    h[t] = *(unsigned *)&p;
+    __half2 q = __floats2half2_rn(x[2 * t], x[2 * t + 1]);
+    h[n + t] = *(unsigned *)&q;
+    d[t] = (double)l[t];
+    d[n + t] = (double)u[t];
+    d[2 * n + t] = __ll2double_rz(l[t]);
+    d[3 * n + t] = __ull2double_rd(u[t]);
+    d[4 * n + t] = __ll2double_ru(l[t]);
+    d[5 * n + t] = (double)i[t];
+    f[t] = (float)l[t];
+    f[n + t] = __ull2float_rz(u[t]);
+}
+""",
+    params=[Buf("x", F32), Buf("l", U32), Buf("u", U32), Buf("i", I32), Buf("h", U32, out=True),
+            Buf("d", U32, out=True), Buf("f", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("F2FP.PACK_AB.RZ", "F2FP.PACK_AB", "I2F.F64.S64", "I2F.F64.U64", "I2F.F64.S64.RZ",
+               "I2F.F64.U64.RM", "I2F.F64.S64.RP", "I2F.F64", "I2F.S64", "I2F.U64.RZ"),
+    oracle=lambda b, s, n: _wide_conv_model(b),
+    seed=64,
+    extra={"inputs": _wide_conv_inputs()},
+    notes="64-bit integers to f64 and f32 under every rounding mode (values beyond 2^53 so the mode "
+          "matters), and f32 pairs packed to f16x2 rounding toward zero; the model rounds exactly",
+))
+
+
+# -- slow-path results followed by 64-bit address arithmetic --------------------------------
+# NVIDIA's AR kernels call ptxas's division/reciprocal/sqrt slow paths and then compute 64-bit
+# addresses (IMAD.WIDE writes a register pair), or copy the result before the fast path rejoins.
+# Inputs span the whole exponent range so the slow paths run.
+def _slowpath_results_inputs():
+    rng = np.random.default_rng(65)
+    n = 256
+    def wide(k):
+        m = rng.uniform(1, 2, k) * np.where(rng.random(k) < 0.5, -1, 1)
+        return (m * 2.0 ** rng.integers(-149, 128, k)).astype(np.float32)
+    a, b, c = wide(n), wide(n), np.abs(wide(n))
+    b[:8] = np.array([1e-45, -1e-44, 3e38, -3e38, 1.1754942e-38, 2.0 ** -126, 0.0, np.inf], np.float32)
+    c[:8] = np.array([1e-45, 1e-40, 3e38, 0.0, 2.0 ** -127, 1.0, np.inf, 4.0], np.float32)
+    return {"a": a, "b": b, "c": c, "out": np.zeros(n * 5, np.float32)}
+
+
+def _slowpath_results_model(bufs):
+    a, b, c = (bufs[k].astype(np.float32) for k in ("a", "b", "c"))
+    n = len(a)
+    out = np.zeros(n * 5, np.float32)
+    with np.errstate(all="ignore"):
+        den = fma32(b, c, np.float32(1e-8))
+        q = (a / den).astype(np.float32)
+        r = (np.float32(1) / b).astype(np.float32)
+        w = np.sqrt(c).astype(np.float32)
+        out[0::5], out[1::5], out[2::5] = q, r, w
+        # nvrtc leaves `q * r - w` as mul.f32 and sub.f32 (validation assembles with
+        # --fmad=false, so ptxas does not fuse them): two roundings
+        out[3::5] = (r * q).astype(np.float32) - w
+    return {"out": out}
+
+
+spec(KernelSpec(
+    name="slowpath_results",
+    source=r"""
+extern "C" __global__ void slowpath_results(const float *a, const float *b, const float *c,
+        float *out, long long stride, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    float q = a[t] / (b[t] * c[t] + 1e-8f);
+    float r = __frcp_rn(b[t]);
+    float w = __fsqrt_rn(c[t]);
+    float *o = out + (long long)t * stride;
+    o[0] = q; o[1] = r; o[2] = w;
+    o[3] = q * r - w;
+}
+""",
+    params=[Buf("a", F32), Buf("b", F32), Buf("c", F32), Buf("out", F32, out=True),
+            Scalar("stride", "int64", 5), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("CALL.REL.NOINC", "RET.REL.NODEC", "FCHK", "IMAD.WIDE"),
+    oracle=lambda b, s, n: _slowpath_results_model(b),
+    seed=65,
+    extra={"inputs": _slowpath_results_inputs(), "elements_per_thread": 5},
+    notes="division, reciprocal and square root whose slow paths are called, then 64-bit address "
+          "arithmetic; checks that the lift finds each routine's result register",
+))
+
+
+# -- shuffle helper calls followed by expf -------------------------------------------------
+# Shuffles that ptxas cannot prove are warp-uniform become calls to its internal
+# `__cuda_sm70_shflsync_bfly_p` routine, as in NVIDIA's AR softmax kernels. expf's
+# round-to-integer step (FFMA.RM) after those calls must not be mistaken for a MUFU refinement.
+def _shuffle_exp_inputs():
+    rng = np.random.default_rng(66)
+    return {"x": rng.uniform(-20, 20, 256).astype(np.float32),
+            "m": np.zeros(256, np.float32), "e": np.zeros(256, np.float32)}
+
+
+def _shuffle_exp_model(b):
+    x = b["x"].reshape(-1, 32)
+    return {"m": np.repeat(x.max(axis=1), 32).astype(np.float32)}
+
+
+spec(KernelSpec(
+    name="shuffle_helpers_exp",
+    source=r"""
+extern "C" __global__ void shuffle_helpers_exp(const float *x, float *m, float *e, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = x[t], mx = v;
+    if (t < n) {
+        unsigned mk = __activemask();
+        for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mk, mx, o));
+    }
+    m[t] = mx;
+    e[t] = expf(v - mx);
+}
+""",
+    params=[Buf("x", F32), Buf("m", F32, out=True), Buf("e", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("CALL.REL.NOINC", "RET.REL.NODEC", "SHFL.BFLY", "FFMA.RM", "MUFU.EX2"),
+    oracle=lambda b, s, n: _shuffle_exp_model(b),
+    seed=66,
+    extra={"warp": True, "inputs": _shuffle_exp_inputs()},
+    notes="warp max through ptxas's shuffle helper routine, then expf; the max is checked against "
+          "NumPy, expf bit for bit against NVIDIA's PTX",
+))
+
+
+# -- __sinf on values loaded after an integer division ------------------------------------
+# NVIDIA's audio super-resolution kernels compute an index with an integer division (whose
+# MUFU.RCP estimate is corrected exactly), load under a predicate into the same registers and
+# take __sinf (FMUL.RZ by 1/2pi, then MUFU.SIN). The FMUL.RZ must not be taken for a MUFU
+# refinement.
+def _sin_after_div_inputs():
+    rng = np.random.default_rng(67)
+    return {"a": rng.uniform(-3, 3, 256).astype(np.float32), "b": rng.uniform(-3, 3, 256).astype(np.float32),
+            "out": np.zeros(256, np.float32)}
+
+
+spec(KernelSpec(
+    name="sin_after_division",
+    source=r"""
+extern "C" __global__ void sin_after_division(const float *a, const float *b, float *out, int n, int d) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned q = (unsigned)t / (unsigned)d;
+    int idx = (int)(q * d + (unsigned)t % (unsigned)d);
+    for (int k = 0; k < 2; ++k) {
+        int j = idx + k * 128;
+        if (j < n) {
+            float s = __sinf(a[j] * b[j]);
+            out[j] = s * s + __cosf(b[j]);
+        }
+    }
+}
+""",
+    params=[Buf("a", F32), Buf("b", F32), Buf("out", F32, out=True), Scalar("n", I32, 256),
+            Scalar("d", I32, 7)],
+    n=128,
+    exercises=("MUFU.SIN", "MUFU.COS", "FMUL.RZ"),
+    seed=67,
+    extra={"inputs": _sin_after_div_inputs()},
+    notes="__sinf and __cosf (MUFU.SIN/COS take revolutions; ptxas scales by 1/2pi with FMUL.RZ) "
+          "on values loaded under a predicate after an integer division; bit for bit against "
+          "NVIDIA's PTX",
+))
+
+
+# -- the flush-to-zero slow paths ----------------------------------------------------------
+# Built with -ftz=true, as NVIDIA's audio super-resolution kernels are, divisions, reciprocals
+# and square roots call ptxas's *_ftz_f32_slowpath routines.
+def _ftz_slowpath_inputs():
+    rng = np.random.default_rng(68)
+    n = 256
+    def wide(k):
+        m = rng.uniform(1, 2, k) * np.where(rng.random(k) < 0.5, -1, 1)
+        return (m * 2.0 ** rng.integers(-140, 128, k)).astype(np.float32)
+    a, b = wide(n), wide(n)
+    b[:6] = np.array([1e-39, -1e-40, 3e38, 2.0 ** -126, 1e-45, 2.0 ** 127], np.float32)
+    a[6:10] = np.array([1e-41, -2e-39, 3e38, -3e38], np.float32)
+    return {"a": a, "b": b, "o": np.zeros(4 * n, np.float32)}
+
+
+def _ftz_slowpath_model(bufs):
+    def ftz(v):
+        v = np.asarray(v, np.float32).copy()
+        v[np.abs(v) < np.float32(2.0 ** -126)] = np.copysign(np.float32(0), v[np.abs(v) < np.float32(2.0 ** -126)])
+        return v
+    a, b = ftz(bufs["a"]), ftz(bufs["b"])
+    n = len(a)
+    o = np.zeros(4 * n, np.float32)
+    with np.errstate(all="ignore"):
+        o[0::4] = ftz(a / b)
+        o[1::4] = ftz(np.float32(1) / b)
+        o[2::4] = ftz(np.sqrt(np.abs(a)))
+        o[3::4] = ftz(b / ftz(np.abs(a) + np.float32(1)))
+    return {"o": o}
+
+
+spec(KernelSpec(
+    name="ftz_slowpaths",
+    source=r"""
+extern "C" __global__ void ftz_slowpaths(const float *a, const float *b, float *o, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    o[4 * t] = a[t] / b[t];
+    o[4 * t + 1] = __frcp_rn(b[t]);
+    o[4 * t + 2] = __fsqrt_rn(fabsf(a[t]));
+    o[4 * t + 3] = __fdiv_rn(b[t], fabsf(a[t]) + 1.f);
+}
+""",
+    params=[Buf("a", F32), Buf("b", F32), Buf("o", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("CALL.REL.NOINC", "FCHK", "MUFU.RCP", "MUFU.RSQ"),
+    oracle=lambda b, s, n: _ftz_slowpath_model(b),
+    seed=68,
+    extra={"inputs": _ftz_slowpath_inputs(), "nvrtc_flags": ["-ftz=true"]},
+    notes="division, reciprocal and square root built with -ftz=true, whose slow paths are the "
+          "*_ftz_f32_slowpath routines; inputs include subnormals and the extremes of the range",
+))

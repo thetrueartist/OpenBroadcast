@@ -98,7 +98,6 @@ WHY_ABSENT: dict[str, str] = {
     "IMMA": "tensor core, as HMMA",
     "DMMA": "tensor core, as HMMA",
     "BMMA": "tensor core, as HMMA",
-    "MOVM": "tensor-core matrix move, only emitted alongside the MMA instructions",
     "LDSM": "tensor-core shared-memory matrix load, only emitted alongside HMMA",
     "LDGSTS": "asynchronous global-to-shared copy; needs cp.async plus its commit/wait group "
               "state, which ZLUDA does not implement",

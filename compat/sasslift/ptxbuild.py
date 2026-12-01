@@ -126,6 +126,11 @@ class PtxBuilder:
     #: (register, offset) an inlined subroutine must return through: RET.ABS.NODEC Rn off,
     #: where the caller's LEPC put its own address in Rn
     return_check: tuple | None = None
+    #: MUFU.SIN/COS whose argument is `FMUL.RZ x, 1/2pi` in the same block:
+    #: id(MUFU) -> (id(FMUL), x), so the pair is lifted as PTX's sin/cos.approx of x
+    trig_sources: dict = field(default_factory=dict)
+    #: id(FMUL) -> the temporary holding x as it was at that FMUL
+    trig_saved: dict = field(default_factory=dict)
 
     # -- naming ---------------------------------------------------------------------------
     def _fresh(self, kind: str) -> str:
@@ -698,7 +703,16 @@ class PtxBuilder:
         addr = self.tmp_b64()
         self.emit(f"mov.u64 {addr}, {self.local_symbol};")
         if mem.ureg is not None and not mem.ureg.is_zero:
-            raise LiftError("uniform-register local addressing")
+            # ptxas copies the stack pointer into a uniform register (R2UR UR8, R1) and forms
+            # frame addresses there when they are warp-uniform; like R1-relative addresses they
+            # are byte offsets into the frame
+            if mem.base is not None and not mem.base.is_zero:
+                raise LiftError("local addressing with both a register and a uniform register")
+            off = self.tmp_b64()
+            self.emit(f"cvt.u64.u32 {off}, {self.read_b32(mem.ureg)};")
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {off};")
+            addr = t
         if mem.base is not None and not mem.base.is_zero:
             off = self.tmp_b64()
             self.emit(f"cvt.u64.u32 {off}, {self._scaled_offset(mem.base)};")

@@ -221,7 +221,7 @@ index 7864f2b..b14e9d4 100644
 +    0
 +}
 diff --git a/ptx/lib/zluda_ptx_impl.cpp b/ptx/lib/zluda_ptx_impl.cpp
-index d209ac4..b24a898 100644
+index d209ac4..5a002c3 100644
 --- a/ptx/lib/zluda_ptx_impl.cpp
 +++ b/ptx/lib/zluda_ptx_impl.cpp
 @@ -146,6 +146,18 @@ extern "C"
@@ -468,6 +468,38 @@ index d209ac4..b24a898 100644
  template <typename T, typename A, typename B, int BOffset, typename OcklFunc>
  __device__ T dp2a_impl(T a, T b, T c, OcklFunc ockl_func)
  {
+@@ -1261,6 +1484,31 @@ extern "C"
+     tex_2d(f32, s32);
+     tex_2d(s32, f32);
+ 
++    // tld4 (OpenBroadcast compat patch): the bilinear footprint of one component. PTX returns the
++    // four texels "in counter-clockwise order starting at lower left", (i0,j1) (i1,j1) (i1,j0)
++    // (i0,j0), which is also the order of AMD's image_gather4. The component is the dmask bit.
++#define tld4_2d(COMP, DMASK, RETURN_TYPE)                                                                                                                                                 \
++    v4##RETURN_TYPE FUNC(texobj_tld4_##COMP##_2d_v4_##RETURN_TYPE##_f32)(uint64_t texobj, v2f32 coord)                                                                                    \
++    {                                                                                                                                                                                     \
++        __device__ v4f32 __llvm_amdgcn_image_gather4_lz_2d_v4f32_f32(uint32_t, float, float, v8s32, v4s32, bool, int, int) __asm("llvm.amdgcn.image.gather4.lz.2d.v4f32.f32");              \
++        auto [i, s] = get_image_and_sampler(texobj);                                                                                                                                      \
++        auto result = __llvm_amdgcn_image_gather4_lz_2d_v4f32_f32(DMASK, coord.x, coord.y, *(GLOBAL_SPACE v8s32 *)i, *(GLOBAL_SPACE v4s32 *)s, false, 0, 0);                               \
++        return v4##RETURN_TYPE{std::bit_cast<RETURN_TYPE>(result.x), std::bit_cast<RETURN_TYPE>(result.y), std::bit_cast<RETURN_TYPE>(result.z), std::bit_cast<RETURN_TYPE>(result.w)};   \
++    }                                                                                                                                                                                     \
++    v4##RETURN_TYPE FUNC(texref_tld4_##COMP##_2d_v4_##RETURN_TYPE##_f32)(struct textureReference GLOBAL_SPACE * texref, v2f32 coord)                                                      \
++    {                                                                                                                                                                                     \
++        return FUNC_CALL(texobj_tld4_##COMP##_2d_v4_##RETURN_TYPE##_f32)(uint64_t(texref->textureObject), coord);                                                                         \
++    }
++
++    tld4_2d(r, 1, f32);
++    tld4_2d(g, 2, f32);
++    tld4_2d(b, 4, f32);
++    tld4_2d(a, 8, f32);
++    tld4_2d(r, 1, s32);
++    tld4_2d(g, 2, s32);
++    tld4_2d(b, 4, s32);
++    tld4_2d(a, 8, s32);
++
+     static v4f32 sample_3D(GLOBAL_SPACE void *image, GLOBAL_SPACE void *sampler, v4f32 coord) __device__
+     {
+         __device__ v4f32 __llvm_amdgcn_image_sample_lz_3d_v4f32_f32(uint32_t, float, float, float, v8s32, v4s32, bool, int, int) __asm("llvm.amdgcn.image.sample.lz.3d.v4f32.f32");
 diff --git a/ptx/src/pass/insert_implicit_conversions.rs b/ptx/src/pass/insert_implicit_conversions.rs
 index 7c205f8..db1474b 100644
 --- a/ptx/src/pass/insert_implicit_conversions.rs
@@ -533,10 +565,32 @@ index 3ed6e35..e1526b7 100644
              PtxSpecialRegister::LanemaskLe => "sreg_lanemask_le",
              PtxSpecialRegister::LanemaskGe => "sreg_lanemask_ge",
 diff --git a/ptx/src/pass/replace_instructions_with_functions.rs b/ptx/src/pass/replace_instructions_with_functions.rs
-index a67295b..9e44b4e 100644
+index a67295b..8694c48 100644
 --- a/ptx/src/pass/replace_instructions_with_functions.rs
 +++ b/ptx/src/pass/replace_instructions_with_functions.rs
-@@ -520,22 +520,26 @@ fn run_instruction<'input>(
+@@ -369,6 +369,7 @@ fn run_instruction<'input>(
+                     type_,
+                     ctype,
+                     dims,
++                    gather,
+                 },
+             ..
+         } => {
+@@ -381,8 +382,12 @@ fn run_instruction<'input>(
+                 ast::TexType::Ref => "texref",
+                 ast::TexType::Obj => "texobj",
+             };
++            let op = match gather {
++                None => String::new(),
++                Some(c) => format!("tld4_{}_", ["r", "g", "b", "a"][c as usize]),
++            };
+             let name = format!(
+-                "{prefix}_{dims}_v4_{dtype}_{coord}",
++                "{prefix}_{op}{dims}_v4_{dtype}_{coord}",
+                 dtype = scalar_to_ptx_name(dtype),
+                 dims = match dims {
+                     ast::TexDimensions::D1 => "1d",
+@@ -520,22 +525,26 @@ fn run_instruction<'input>(
          i @ ptx_parser::Instruction::Mma {
              data:
                  ast::MmaDetails {
@@ -568,7 +622,7 @@ index a67295b..9e44b4e 100644
                  match alayout {
                      ast::MatrixLayout::Row => "row",
                      ast::MatrixLayout::Col => "col",
-@@ -678,7 +682,7 @@ fn run_instruction<'input>(
+@@ -678,7 +687,7 @@ fn run_instruction<'input>(
              let number = match data.number {
                  ptx_parser::MatrixNumber::X2 => "x2",
                  ptx_parser::MatrixNumber::X4 => "x4",
@@ -578,7 +632,7 @@ index a67295b..9e44b4e 100644
              let trans = if data.transpose { "_trans" } else { "" };
              let type_str = match data.type_ {
 diff --git a/ptx_parser/src/ast.rs b/ptx_parser/src/ast.rs
-index ca0a2c6..d384ed2 100644
+index ca0a2c6..af50906 100644
 --- a/ptx_parser/src/ast.rs
 +++ b/ptx_parser/src/ast.rs
 @@ -568,9 +568,12 @@ ptx_parser_macros::generate_instruction_type!(
@@ -704,11 +758,45 @@ index ca0a2c6..d384ed2 100644
      }
  }
  
+@@ -2964,6 +3009,9 @@ pub struct TexData {
+     pub dtype: ScalarType,
+     pub ctype: ScalarType,
+     pub dims: TexDimensions,
++    /// `tld4`: the component (0 = r, 1 = g, 2 = b, 3 = a) gathered from each texel of the
++    /// bilinear footprint. `None` for `tex`.
++    pub gather: Option<u8>,
+ }
+ 
+ impl TexData {
 diff --git a/ptx_parser/src/lib.rs b/ptx_parser/src/lib.rs
-index 16ec787..bd52eed 100644
+index 16ec787..33a24a8 100644
 --- a/ptx_parser/src/lib.rs
 +++ b/ptx_parser/src/lib.rs
-@@ -601,6 +601,9 @@ fn directive<'a, 'input>(
+@@ -220,6 +220,23 @@ fn dot_ident<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<&'input
+     .parse_next(stream)
+ }
+ 
++/// A vector member suffix: `.x`..`.w`, or `.r`..`.a`, which also lex as keywords (`tld4.r`,
++/// `suld.b`) and so do not arrive as `DotIdent`.
++fn vector_suffix<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<&'input str> {
++    trace(
++        "vector_suffix",
++        token::any.verify_map(|(t, _)| match t {
++            Token::DotIdent(text) => Some(text),
++            Token::DotR => Some(".r"),
++            Token::DotG => Some(".g"),
++            Token::DotB => Some(".b"),
++            Token::DotA => Some(".a"),
++            _ => None,
++        }),
++    )
++    .parse_next(stream)
++}
++
+ fn num<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<(&'input str, u32, bool)> {
+     trace(
+         "num",
+@@ -601,6 +618,9 @@ fn directive<'a, 'input>(
                  function.map(|(linking, func)| Some(ast::Directive::Method(linking, func))),
                  file.map(|_| None),
                  section.map(|_| None),
@@ -718,7 +806,7 @@ index 16ec787..bd52eed 100644
                  (module_variable, Token::Semicolon)
                      .map(|((linking, var), _)| Some(ast::Directive::Variable(linking, var))),
              )),
-@@ -614,7 +617,7 @@ fn directive<'a, 'input>(
+@@ -614,7 +634,7 @@ fn directive<'a, 'input>(
              // module variables
              | Token::DotGlobal | Token::DotConst | Token::DotShared
              // other sections
@@ -727,7 +815,16 @@ index 16ec787..bd52eed 100644
              _ => false,
          }),
              )
-@@ -2110,6 +2113,9 @@ derive_parser!(
+@@ -1537,7 +1557,7 @@ impl<Ident> ast::ParsedOperand<Ident> {
+             alt((
+                 preceded(Token::Plus, s64)
+                     .map(move |offset| ast::ParsedOperand::RegOffset(main_ident, offset)),
+-                take_error(dot_ident.map(move |suffix| {
++                take_error(vector_suffix.map(move |suffix| {
+                     let vector_index = vector_index(suffix)
+                         .map_err(move |e| (ast::ParsedOperand::VecMember(main_ident, 0), e))?;
+                     Ok(ast::ParsedOperand::VecMember(main_ident, vector_index))
+@@ -2110,6 +2130,9 @@ derive_parser!(
      #[derive(Copy, Clone, Display, PartialEq, Eq, Hash)]
      pub enum MatrixShape { }
  
@@ -737,7 +834,7 @@ index 16ec787..bd52eed 100644
      #[derive(Copy, Clone, Display, PartialEq, Eq, Hash)]
      pub enum MatrixNumber { }
  
-@@ -2646,7 +2652,9 @@ derive_parser!(
+@@ -2646,7 +2669,9 @@ derive_parser!(
                                    .lo, .ls, .hi, .hs, // signed
                                    .equ, .neu, .ltu, .leu, .gtu, .geu, .num, .nan }; // float-only
      .BoolOp: SetpBoolPostOp = { .and, .or, .xor };
@@ -748,7 +845,7 @@ index 16ec787..bd52eed 100644
      .dtype_f16x2: ScalarType = { .u32, .f16x2 };
      .stype: ScalarType = { .b16, .b32, .b64, .u16, .u32, .u64, .s16, .s32, .s64, .f16, .f32, .f64 };
  
-@@ -3079,7 +3087,8 @@ derive_parser!(
+@@ -3079,7 +3104,8 @@ derive_parser!(
          }
      }
      .rnd: RawRoundingMode = { .rn };
@@ -758,7 +855,7 @@ index 16ec787..bd52eed 100644
      //fma.rnd.oob.{relu}.type     d, a, b, c;
  
      // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#integer-arithmetic-instructions-sub
-@@ -4234,37 +4243,63 @@ derive_parser!(
+@@ -4234,37 +4260,63 @@ derive_parser!(
      .action: GridDepControlAction  = { .launch_dependents, .wait };
  
      // https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma
@@ -828,7 +925,7 @@ index 16ec787..bd52eed 100644
              },
              arguments: MmaArgs { dst: d, src1: a, src2: b, src3: c }
          }
-@@ -4272,6 +4307,12 @@ derive_parser!(
+@@ -4272,6 +4324,12 @@ derive_parser!(
  
      .alayout: MatrixLayout = {.row};
      .blayout: MatrixLayout = {.col};
@@ -841,7 +938,67 @@ index 16ec787..bd52eed 100644
  
      copysign.type  d, a, b => {
          ast::Instruction::Copysign {
-@@ -4588,6 +4629,28 @@ derive_parser!(
+@@ -4452,7 +4510,8 @@ derive_parser!(
+                 dtype,
+                 ctype,
+                 dims: TexDimensions::D1,
+-                type_: TexType::Ref
++                type_: TexType::Ref,
++                gather: None
+             },
+             arguments: TexArgs { dst: d, src_ptr: a, src_coord: c }
+         }
+@@ -4463,7 +4522,8 @@ derive_parser!(
+                 dtype,
+                 ctype,
+                 dims: TexDimensions::D2,
+-                type_: TexType::Ref
++                type_: TexType::Ref,
++                gather: None
+             },
+             arguments: TexArgs { dst: d, src_ptr: a, src_coord: c }
+         }
+@@ -4474,7 +4534,8 @@ derive_parser!(
+                 dtype,
+                 ctype,
+                 dims: TexDimensions::D3,
+-                type_: TexType::Ref
++                type_: TexType::Ref,
++                gather: None
+             },
+             arguments: TexArgs { dst: d, src_ptr: a, src_coord: c }
+         }
+@@ -4483,6 +4544,29 @@ derive_parser!(
+     .dtype: ScalarType = { .u32, .s32, .f32 };
+     .ctype: ScalarType = { .s32, .f32 };
+ 
++    // https://docs.nvidia.com/cuda/parallel-thread-execution/#texture-instructions-tld4
++    // The 2d form without offset, depth compare or residency predicate (OpenBroadcast compat patch)
++    tld4.comp.2d.v4.dtype.f32  d, [a, c] => {
++        Instruction::Tex {
++            data: TexData {
++                dtype,
++                ctype: ScalarType::F32,
++                dims: TexDimensions::D2,
++                type_: TexType::Ref,
++                gather: Some(match comp {
++                    RawTexComponent::R => 0,
++                    RawTexComponent::G => 1,
++                    RawTexComponent::B => 2,
++                    RawTexComponent::A => 3,
++                })
++            },
++            arguments: TexArgs { dst: d, src_ptr: a, src_coord: c }
++        }
++    }
++
++    .comp: RawTexComponent = { .r, .g, .b, .a };
++    .dtype: ScalarType = { .u32, .s32, .f32 };
++
+     // https://docs.nvidia.com/cuda/parallel-thread-execution/#surface-instructions-suld
+     suld.b.1d{.vec}.dtype.clamp  d, [a, b] => {
+         let _ = clamp;
+@@ -4588,6 +4672,28 @@ derive_parser!(
  
  #[cfg(test)]
  mod tests {

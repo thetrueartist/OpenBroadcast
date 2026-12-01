@@ -158,6 +158,8 @@ class Toolchain:
         self.ptxas = self.cache / COMPONENTS["nvcc"][2] / "bin" / "ptxas"
         self.nvdisasm = self.cache / COMPONENTS["nvdisasm"][2] / "bin" / "nvdisasm"
         self.include = self.cache / COMPONENTS["cudart"][2] / "include"
+        # cudart's mma.h includes crt/mma.h, which ships with nvcc
+        self.nvcc_include = self.cache / COMPONENTS["nvcc"][2] / "include"
         self._nvrtc = None
 
     def available(self) -> bool:
@@ -186,8 +188,9 @@ class Toolchain:
         if rc != 0:
             raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
         opts = [f"--gpu-architecture=compute_{arch.removeprefix('sm_')}".encode()]
-        if self.include.is_dir():
-            opts.append(f"--include-path={self.include}".encode())
+        for inc in (self.include, self.nvcc_include):
+            if inc.is_dir():
+                opts.append(f"--include-path={inc}".encode())
         opts += [o.encode() for o in (extra or [])]
         arr = (ctypes.c_char_p * len(opts))(*opts)
         rc = n.nvrtcCompileProgram(prog, len(opts), arr)

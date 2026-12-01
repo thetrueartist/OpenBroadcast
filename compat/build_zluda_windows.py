@@ -3,8 +3,9 @@
     python compat\\build_zluda_windows.py --dir C:\\maxine\\zluda-build
 
 Steps: check the build tools, clone vosen/ZLUDA at the pinned commit with submodules and Git LFS
-files, apply compat/zluda-patches/0*.patch in order (0001: PTX coverage, private tables, NVAPI,
-cuBLASLt; 0002: load-time translation of SASS-only modules), install the rebuilt GPU library bitcode from
+files, apply compat/zluda-patches/0*.patch in order (0001: PTX coverage including tld4, private
+tables, NVAPI, cuBLASLt; 0002: load-time translation of SASS-only modules and rewriting of PTX that
+ZLUDA cannot parse, wmma and red), install the rebuilt GPU library bitcode from
 compat/zluda-patches/bc/ (ZLUDA's build embeds the committed .bc files rather than compiling the
 .cpp), then run ZLUDA's own packaging step, `cargo xtask zip --profile release`, exactly as its CI
 does on windows-2022. The unpacked result lands in <dir>\\zluda and can be passed to run_matrix.py.

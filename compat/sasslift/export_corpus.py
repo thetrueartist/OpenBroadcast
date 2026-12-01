@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fuzz  # noqa: E402
 import lift  # noqa: E402
+import ptx_rewrite  # noqa: E402
 import sassir  # noqa: E402
 import testkernels  # noqa: E402
 import validate  # noqa: E402
@@ -73,8 +74,17 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
         return entry
 
     inputs = validate.make_inputs(spec)
+    # NVIDIA's PTX with wmma or red runs here as ptx_rewrite.py rewrites it, and that version is
+    # exported too, so the hardware test checks the rewrite on the GPU as well as the lift.
+    rewritten = None
+    if ptx_rewrite.needs_rewrite(nvidia_ptx):
+        try:
+            rewritten, _ = ptx_rewrite.rewrite(nvidia_ptx)
+        except ptx_rewrite.Unsupported as e:
+            entry.update(status="rewrite_refused", detail=str(e)[:300])
+            return entry
     try:
-        reference = validate.run_ptx(spec, nvidia_ptx, inputs)
+        reference = validate.run_ptx(spec, rewritten or nvidia_ptx, inputs)
         lifted = validate.run_ptx(spec, res.ptx, inputs)
     except Exception as e:  # noqa: BLE001
         entry.update(status="interpreter_failed", detail=f"{type(e).__name__}: {e}"[:300])
@@ -98,6 +108,8 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
     kdir.mkdir(parents=True, exist_ok=True)
     (kdir / "lifted.ptx").write_text(res.ptx)
     (kdir / "nvidia.ptx").write_text(nvidia_ptx)
+    if rewritten:
+        (kdir / "rewritten.ptx").write_text(rewritten)
     arrays = {f"in_{k}": v for k, v in inputs.items()}
     arrays.update({f"expected_{k}": v for k, v in reference.items()})
     np.savez_compressed(kdir / "data.npz", **arrays)
@@ -105,6 +117,7 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
     entry.update(
         status="ok",
         model_checked=model_checked,
+        rewritten_variant=bool(rewritten),
         warp_lockstep=bool(spec.extra.get("warp")),
         parameter_order=[p.name for p in spec.params],
         buffers={b.name: {"dtype": b.dtype, "out": b.out, "count": int(inputs[b.name].size)}

@@ -11,7 +11,7 @@ index eb13cc3..f7162de 100644
  pub(super) mod stream;
  pub(super) mod surf;
 diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
-index d3a895b..2e16cfa 100644
+index d3a895b..6c2ab3a 100644
 --- a/zluda/src/impl/module.rs
 +++ b/zluda/src/impl/module.rs
 @@ -1,6 +1,6 @@
@@ -45,7 +45,7 @@ index d3a895b..2e16cfa 100644
                  if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
                      return;
                  }
-@@ -184,9 +194,23 @@ fn get_best_ptx_and_compile(
+@@ -184,9 +194,31 @@ fn get_best_ptx_and_compile(
                      }
                  }
              }
@@ -60,6 +60,14 @@ index d3a895b..2e16cfa 100644
              _ => {}
          })
      };
++    // PTX with forms ZLUDA cannot parse (`wmma`, `red`): rewritten by the translator's PTX pass.
++    for ptx in ptx_modules.iter_mut() {
++        if sass_translator::needs_rewrite(ptx) {
++            if let Some(rewritten) = sass_translator::rewrite_ptx(ptx) {
++                *ptx = Cow::Owned(rewritten);
++            }
++        }
++    }
 +    // No PTX anywhere in the image: translate the SASS instead, if a translator is configured.
 +    if ptx_modules.is_empty() {
 +        if let Some(ptx) = sass_images.iter().find_map(|elf| sass_translator::translate(elf)) {
@@ -71,10 +79,10 @@ index d3a895b..2e16cfa 100644
          .rev() // TODO: actually sort by SM
 diff --git a/zluda/src/impl/sass_translator.rs b/zluda/src/impl/sass_translator.rs
 new file mode 100644
-index 0000000..6b0d819
+index 0000000..04ffff7
 --- /dev/null
 +++ b/zluda/src/impl/sass_translator.rs
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,214 @@
 +//! Load-time translation of SASS-only modules (OpenBroadcast compat patch).
 +//!
 +//! ZLUDA compiles PTX. A module that carries only NVIDIA machine code (an sm_86 cubin, as some
@@ -83,6 +91,9 @@ index 0000000..6b0d819
 +//! piped through `<python> <script> --stdin` and the PTX it prints is compiled instead. The cubin
 +//! never touches the disk here; the translator keeps it in memory apart from the temporary file
 +//! nvdisasm reads.
++//!
++//! PTX that uses `wmma` or `red`, which ZLUDA's parser does not accept, goes through the same
++//! script, which rewrites those statements into PTX ZLUDA compiles (`ptx_rewrite.py`).
 +//!
 +//!   ZLUDA_SASS_TRANSLATOR      path of translate_module.py (unset: feature off)
 +//!   ZLUDA_SASS_PYTHON          Python to run it with (default: `python`)
@@ -169,6 +180,28 @@ index 0000000..6b0d819
 +/// every kernel. A module with some kernels refused still loads; looking up a refused kernel
 +/// then fails, and the report names it and the reason.
 +pub(crate) fn translate(elf: &[u8]) -> Option<String> {
++    run_translator(elf)
++}
++
++/// Whether a PTX module has a statement ZLUDA cannot parse that the translator rewrites: an
++/// instruction (optionally predicated) starting with `wmma.` or `red.`.
++pub(crate) fn needs_rewrite(ptx: &str) -> bool {
++    ptx.lines().any(|line| {
++        let mut s = line.trim_start();
++        if s.starts_with('@') {
++            s = s.split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start());
++        }
++        s.starts_with("wmma.") || s.starts_with("red.")
++    })
++}
++
++/// The PTX with `wmma`/`red` statements rewritten, or `None` (the module is then compiled as it
++/// was, and fails as it did before).
++pub(crate) fn rewrite_ptx(ptx: &str) -> Option<String> {
++    run_translator(ptx.as_bytes())
++}
++
++fn run_translator(input: &[u8]) -> Option<String> {
 +    let script = std::env::var_os("ZLUDA_SASS_TRANSLATOR")?;
 +    let python = std::env::var_os("ZLUDA_SASS_PYTHON").unwrap_or_else(|| "python".into());
 +    let mut cmd = Command::new(python);
@@ -193,7 +226,7 @@ index 0000000..6b0d819
 +    // Write stdin on another thread: the translator may fill its stdout pipe before it has read
 +    // all of its input.
 +    let mut stdin = child.stdin.take()?;
-+    let data = elf.to_vec();
++    let data = input.to_vec();
 +    let writer = std::thread::spawn(move || {
 +        let _ = stdin.write_all(&data);
 +    });
@@ -240,6 +273,14 @@ index 0000000..6b0d819
 +        // NOBITS sections take no file space.
 +        b[s + 4..s + 8].copy_from_slice(&SHT_NOBITS.to_le_bytes());
 +        assert_eq!(unsafe { cuda_elf_len(b.as_ptr().cast()) }, Some(0x180));
++    }
++
++    #[test]
++    fn rewrite_detection() {
++        assert!(needs_rewrite("  wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%r1}, {%r2};"));
++        assert!(needs_rewrite("\t@%p1 red.global.add.noftz.f16x2 [%rd1], %r2;"));
++        assert!(!needs_rewrite("  ld.global.u32 %r1, [%rd1]; // red.x"));
++        assert!(!needs_rewrite("  redux.sync.add.s32 %r1, %r2, -1;"));
 +    }
 +
 +    #[test]

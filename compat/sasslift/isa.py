@@ -1141,6 +1141,21 @@ def _mufu(b: PtxBuilder, i: Instr) -> None:
     ops = _drop_trailing_preds(i)
     dst, a = ops[0], ops[1]
     t = b.tmp_f32()
+    if i.mod("SIN", "COS"):
+        # MUFU.SIN/COS take their argument in revolutions: ptxas lowers sin.approx(x) to
+        # FMUL.RZ y, x, 1/2pi; MUFU.SIN y. When that pair is recognised, x itself is the PTX
+        # operand; otherwise the revolutions are turned back into radians.
+        pair = b.trig_sources.get(id(i))
+        saved = b.trig_saved.get(pair[0]) if pair else None
+        if saved is not None:
+            b.emit(f"{fn} {t}, {saved};")
+        else:
+            rad = b.tmp_f32()
+            b.emit(f"mul.rn.f32 {rad}, {b.read_f32(a)}, 0f40C90FDB;")
+            b.emit(f"{fn} {t}, {rad};")
+            b.notes.append(f"{i.key}: argument in revolutions converted to radians")
+        b.write_b32(dst, t)
+        return
     b.emit(f"{fn} {t}, {b.read_f32(a)};")
     b.write_b32(dst, t)
 
@@ -1291,7 +1306,7 @@ def _f2fp(b: PtxBuilder, i: Instr) -> None:
     that lands in the HIGH half first, which is the reverse of the SASS order. The differential
     test against NVIDIA's own PTX for __floats2half2_rn settles the direction.
     """
-    _check_mods(i, {"PACK_AB", "F16", "F32", "SATFINITE", "RELU"})
+    _check_mods(i, {"PACK_AB", "F16", "F32", "SATFINITE", "RELU", "RZ"})
     if i.mod("SATFINITE", "RELU"):
         raise LiftError(f"{i.key} is not modelled")
     if not i.mod("PACK_AB"):
@@ -1301,7 +1316,15 @@ def _f2fp(b: PtxBuilder, i: Instr) -> None:
         raise LiftError(f"F2FP with {len(ops)} operands")
     dst, a, c = ops
     out = b.tmp_b32()
-    b.emit(f"cvt.rn.f16x2.f32 {out}, {b.read_f32(a)}, {b.read_f32(c)};")
+    if i.mod("RZ"):
+        # .RZ rounds both halves toward zero: ptxas's packing of two cvt.rz.f16.f32
+        # (__float2half_rz). Emitted as those two conversions, which every consumer implements.
+        lo, hi = b._fresh("h"), b._fresh("h")
+        b.emit(f"cvt.rz.f16.f32 {lo}, {b.read_f32(c)};")
+        b.emit(f"cvt.rz.f16.f32 {hi}, {b.read_f32(a)};")
+        b.emit(f"mov.b32 {out}, {{{lo}, {hi}}};")
+    else:
+        b.emit(f"cvt.rn.f16x2.f32 {out}, {b.read_f32(a)}, {b.read_f32(c)};")
     b.write_b32(dst, out)
 
 
@@ -1436,11 +1459,13 @@ def _double_mufu(b: PtxBuilder, i: Instr) -> None:
 
 @handler("I2F", "I2FP")
 def _i2f(b: PtxBuilder, i: Instr) -> None:
-    _check_mods(i, {"F32", "F16", "S32", "U32", "S16", "U16", "S8", "U8", "RP", "RM", "RZ"})
+    _check_mods(i, {"F32", "F16", "F64", "S32", "U32", "S64", "U64", "S16", "U16", "S8", "U8",
+                    "RP", "RM", "RZ"})
     if i.mod("F16"):
         raise LiftError("I2F to f16 is not modelled")
     src_t = "u32" if i.mod("U32") else "s32"
-    for m, sub in (("U16", "u16"), ("S16", "s16"), ("U8", "u8"), ("S8", "s8")):
+    for m, sub in (("U16", "u16"), ("S16", "s16"), ("U8", "u8"), ("S8", "s8"), ("S64", "s64"),
+                   ("U64", "u64")):
         if i.mod(m):
             src_t = sub
     # The rounding mode matters. ptxas converts a divisor with I2F.U32.RP (toward +inf) so
@@ -1468,7 +1493,13 @@ def _i2f(b: PtxBuilder, i: Instr) -> None:
         b.emit(f"cvt.rn.f32.{'s32' if src_t.startswith('s') else 'u32'} {t}, {part};")
         b.write_b32(dst, t)
         return
-    av = b.read_b32(a)
+    # 64-bit sources (I2F.S64, I2F.F64.U64) read a register pair; .F64 writes one.
+    av = b.read_b64(a) if src_t in ("s64", "u64") else b.read_b32(a)
+    if i.mod("F64"):
+        t = b.tmp_f64()
+        b.emit(f"cvt.{mode}.f64.{src_t} {t}, {av};")
+        b.write_f64(dst, t)
+        return
     t = b.tmp_f32()
     b.emit(f"cvt.{mode}.f32.{src_t} {t}, {av};")
     b.write_b32(dst, t)
@@ -1661,7 +1692,7 @@ def _stg(b: PtxBuilder, i: Instr) -> None:
 
 ATOMIC_OPS = {"ADD": "add", "MIN": "min", "MAX": "max", "AND": "and", "OR": "or", "XOR": "xor",
               "EXCH": "exch", "CAS": "cas", "INC": "inc", "DEC": "dec"}
-ATOMIC_TYPES = {"F32": "f32", "F64": "f64", "F16": "f16", "S32": "s32", "U32": "u32",
+ATOMIC_TYPES = {"F32": "f32", "F64": "f64", "F16x2": "f16x2", "S32": "s32", "U32": "u32",
                 "S64": "s64", "U64": "u64", "64": "u64", "32": "u32", "128": None}
 # Scope and ordering modifiers. They do not change the value a single kernel computes, but they
 # do govern visibility to other threads, so dropping them is recorded.
@@ -1741,6 +1772,11 @@ def _atomic(b: PtxBuilder, i: Instr) -> None:
             out = b.tmp_b32()
         # The non-returning form is emitted as an atomic whose result is discarded: exactly
         # equivalent, and `atom` is implemented by more PTX consumers than `red` is.
+        if ptx_type == "f16x2":
+            if kind != "add":
+                raise LiftError(f"{i.key}: f16x2 atomic {kind} is not modelled")
+            # each half rounds to nearest without flushing subnormals (no .FTZ in SASS)
+            kind = "add.noftz"
         b.emit(f"atom.{space}.{kind}.{ptx_type} {out}, [{addr}], {val_v};")
         if not returning:
             return
@@ -2230,6 +2266,40 @@ def _ldsm(b: PtxBuilder, i: Instr) -> None:
         b.write_b32(Reg(dst.num + k), r)
 
 
+@handler("MOVM")
+def _movm(b: PtxBuilder, i: Instr) -> None:
+    """Warp-collective transpose of an 8x8 matrix of b16 (PTX movmatrix.m8n8.trans.b16).
+
+    Lane t holds row t/4, columns 2(t%4) and 2(t%4)+1 of the source and receives the same
+    positions of the transpose: element (2q+h, g) of the source, for g = t/4, q = t%4, h = 0, 1.
+    That element sits in lane (2q+h)*4 + g/2, half g%2, so the lift is two index shuffles and a
+    byte permute (ZLUDA has no movmatrix).
+    """
+    _check_mods(i, {"16", "MT88"})
+    if not (i.mod("16") and i.mod("MT88")):
+        raise LiftError(f"MOVM form not modelled: {i}")
+    dst, src = _drop_trailing_preds(i)[:2]
+    if not isinstance(dst, Reg) or not isinstance(src, Reg):
+        raise LiftError(f"MOVM operands: {i}")
+    val = b.materialize(b.read_b32(src))
+    lane, g, q8, s0, s1, v0, v1, sel, out = (b.tmp_b32() for _ in range(9))
+    odd = b.tmp_pred()
+    b.emit(f"mov.u32 {lane}, %laneid;")
+    b.emit(f"shr.u32 {g}, {lane}, 2;")
+    b.emit(f"and.b32 {q8}, {lane}, 3;")
+    b.emit(f"shl.b32 {q8}, {q8}, 3;")
+    b.emit(f"shr.u32 {s0}, {g}, 1;")
+    b.emit(f"add.u32 {s0}, {s0}, {q8};")
+    b.emit(f"add.u32 {s1}, {s0}, 4;")
+    b.emit(f"shfl.sync.idx.b32 {v0}, {val}, {s0}, 31, 0xffffffff;")
+    b.emit(f"shfl.sync.idx.b32 {v1}, {val}, {s1}, 31, 0xffffffff;")
+    b.emit(f"and.b32 {sel}, {g}, 1;")
+    b.emit(f"setp.ne.u32 {odd}, {sel}, 0;")
+    b.emit(f"selp.b32 {sel}, 0x7632, 0x5410, {odd};")
+    b.emit(f"prmt.b32 {out}, {v0}, {v1}, {sel};")
+    b.write_b32(dst, out)
+
+
 def _fragment(b: PtxBuilder, op, count: int, layout: str = "") -> list[str]:
     """`count` consecutive registers starting at op, as one mma fragment (RZ gives zeros)."""
     if not isinstance(op, Reg):
@@ -2361,6 +2431,13 @@ def lift_instruction(b: PtxBuilder, i: Instr) -> None:
     if i.pred is not None and not i.pred.is_true:
         guard = b.read_pred(i.pred)
     first = len(b.body)
+    # the x of `FMUL.RZ y, x, 1/2pi` feeding a MUFU.SIN/COS, saved before the FMUL may
+    # overwrite it (see lift._trig_sources)
+    for fmul_id, x in b.trig_sources.values():
+        if fmul_id == id(i) and fmul_id not in b.trig_saved:
+            keep = b.tmp_f32()
+            b.emit(f"mov.f32 {keep}, {b.read_f32(x)};")
+            b.trig_saved[fmul_id] = keep
     h(b, i)
     _guard_predicate(b, guard, first)
 

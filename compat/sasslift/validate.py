@@ -30,11 +30,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lift  # noqa: E402
 import ptxinterp  # noqa: E402
+import ptx_rewrite  # noqa: E402
 import sassir  # noqa: E402
 import testkernels  # noqa: E402
 from toolchain import Toolchain, kernel_params, frame_size, shared_size  # noqa: E402
 
-DTYPE = {"float32": np.float32, "int32": np.int32, "uint32": np.uint32,
+DTYPE = {"float32": np.float32, "int32": np.int32, "uint32": np.uint32, "int64": np.int64,
          "float16": np.float16}
 
 
@@ -265,6 +266,16 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
         return rec
 
     inputs = make_inputs(spec)
+    # PTX that ZLUDA cannot parse (wmma, red) runs here as ptx_rewrite.py rewrites it, so the
+    # comparison with ptxas's SASS checks the rewrite as well as the lift.
+    if ptx_rewrite.needs_rewrite(nvidia_ptx):
+        try:
+            nvidia_ptx, counts = ptx_rewrite.rewrite(nvidia_ptx)
+        except ptx_rewrite.Unsupported as e:
+            rec["status"] = "rewrite_refused"
+            rec["detail"] = str(e)[:400]
+            return rec
+        rec["reference_rewritten"] = dict(counts)
     try:
         nv_out = run_ptx(spec, nvidia_ptx, inputs)
     except Exception as e:  # noqa: BLE001
