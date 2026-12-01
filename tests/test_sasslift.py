@@ -1895,3 +1895,15 @@ fn round_trip() {
     assert "4 passed" in r.stdout
     log = (tmp_path / "log.jsonl").read_text()
     assert '"status":"translated"' in log and '"status":"unknown"' in log
+
+
+def test_translator_checks_parameter_offsets_against_the_cubin():
+    """A mismatch would misplace packed arguments (cuLaunchKernel `extra`), so it is refused."""
+    import translate_module as tm
+    from toolchain import Param, ParamLayout
+    ptx = (".visible .entry k(\n\t.param .align 8 .b8 k_param_0[8],\n"
+           "\t.param .align 4 .b8 k_param_1[4],\n\t.param .align 8 .b8 k_param_2[8]\n)\n{\n}\n")
+    good = ParamLayout(0x160, 24, [Param(0, 0x160, 8), Param(1, 0x168, 4), Param(2, 0x170, 8)])
+    assert tm.param_layout_problem(ptx, "k", good) == ""
+    bad = ParamLayout(0x160, 20, [Param(0, 0x160, 8), Param(1, 0x168, 4), Param(2, 0x16C, 8)])
+    assert "differs" in tm.param_layout_problem(ptx, "k", bad)

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import struct
 import sys
 import time
@@ -136,6 +137,33 @@ def entry_names(elf: bytes) -> list[str]:
 
 # -- translation -----------------------------------------------------------------------------
 
+_PARAM_DECL = re.compile(r"\.param \.align (\d+) \.b8 \w+\[(\d+)\]")
+
+
+def param_layout_problem(ptx: str, kernel: str, layout) -> str:
+    """Why the PTX entry's parameters would sit at different offsets than the cubin's, or "".
+
+    A driver given packed arguments (cuLaunchKernel's `extra`) places them by the compiled
+    module's parameter offsets, which come from these declarations under PTX's packing rules.
+    They must equal the offsets the original cubin records, or every argument after the first
+    difference is read from the wrong bytes.
+    """
+    if layout is None:
+        return ""
+    head = ptx.split(f".entry {kernel}(", 1)
+    if len(head) != 2:
+        return "entry not found in the lifted PTX"
+    off, got = 0, []
+    for align, size in _PARAM_DECL.findall(head[1].split(")", 1)[0]):
+        align, size = int(align), int(size)
+        off = (off + align - 1) // align * align
+        got.append((off, size))
+        off += size
+    want = [(q.offset - layout.cbank_base if q.offset >= layout.cbank_base else q.offset, q.size)
+            for q in layout.sorted_params()]
+    return "" if got == want else f"parameter layout {got} differs from the cubin's {want}"
+
+
 _HEADER_PREFIXES = ("//", ".version", ".target", ".address_size")
 
 
@@ -194,8 +222,13 @@ def translate(image: bytes, nvdisasm: Path | None = None) -> Translation:
             tr.kernels.append(KernelReport(name, False, f"lifter error: {type(e).__name__}: {e}",
                                            len(k.instrs)))
             continue
-        tr.kernels.append(KernelReport(name, r.ok, r.error, len(k.instrs), r.device_specific))
         if r.ok:
+            problem = param_layout_problem(r.ptx, name, layouts.get(name))
+            if problem:
+                r.error = problem
+        tr.kernels.append(KernelReport(name, r.ok and not r.error, r.error, len(k.instrs),
+                                       r.device_specific))
+        if r.ok and not r.error:
             lifted.append(r)
     if not tr.kernels:
         tr.status, tr.reason = "refused", "the cubin has no kernel entry points"
