@@ -266,6 +266,10 @@ read as the zero it should have been. Two changes keep this class of defect from
   flags 29. The ones examined are reads ptxas itself makes: a warp reduction on rows that are out of
   range, whose result is discarded, or a path that cannot run. So the check is a diagnostic there,
   not a gate.
+* `compat/mockcuda/width_audit.py` lifts each instruction form NVIDIA's used kernels contain on
+  its own and compares the registers it writes with the width the lifter's analyses assume. With the
+  old CS2R it flags `CS2R R22, SRZ`; with the current lifter, none of the 343 forms that lift without
+  their kernel's context disagrees (35 more need that context).
 
 ### Double precision
 

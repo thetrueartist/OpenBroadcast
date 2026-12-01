@@ -127,3 +127,11 @@ def test_api_census_reports_called_functions_zluda_lacks(tmp_path):
     assert r.returncode == 1
     assert "3 driver functions called; 1 not implemented" in r.stdout
     assert "cuMemcpy2DAsync_v2" in r.stdout and "cuGraphCreate" not in r.stdout   # looked up, never called
+
+
+def test_width_audit_reads_the_registers_a_lifted_instruction_writes():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat" / "mockcuda"))
+    import width_audit
+    body = ["\t// CS2R R6, SRZ", "\tmov.u64 %rd3, 0;", "\tmov.b64 {%r6, %r7}, %rd3;",
+            "\t@%p0 mov.b32 %r9, %t1;", "\tst.u32 [%rd2], %r4;", "\tsetp.eq.u32 %q1, %r5, 0;"]
+    assert width_audit.written_registers(body) == {6, 7, 9}
