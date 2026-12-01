@@ -483,7 +483,11 @@ the same source and to NumPy. Swapping numerator and denominator in the lifter c
 an interpreter bug (0/0 gave infinity instead of NaN), and differential fuzzing found two lifter bugs
 in the first version, both kept as regressions: the fast path's estimate was saved from the wrong
 register when the caller copies the operand before the call (`sqrtf(c / b)`,
-`fmaf(__frcp_rn(a), __frcp_rn(b), a)`).
+`fmaf(__frcp_rn(a), __frcp_rn(b), a)`). On the final version, 800 generated float kernels mixing
+division, reciprocal, square root and the other float operations: 744 bit-identical to NVIDIA's PTX
+(and to NumPy where the model applies), 56 refused (unrecognised shapes of the reciprocal and square
+root constructs, refused rather than guessed), no mismatches, no harness errors. The first version
+of the matcher translated 573 of 800 on the same kind of campaign.
 
 ### ZLUDA's parser on NVIDIA's real PTX (measured)
 

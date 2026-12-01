@@ -71,7 +71,7 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 | claim | evidence |
 |---|---|
 | Lifted PTX computes what the SASS computes | 31 of 31 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
-| Holds on unusual inputs | About 10,000 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 2,500 found no mismatches. |
+| Holds on unusual inputs | About 11,800 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 2,500 found no mismatches. |
 | ZLUDA accepts the lifted PTX | 61 of 61 compile to gfx1201 with this repository's patch. Upstream ZLUDA compiled 53 of the earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
