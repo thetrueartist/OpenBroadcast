@@ -1160,8 +1160,22 @@ MOCKAPI CUresult cuFuncSetCacheConfig(struct func *f, int c) { (void)f; (void)c;
 MOCKAPI CUresult cuKernelSetCacheConfig(struct func *k, int c, CUdevice d) { (void)k; (void)c; (void)d; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuFuncSetSharedMemConfig(struct func *f, int c) { (void)f; (void)c; return CUDA_SUCCESS; }
 
+/* How the arguments arrived: a kernelParams array (marshalled by parameter index) or an `extra`
+ * buffer (copied raw into the parameter block, so it depends on the module's byte layout). */
+static const char *args_kind(void **params, void **extra, char *buf, size_t n) {
+    if (extra) {
+        size_t size = 0;
+        for (int k = 0; k < 16 && extra[k] != (void *)0; k += 2)
+            if (extra[k] == (void *)2 && extra[k + 1]) size = *(size_t *)extra[k + 1];
+        snprintf(buf, n, "args=extra:%zu", size);
+    } else {
+        snprintf(buf, n, "args=%s", params ? "params" : "none");
+    }
+    return buf;
+}
+
 static CUresult launch(const char *api, struct func *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
-                       unsigned by, unsigned bz, unsigned smem) {
+                       unsigned by, unsigned bz, unsigned smem, const char *args) {
     if (!f || f->magic != MAGIC_FUNC) {
         LOG("%s\tINVALID_HANDLE", api);
         return CUDA_ERROR_INVALID_HANDLE;
@@ -1169,24 +1183,28 @@ static CUresult launch(const char *api, struct func *f, unsigned gx, unsigned gy
     LONG n = InterlockedIncrement(&g_launches);
     InterlockedIncrement((volatile LONG *)&f->launches);
     if (n <= g_launch_log_limit)
-        LOG("launch\t%s\tmod=%d\t%s\tgrid=%u,%u,%u\tblock=%u,%u,%u\tsmem=%u", api, f->mod ? f->mod->id : -1,
-            f->name, gx, gy, gz, bx, by, bz, smem);
+        LOG("launch\t%s\tmod=%d\t%s\tgrid=%u,%u,%u\tblock=%u,%u,%u\tsmem=%u\t%s", api, f->mod ? f->mod->id : -1,
+            f->name, gx, gy, gz, bx, by, bz, smem, args);
     return CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuLaunchKernel(struct func *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,
                                 unsigned bz, unsigned smem, CUstream s, void **params, void **extra) {
-    (void)s; (void)params; (void)extra;
-    return launch("cuLaunchKernel", f, gx, gy, gz, bx, by, bz, smem);
+    (void)s;
+    char a[64];
+    return launch("cuLaunchKernel", f, gx, gy, gz, bx, by, bz, smem, args_kind(params, extra, a, sizeof a));
 }
 MOCKAPI CUresult cuLaunchCooperativeKernel(struct func *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
                                            unsigned by, unsigned bz, unsigned smem, CUstream s, void **params) {
-    (void)s; (void)params;
-    return launch("cuLaunchCooperativeKernel", f, gx, gy, gz, bx, by, bz, smem);
+    (void)s;
+    char a[64];
+    return launch("cuLaunchCooperativeKernel", f, gx, gy, gz, bx, by, bz, smem,
+                  args_kind(params, NULL, a, sizeof a));
 }
 struct launch_config { unsigned gx, gy, gz, bx, by, bz, smem; CUstream s; void *attrs; unsigned nattrs; };
 MOCKAPI CUresult cuLaunchKernelEx(const struct launch_config *c, struct func *f, void **params, void **extra) {
-    (void)params; (void)extra;
-    return launch("cuLaunchKernelEx", f, c->gx, c->gy, c->gz, c->bx, c->by, c->bz, c->smem);
+    char a[64];
+    return launch("cuLaunchKernelEx", f, c->gx, c->gy, c->gz, c->bx, c->by, c->bz, c->smem,
+                  args_kind(params, extra, a, sizeof a));
 }
 
 MOCKAPI CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *n, struct func *f, int bs, size_t smem) {
