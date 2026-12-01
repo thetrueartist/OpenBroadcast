@@ -88,6 +88,38 @@ Models download automatically on first use and are checked against SHA-256 hashe
 python -m openbroadcast --download-models
 ```
 
+### NVIDIA's original models (experimental, not yet run on an AMD GPU)
+
+OpenBroadcast can also run NVIDIA's own Maxine models in place of its open ones. On an NVIDIA GPU
+that works directly. On an AMD GPU it goes through ZLUDA and this project's translator, which has
+been checked thoroughly offline but not yet on hardware
+([docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md)). NVIDIA's runtimes are NVIDIA's
+software under NVIDIA's licence, which limits use to NVIDIA GPUs; running them on AMD is your
+decision. On Windows:
+
+1. Run the hardware test once. It builds the patched ZLUDA and downloads and unpacks NVIDIA's
+   public runtimes into the folder you give it:
+
+   ```bash
+   python compat\amd_validation.py --dir C:\maxine --input C:\path\to\a\photo-of-you.jpg
+   ```
+
+2. Start OpenBroadcast through ZLUDA, with the load-time translator for NVIDIA's SASS-only kernels:
+
+   ```bash
+   set ZLUDA_SASS_TRANSLATOR=%CD%\compat\sasslift\translate_module.py
+   ```
+
+   ```bash
+   C:\maxine\zluda-build\zluda\zluda.exe -- python -m openbroadcast
+   ```
+
+3. In Settings › AI processing, set *Audio effects engine* and *Video effects engine* to *NVIDIA
+   Maxine (original models)*, and choose the folders: *NVIDIA Audio Effects folder*
+   `C:\maxine\maxine\afx-ampere`, *NVIDIA Video Effects folder* `C:\maxine\video\vfx`, *NVIDIA AR
+   folder* `C:\maxine\video\ar`. The status shows `nvidia-maxine` for every effect NVIDIA's models
+   run; effects with no public NVIDIA model keep using OpenBroadcast's.
+
 ### Linux notes
 
 * Microphone and speaker devices are created automatically through PipeWire/PulseAudio (`pactl`):
