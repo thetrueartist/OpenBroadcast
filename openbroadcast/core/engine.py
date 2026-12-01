@@ -131,8 +131,12 @@ class Engine:
                 ad.ensure_linux_virtual_devices()
             except Exception as e:  # noqa: BLE001
                 log.warning("virtual device setup failed: %s", e)
-        self.mic_route = AudioRoute("microphone", AudioChain(catalog.MICROPHONE, allow_download=False))
-        self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER, allow_download=False), stereo=True)
+        s = self.state.settings()
+        engine, nv_dir = s.get("audio_engine", "openbroadcast"), s.get("nvidia_afx_dir") or None
+        self.mic_route = AudioRoute("microphone", AudioChain(catalog.MICROPHONE, allow_download=False,
+                                                             engine=engine, nvidia_dir=nv_dir))
+        self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER, allow_download=False,
+                                                              engine=engine, nvidia_dir=nv_dir), stereo=True)
         self._apply_audio_effects(catalog.MICROPHONE)
         self._apply_audio_effects(catalog.SPEAKER)
         threading.Thread(target=self._restart_mic, daemon=True).start()
@@ -336,6 +340,12 @@ class Engine:
                 self.video.vcam.close()
                 self.video.vcam.backend = p["virtual_camera_backend"]
                 self.video.vcam.enabled = p["virtual_camera_backend"] != "none"
+            if "audio_engine" in p or "nvidia_afx_dir" in p:
+                s = self.state.settings()
+                for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):
+                    if route is not None:
+                        route.chain.reload(s.get("audio_engine", "openbroadcast"), s.get("nvidia_afx_dir") or "")
+                        self._apply_audio_effects(section)
             if "gateway_enabled" in p:
                 (self.start_gateway if p["gateway_enabled"] else self.stop_gateway)()
         self.emit(topic, payload)

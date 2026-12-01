@@ -176,6 +176,21 @@ def criteria(part_b: Path) -> list[tuple[str, str, str]]:
                "pass" if ran_o["ok"] and sane_o and sane_o["ok"] else "FAIL")
         rows.append((f"Other effect runs: {effect}_48k", res,
                      f"inference over the file, output sanity; real time: {verdict(rt_o)}"))
+    # OpenBroadcast's NVIDIA engine on the same model and input (run_matrix: zluda_app_engine_cc86)
+    app = None
+    app_log = part_b / "runs" / "zluda_app_engine_cc86.stdout.txt"
+    if app_log.exists():
+        lines_ = [ln for ln in app_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.startswith("{")]
+        app = json.loads(lines_[-1]) if lines_ else None
+    if app is None:
+        rows.append(("OpenBroadcast's NVIDIA engine runs the model", "not reached", "no output from the app engine run"))
+    else:
+        cmp_ = app.get("compare") or {}
+        res = ("FAIL" if app.get("status") != "ok" else
+               "pass" if cmp_.get("identical") or (cmp_.get("max_abs_diff") is not None and cmp_["max_abs_diff"] < 1e-3)
+               else "FAIL" if cmp_ else "pass (not compared)")
+        rows.append(("OpenBroadcast's NVIDIA engine runs the model", res,
+                     app.get("error") or f"same output as the probe: max difference {cmp_.get('max_abs_diff', '?')}"))
     rt = _step(main, "real time")
     det = rt.get("detail", {}) if rt else {}
     rows.append(("Real-time performance", verdict(rt),

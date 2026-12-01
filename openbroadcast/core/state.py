@@ -43,6 +43,10 @@ DEFAULT_SETTINGS = {
     "file_output": {"format": "auto", "video_bitrate_kbps": 0, "audio_bitrate_kbps": 192,
                     "audio_sample_rate": 48000},
     "background_images": [],
+    # NVIDIA's original Maxine Audio Effects runtime, if the user has one (see openbroadcast/nvidia):
+    # "openbroadcast" runs the open models, "nvidia" runs NVIDIA's where a public model exists
+    "audio_engine": "openbroadcast",
+    "nvidia_afx_dir": "",
 }
 
 

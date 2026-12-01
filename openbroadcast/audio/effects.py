@@ -208,7 +208,22 @@ class StudioVoice(AudioEffect):
         self._build(self.profile or "default")
 
 
-def create_effect(effect_id: str, allow_download: bool = True) -> AudioEffect:
+def create_effect(effect_id: str, allow_download: bool = True, engine: str = "openbroadcast",
+                  nvidia_dir: Optional[str] = None) -> AudioEffect:
+    """`engine` "nvidia" uses NVIDIA's original model (openbroadcast/nvidia) when the runtime is
+    configured and has one for this effect; otherwise, and on any failure, OpenBroadcast's own.
+    The returned effect's `backend` names the engine that actually runs."""
+    if engine == "nvidia":
+        from ..nvidia import afx_runtime_dir
+        runtime = afx_runtime_dir(nvidia_dir)
+        if runtime is None:
+            log.warning("%s: NVIDIA engine selected but no Audio Effects runtime is configured", effect_id)
+        else:
+            try:
+                from ..nvidia.afx import MaxineAudioEffect
+                return MaxineAudioEffect(effect_id, runtime)
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s: NVIDIA engine unavailable (%s); using OpenBroadcast's", effect_id, e)
     if effect_id in ("noise_removal", "speaker_noise_removal"):
         return NoiseRemoval(effect_id, allow_download)
     if effect_id in ("room_echo_removal", "speaker_echo_removal"):
@@ -221,8 +236,11 @@ def create_effect(effect_id: str, allow_download: bool = True) -> AudioEffect:
 class AudioChain:
     """Ordered, hot-reconfigurable chain of audio effects for one section."""
 
-    def __init__(self, section: str, allow_download: bool = True):
+    def __init__(self, section: str, allow_download: bool = True, engine: str = "openbroadcast",
+                 nvidia_dir: Optional[str] = None):
         self.section = section
+        self.engine = engine
+        self.nvidia_dir = nvidia_dir
         self.order = catalog.MIC_PIPELINE_ORDER if section == catalog.MICROPHONE else catalog.SPEAKER_PIPELINE_ORDER
         self.allow_download = allow_download
         self._effects: dict[str, AudioEffect] = {}
@@ -238,7 +256,8 @@ class AudioChain:
                 continue
             eff = self._effects.get(eid)
             if eff is None:
-                eff = create_effect(eid, self.allow_download)
+                eff = create_effect(eid, self.allow_download, enabled[eid].get("engine", self.engine),
+                                    self.nvidia_dir)
                 self._effects[eid] = eff
             eff.configure(enabled[eid])
             active.append(eff)
@@ -248,9 +267,17 @@ class AudioChain:
                 e.reset()
             self._active = active
 
-    def reload(self) -> None:
-        """Drop cached effect instances (e.g. after models were downloaded)."""
+    def reload(self, engine: Optional[str] = None, nvidia_dir: Optional[str] = None) -> None:
+        """Drop cached effect instances (e.g. after models were downloaded or the engine changed)."""
         with self._lock:
+            if engine is not None:
+                self.engine = engine
+            if nvidia_dir is not None:
+                self.nvidia_dir = nvidia_dir
+            for e in self._effects.values():
+                close = getattr(e, "close", None)
+                if close:
+                    close()
             self._effects = {}
             self._active = []
 
@@ -265,7 +292,9 @@ class AudioChain:
     def backend_info(self) -> dict:
         info = {}
         for eid, e in self._effects.items():
-            if isinstance(e, NoiseRemoval):
+            if getattr(e, "backend", "") == "nvidia-maxine":
+                info[eid] = "nvidia-maxine"
+            elif isinstance(e, NoiseRemoval):
                 info[eid] = e.backend
             elif isinstance(e, StudioVoice):
                 info[eid] = f"{e._nr.backend}+{e._dr.backend}+dsp"

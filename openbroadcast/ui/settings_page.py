@@ -125,6 +125,18 @@ class SettingsPage(QWidget):
         p.row("Run audio models on GPU", self._switch(s.get("audio_on_gpu", False),
                                                       lambda on: engine.state.update_settings(audio_on_gpu=on)),
               "Audio runs in 10 ms steps; the CPU is usually lower latency. Applies after restart.")
+        ae = QComboBox()
+        ae.addItem(tr("OpenBroadcast models"), "openbroadcast")
+        ae.addItem(tr("NVIDIA Maxine (original models)"), "nvidia")
+        ae.setCurrentIndex(max(0, ae.findData(s.get("audio_engine", "openbroadcast"))))
+        ae.currentIndexChanged.connect(lambda i: engine.state.update_settings(audio_engine=ae.itemData(i)))
+        p.row("Audio effects engine", ae, "NVIDIA's own noise and echo removal models, run through NVIDIA's "
+                                          "Audio Effects runtime (on AMD GPUs through ZLUDA). Studio Voice has "
+                                          "no public NVIDIA model and keeps using OpenBroadcast's.")
+        self.afx_btn = QPushButton(s.get("nvidia_afx_dir") or tr("Choose folder…"))
+        self.afx_btn.clicked.connect(self._choose_afx)
+        p.row("NVIDIA Audio Effects folder", self.afx_btn, "The folder holding NVAudioEffects.dll and its models "
+                                                         "folder, from NVIDIA's public Audio Effects download.")
         mb = QPushButton(tr("Manage models…"))
         mb.clicked.connect(self.showModels.emit)
         ready = sum(1 for m in models.status() if m.available)
@@ -291,6 +303,17 @@ class SettingsPage(QWidget):
         if not path.exists():
             path = bundled_dir() / "openbroadcast" / ".." / "skills"
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+
+    def _choose_afx(self):
+        d = QFileDialog.getExistingDirectory(self, tr("Select the NVIDIA Audio Effects folder"))
+        if d:
+            from ..nvidia import afx_runtime_dir
+            if afx_runtime_dir(d) is None:
+                self.engine.notify(tr("That folder has no models folder; pick the folder that holds "
+                                      "NVAudioEffects.dll and models."), "warning")
+                return
+            self.engine.state.update_settings(nvidia_afx_dir=d)
+            self.afx_btn.setText(d)
 
     def _choose_out(self):
         d = QFileDialog.getExistingDirectory(self, tr("Select output folder"))

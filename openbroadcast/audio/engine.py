@@ -428,6 +428,8 @@ class AudioRoute:
                 "outLevelDb": round(self.out_level, 1), "load": round(self.load, 3),
                 "latencyMs": round(1000 * (self.chain.latency + self.target_fill + 2 * HOP) / SR, 1),
                 "underruns": self.underruns, "effects": self.chain.active_ids,
+                # which engine runs each effect: an OpenBroadcast backend, or "nvidia-maxine"
+                "engines": self.chain.backend_info(),
                 "errors": list(self.errors)[-3:]}
 
 

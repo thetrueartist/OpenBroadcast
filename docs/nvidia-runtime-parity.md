@@ -81,10 +81,18 @@ The application itself cannot be used on an AMD GPU, and this project does not t
 Application-level features (virtual devices, effect stacking, strength controls, device and
 resolution selection, A/V sync, settings persistence, the agent API) are therefore provided by a
 separate frontend. OpenBroadcast's frontend matches the original's documented behaviour
-([FEATURE_PARITY.md](FEATURE_PARITY.md)); its effects run on open models. Driving NVIDIA's
-runtimes from it is possible in principle through their public C APIs (NvAFX, NvVFX, NvAR), which
-is how both the original core and this project's harnesses use them; that backend is not written
-yet, and when it is, the UI must label which engine produced each effect.
+([FEATURE_PARITY.md](FEATURE_PARITY.md)); its effects run on open models by default.
+
+It can also run NVIDIA's original audio models: Settings, AI processing, "Audio effects engine",
+set to "NVIDIA Maxine (original models)", with the folder of NVIDIA's Audio Effects runtime
+(`openbroadcast/nvidia/afx.py`, which drives NvAFX through its public C API the way NVIDIA's
+`effects_demo` sample does). Microphone and speaker noise removal and room echo removal then run
+NVIDIA's `denoiser_48k` and `dereverb_48k`; Studio Voice has no public model and stays on
+OpenBroadcast's. The engine status (`engines` in each audio route's status, also over the agent
+API) names which engine runs each effect, and a failure to load NVIDIA's falls back to
+OpenBroadcast's with a warning, never silently. The binding is tested against a stand-in library
+implementing NvAFX's API (`tests/test_nvidia_engine.py`), not yet against NVIDIA's runtime on a GPU.
+The same for the video and AR runtimes (NvVFX, NvAR) is not written yet.
 
 ## Translator coverage
 

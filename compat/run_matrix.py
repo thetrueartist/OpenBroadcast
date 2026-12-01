@@ -272,6 +272,13 @@ def main() -> int:
                                                          ["--effect", effect, "--model", str(model),
                                                           "--input", a.input]),
                 {"ZLUDA_CC": "8.6"}, f"{effect}_cc86", "nvafx")
+    # OpenBroadcast's own NVIDIA engine (openbroadcast/nvidia/afx.py) on the same model and input:
+    # the app's binding driving the same runtime, compared with the probe's output above
+    probe_out = out / "probes" / "nvafx_ampere_cc86.wav"
+    add("zluda_app_engine_cc86", Z + [sys.executable, "-m", "openbroadcast.nvidia.afx", "--runtime", a.runtime,
+                                      "--input", a.input, "--out", str(out / "probes" / "app_engine_cc86.wav"),
+                                      "--compare", str(probe_out)],
+        {"ZLUDA_CC": "8.6", "PYTHONPATH": str(HERE.parent)})
     add("zluda_driver_only_nvafx_ampere_cc86",
         Z_DRIVER_ONLY + probe_cmd("nvafx", a, a.runtime, "driver_only_cc86", nv), {"ZLUDA_CC": "8.6"},
         "driver_only_cc86", "nvafx")
