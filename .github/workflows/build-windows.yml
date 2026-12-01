@@ -16,27 +16,31 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+      - name: Install (exact versions, hash-checked)
+        run: python -m pip install --require-hashes -r locks/windows-py312-build.txt
       - name: Fetch AI models (bundled for offline use)
         run: python scripts/fetch_models.py
       - name: Icon
         run: python scripts/make_icon.py
-      - name: Fetch Unity Capture virtual camera filter (MIT)
-        continue-on-error: true
+      - name: Unity Capture virtual camera filter (MIT), pinned commit and file hashes
         shell: pwsh
         run: |
-          Invoke-WebRequest https://github.com/schellingb/UnityCapture/archive/refs/heads/master.zip -OutFile uc.zip
-          Expand-Archive uc.zip -DestinationPath uc
+          $commit = "3ed54c325e0ad71afcf4f246c07e5e17b3d7f2d2"
+          $want = @{ "UnityCaptureFilter64.dll" = "72812f5363d8ecb45632253f8c8c888844b1b62e27616f3c8cc21064ccde25e5";
+                     "UnityCaptureFilter32.dll" = "aa3ebdf03dea7f3aab3dd7b724751f49ed71672256b57c6a19aa6809cabf30ba" }
+          git init -q uc; git -C uc remote add origin https://github.com/schellingb/UnityCapture
+          git -C uc fetch -q --depth 1 origin $commit; git -C uc checkout -q FETCH_HEAD
           New-Item -ItemType Directory -Force vcam | Out-Null
-          Copy-Item uc\UnityCapture-master\Install\UnityCaptureFilter*.dll vcam\
-          Copy-Item uc\UnityCapture-master\LICENSE* vcam\ -ErrorAction SilentlyContinue
+          foreach ($f in $want.Keys) {
+            $h = (Get-FileHash "uc\Install\$f" -Algorithm SHA256).Hash.ToLower()
+            if ($h -ne $want[$f]) { throw "$f has SHA-256 $h, not the pinned $($want[$f])" }
+            Copy-Item "uc\Install\$f" vcam\
+          }
+          Copy-Item installer\vcam\UnityCapture-LICENSE.txt vcam\LICENSE.txt
       - name: DirectML check
         run: python -c "import onnxruntime as o; print(o.__version__, o.get_available_providers())"
       - name: PyInstaller
@@ -46,14 +50,14 @@ jobs:
       - name: Installer (Inno Setup)
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
+          choco install innosetup --version 6.7.1 -y --no-progress
           $ver = (python -c "from openbroadcast.branding import APP_VERSION; print(APP_VERSION)").Trim()
           if ("${{ github.ref_type }}" -eq "tag") { $ver = "${{ github.ref_name }}".TrimStart("v") }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer\openbroadcast.iss
       - name: Zip portable build
         shell: pwsh
         run: Compress-Archive -Path dist\OpenBroadcast\* -DestinationPath dist\OpenBroadcast-portable-win64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OpenBroadcast-windows
           path: |
@@ -61,7 +65,7 @@ jobs:
             dist/OpenBroadcast-portable-win64.zip
       - name: Release
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/OpenBroadcast-Setup-*.exe

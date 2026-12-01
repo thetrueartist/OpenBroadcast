@@ -114,22 +114,24 @@ def seven_zip() -> str:
 
 
 def runtimes(root: Path, nvidia_files: str) -> tuple[dict[str, Path], dict]:
-    """Unpacked runtime folders, and the names, sizes and hashes of the installers."""
+    """Unpacked runtime folders, and the names, sizes and hashes of the installers. Each installer
+    is NVIDIA's own, checked against its pin in compat/pins.py, downloaded or supplied."""
+    sys.path.insert(0, str(HERE))
+    import pins
     out, record = {}, {}
     for kind, url in INSTALLERS.items():
         name = url.rsplit("/", 1)[1]
-        src = Path(nvidia_files) / name if nvidia_files else root / "downloads" / name
-        if not src.exists():
-            if nvidia_files:
-                sys.exit(f"{name} is not in {nvidia_files}")
-            fetch(url, src)
+        try:
+            src = pins.installer(name, root / "downloads", nvidia_files)
+        except pins.PinError as e:
+            sys.exit(f"{e}. NVIDIA's installer must be exactly the pinned one (compat/pins.py).")
         dest = root / kind
         if not (dest / ("NVVideoEffects.dll" if kind == "vfx" else "nvARPose.dll")).exists():
             print(f"  unpacking {name}", flush=True)
             subprocess.run([seven_zip(), "x", "-y", f"-o{dest}", str(src)], check=True,
                            stdout=subprocess.DEVNULL)
         out[kind] = dest
-        record[kind] = {"installer": name, "bytes": src.stat().st_size, "sha256": sha256(src)}
+        record[kind] = {"installer": name, "bytes": src.stat().st_size, "sha256": pins.INSTALLERS[name][2]}
     return out, record
 
 

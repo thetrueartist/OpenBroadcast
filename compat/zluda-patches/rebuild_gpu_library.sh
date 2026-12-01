@@ -9,8 +9,10 @@
 set -euo pipefail
 B=$1; Z=$2; OUT=$3
 WORK=$(mktemp -d); trap 'rm -rf -- "$WORK"' EXIT
-git clone -q --depth 1 --branch rocm-7.1.0 https://github.com/ROCm/HIP "$WORK/HIP"
-git clone -q --depth 1 --branch rocm-7.1.0 https://github.com/ROCm/clr "$WORK/clr"
+# rocm-7.1.0, pinned by commit (tags can move)
+fetch_at() { git init -q "$2" && git -C "$2" fetch -q --depth 1 "$1" "$3" && git -C "$2" checkout -q FETCH_HEAD; }
+fetch_at https://github.com/ROCm/HIP "$WORK/HIP" 691f2985177584e7ff97ef207fb7752e875d3197
+fetch_at https://github.com/ROCm/clr "$WORK/clr" 60baaeec7018aa56f5125dfef7ba4d4a3a0d145e
 R=$WORK/rocm; mkdir -p "$R/include/hip" "$R/bin" "$R/amdgcn/bitcode"
 cp -r "$WORK/HIP/include/hip/." "$R/include/hip/"; cp -r "$WORK/clr/hipamd/include/hip/." "$R/include/hip/"
 cat > "$R/include/hip/hip_version.h" <<'H'

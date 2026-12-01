@@ -99,8 +99,8 @@ def environment() -> dict:
 
 def environment_problems(env: dict, simulate: bool) -> list[str]:
     out = []
-    if sys.version_info < (3, 10):
-        out.append("Python 3.10 or newer is needed")
+    if sys.version_info < (3, 11):
+        out.append("Python 3.11 or newer is needed (3.12 recommended)")
     elif sys.version_info >= (3, 15):
         out.append("Python 3.15 and newer lack Windows wheels for some packages; use 3.12 "
                    "(winget install -e --id Python.Python.3.12)")

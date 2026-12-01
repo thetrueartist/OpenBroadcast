@@ -24,7 +24,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Version, notes and tag
         env:
           VERSION: ${{ inputs.version }}
@@ -51,8 +51,8 @@ jobs:
     needs: [app, zluda, harness]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: assets
           merge-multiple: true
@@ -71,7 +71,7 @@ jobs:
           sha256sum OpenBroadcast-Setup-*.exe OpenBroadcast-portable-win64.zip zluda-openbroadcast-win64.zip \
                     maxine-harness-win64.zip > SHA256SUMS
           cat SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ inputs.version }}
           target_commitish: ${{ github.sha }}

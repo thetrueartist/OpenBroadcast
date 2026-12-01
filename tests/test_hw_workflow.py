@@ -246,3 +246,39 @@ def test_build_stamp_ignores_line_endings_of_the_checkout(tmp_path):
         (d / "0001-x.patch").write_bytes(text.replace(b"\n", b"\r\n") if crlf else text)
         (d / "bc" / "lib.bc").write_bytes(b"BC\xc0\xde\r\n")     # binary: hashed as is
     assert build_zluda_windows.build_stamp(tmp_path / "lf") == build_zluda_windows.build_stamp(tmp_path / "crlf")
+
+
+def test_pinned_downloads_reject_anything_else(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import pins
+    good = b"the real installer"
+    want = hashlib.sha256(good).hexdigest()
+    served = {"body": good}
+    monkeypatch.setattr(pins.urllib.request, "urlopen",
+                        lambda req, timeout=None: io.BytesIO(served["body"]))
+    dest = tmp_path / "dl" / "x.exe"
+    assert pins.fetch("https://example.invalid/x.exe", dest, want).read_bytes() == good
+    served["body"] = b"something else"
+    dest.write_bytes(b"tampered")                       # an existing wrong file is replaced...
+    with pytest.raises(pins.PinError, match="does not match the pinned"):
+        pins.fetch("https://example.invalid/x.exe", dest, want)   # ...and a wrong download refused
+    assert not dest.exists() and not dest.with_suffix(".exe.part").exists()
+    # supplied installers are checked the same way
+    name = next(iter(pins.INSTALLERS))
+    sup = tmp_path / "mine"
+    sup.mkdir()
+    (sup / name).write_bytes(b"not NVIDIA's file")
+    with pytest.raises(pins.PinError, match="supplied"):
+        pins.installer(name, tmp_path / "dl", str(sup))
+
+
+def test_every_pin_is_well_formed():
+    import re
+    import pins
+    for name, (url, size, h) in pins.INSTALLERS.items():
+        assert url.startswith(pins.NVIDIA_SDK) and url.endswith("/" + name) and size > 1 << 20
+        assert re.fullmatch(r"[0-9a-f]{64}", h)
+    assert re.fullmatch(r"[0-9a-f]{40}", pins.AFX_SAMPLE_COMMIT)
+    assert all(re.fullmatch(r"[0-9a-f]{64}", h) for h in pins.AFX_SAMPLE_FILES.values())
+    assert pins.TRT_WHEEL[1].endswith(pins.TRT_WHEEL[0]) and re.fullmatch(r"[0-9a-f]{64}", pins.TRT_WHEEL[2])

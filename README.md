@@ -99,7 +99,7 @@ public pages into a folder outside this repository and sends nothing anywhere.
 
 You need, on Windows with the AMD driver installed:
 
-* Python 3.12 (3.10 to 3.14 work; newer Pythons lack Windows wheels for some packages), Git and 7-Zip:
+* Python 3.12 (3.11 to 3.14 work), Git and 7-Zip:
 
   ```bash
   winget install -e --id Python.Python.3.12
@@ -296,6 +296,10 @@ python -m pytest -q
 | ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; attached to a release when it is published |
 | Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; attached to a release when it is published |
 | Release | runs the three builds above and publishes a release with all their files and `SHA256SUMS` |
+
+Dependencies of the Windows build are locked with wheel hashes in `locks/` (regenerate with
+`python scripts/lock_requirements.py`), and every other download is pinned; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 A release is made by running the **Release** workflow (Actions › Release › Run workflow) with the
 version: it builds the installer, the portable zip, the patched ZLUDA and the harnesses from one

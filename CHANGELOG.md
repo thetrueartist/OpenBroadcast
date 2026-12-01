@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Supply chain
+
+* Every download is pinned. The Windows build and the hardware test's bootstrap install exact
+  package versions with wheel hashes (`locks/`, `pip --require-hashes`); GitHub Actions are pinned
+  to commit SHAs; Inno Setup and PyInstaller to fixed versions.
+* NVIDIA's runtime installers, its AFX sample and the TensorRT wheel are checked against SHA-256
+  pins (`compat/pins.py`), downloaded or supplied; a mismatching file is deleted and the run stops.
+* Unity Capture's filter is taken from a fixed commit with checked DLL hashes, and its MIT notice now
+  ships in `vcam\LICENSE.txt` (1.0.0's build copied no licence file for it).
+* The comparison run against unpatched upstream ZLUDA is opt-in (`--compare-upstream-zluda TAG`),
+  pinned by tag and checked against GitHub's recorded digest.
+* The AI models' provenance is listed in `THIRD_PARTY_NOTICES.md`; all were inspected (standard
+  ONNX operators only, no external data, no embedded functions).
+
 ## 1.0.0
 
 The first release: OpenBroadcast's open-model effects (noise and echo removal, background

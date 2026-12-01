@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows.ps1 -Photo C:\path\to\photo.jpg
 #
 # It creates a virtual environment in .venv inside the clone (nothing is installed system-wide and no
-# administrator rights are needed), installs requirements.txt into it, checks the prerequisites, and
+# administrator rights are needed), installs the hash-pinned packages from locks\ into it, checks the prerequisites, and
 # runs compat\amd_validation.py with the venv's Python. Run it again to resume; extra arguments are
 # passed on (for example -Rerun c, or --video-only greenscreen_m0). -Simulate rehearses without a GPU.
 param(
@@ -18,9 +18,10 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# A Python for which every requirement publishes Windows wheels: 3.10 to 3.14, 3.12 preferred.
+# A Python for which every requirement publishes Windows wheels and locks/ has a lock: 3.11 to 3.14,
+# 3.12 preferred.
 # "py -3" alone picks the newest installed Python, which can be too new for them.
-$Supported = @("3.12", "3.13", "3.11", "3.14", "3.10")
+$Supported = @("3.12", "3.13", "3.11", "3.14")
 function Get-PyVersion($c) {
     # a missing version makes py.exe write to stderr, which Windows PowerShell 5.1 turns into a
     # terminating error under "Stop" when stderr is redirected
@@ -47,7 +48,7 @@ function Find-Python {
 Write-Host "== OpenBroadcast hardware test bootstrap ($root)"
 $problems = @()
 $py = Find-Python
-if (-not $py) { $problems += "Python 3.10 to 3.14 (3.12 recommended; newer versions lack wheels for some packages): winget install -e --id Python.Python.3.12  (then open a new terminal)" }
+if (-not $py) { $problems += "Python 3.11 to 3.14 (3.12 recommended): winget install -e --id Python.Python.3.12  (then open a new terminal)" }
 if (-not $Simulate) {
     $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files\7-Zip\7z.exe")
     if (-not $sevenZip) { $problems += "7-Zip: winget install -e --id 7zip.7zip" }
@@ -71,8 +72,12 @@ if (-not (Test-Path $venvPy)) {
     & $py.Exe @mk
     if ($LASTEXITCODE -ne 0) { throw "could not create the virtual environment" }
 }
-Write-Host "== installing requirements into .venv"
-& $venvPy -m pip install --disable-pip-version-check -q -r (Join-Path $root "requirements.txt")
+# exact package versions with their wheel hashes (locks/, from scripts/lock_requirements.py)
+$tag = (& $venvPy -c "import sys; print('%d%d' % sys.version_info[:2])").Trim()
+$lock = Join-Path $root "locks\windows-py$tag.txt"
+if (-not (Test-Path $lock)) { throw "no lock for Python $tag in locks\; use Python 3.11 to 3.14" }
+Write-Host "== installing $lock into .venv (hash-checked)"
+& $venvPy -m pip install --disable-pip-version-check -q --require-hashes -r $lock
 if ($LASTEXITCODE -ne 0) { throw "pip install failed; see the messages above" }
 if ($SetupOnly) { Write-Host "ready: $venvPy"; exit 0 }
 
