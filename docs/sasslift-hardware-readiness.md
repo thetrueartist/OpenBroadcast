@@ -78,7 +78,7 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 |---|---|
 | Lifted PTX computes what the SASS computes | 57 of 57 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
 | The `wmma`/`red` rewrite matches ptxas | Every f16 `wmma` form and the `red` forms NVIDIA's runtimes use give bit-identical results to ptxas's sm_86 SASS for the same kernels (lifted), and the matrix products match NumPy. Mutations of the fragment layout are detected. |
-| Holds on unusual inputs | About 12,800 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 1,000 found no mismatches. |
+| Holds on unusual inputs | About 14,200 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest two runs, 600 and 800 kernels on the current translator, found no mismatches. |
 | ZLUDA accepts the lifted PTX | 87 of 87 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |

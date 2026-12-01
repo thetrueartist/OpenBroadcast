@@ -155,9 +155,8 @@ Status, all measured without a GPU:
 * All 87 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
   ZLUDA compiled 53 of the earlier 54; the exception, `warp_sync_clock`, uses `%clock64`, which upstream does
   not define.
-* Differential fuzzing: about 12,800 generated kernels over int, uint, float, half and double. The most recent
-  run, 1,000 kernels of all types after the interpreter gained flush-to-zero, saturation and directed
-  rounding, found no mismatches.
+* Differential fuzzing: about 14,200 generated kernels over int, uint, float, half and double. The two most
+  recent runs, 600 and 800 kernels on the current translator and interpreter, found no mismatches.
 * 87 Ampere opcodes validated. Every other opcode is listed in the coverage matrix with its status and reason.
 * ptxas's correctly-rounded divide, reciprocal and square root are translated to the exact PTX instructions
   instead of being refused, so their results no longer depend on the GPU's approximation unit.
@@ -173,6 +172,10 @@ Status, all measured without a GPU:
   and model can be tried unchanged on an AMD GPU. `python compat\amd_validation.py --dir C:\maxine` runs
   the whole hardware test on Windows and writes a report scored against fixed criteria.
 * Instructions that cannot be translated correctly are rejected with an error naming the instruction.
+* The app can run NVIDIA's original models instead of its own where public ones exist (Settings, AI
+  processing): noise and room echo removal through NVIDIA's Audio Effects runtime, and the background
+  matte, background blur and video noise removal through its Video Effects runtime. The interface reports
+  which engine runs each effect.
 
 None of it has been run on real hardware yet.
 
