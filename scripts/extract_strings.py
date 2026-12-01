@@ -79,7 +79,7 @@ def runtime_strings() -> set[str]:
     for t in ("Camera effects", "Microphone effects", "Speaker effects", "On", "Off", "default", "skipped"):
         tr(t)
     e = Engine(StateStore(ROOT / "build" / "i18n_state.json", autosave=False), enable_audio=False, enable_video=False)
-    e.state.update_settings(show_walkthrough=False, gateway_enabled=False)
+    e.state.update_settings(show_walkthrough=False, gateway_enabled=False, setup_completed=True)
     w = MainWindow(e, start_minimized=True)
     for i in range(3):
         w.go(i)
@@ -90,6 +90,17 @@ def runtime_strings() -> set[str]:
         d._go(1)
     ModelsDialog(c)
     SpeakerTestDialog(e, c).close()
+    import os as _os
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    for vendor in ("amd", "nvidia", "none"):          # every variant of the setup's pages
+        _os.environ["OPENBROADCAST_GPU_VENDOR"] = vendor
+        sw = SetupWizard(e, c)
+        sw.mode_group.buttons()[2].setChecked(True)    # open models: the check page without a worker
+        for _ in range(3):
+            sw._go(1)
+        sw._poll_check()
+        sw.reject()
+    _os.environ.pop("OPENBROADCAST_GPU_VENDOR", None)
     w.hotkeys.stop()
     return i18n.recorded()
 

@@ -318,10 +318,11 @@ class WalkthroughDialog(QDialog):
         self.stack = QStackedWidget()
         win = sys.platform == "win32"
         pages = [
-            ("Welcome", tr("{app} upgrades your camera, microphone and speakers with AI effects — noise "
-                           "removal, room echo removal, studio voice, virtual backgrounds, eye contact, auto frame, "
-                           "virtual key light and more. Effects run on your AMD Radeon GPU through DirectML "
-                           "(Windows) or ROCm (Linux), and fall back to the CPU anywhere else.", app=APP_NAME)),
+            ("Welcome", tr("{app} brings NVIDIA Broadcast's effects to your camera, microphone and speakers: "
+                           "noise and echo removal, virtual backgrounds, eye contact, auto frame and more. It runs "
+                           "NVIDIA's own effect models (on AMD Radeon GPUs through its built-in compatibility "
+                           "layer, experimental), or open models, as chosen in the setup. Each effect shows which "
+                           "engine runs it.", app=APP_NAME)),
             ("1. Pick your devices", "Open the Camera, Microphone and Speakers tabs on the Live page and choose "
                                      "your real devices. Turn on the effects you like and adjust their strength."),
             ("2. Use it in your apps",

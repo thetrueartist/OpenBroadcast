@@ -74,7 +74,8 @@ jobs:
         shell: pwsh
         run: |
           $nvd = (python -c "import sys; sys.path.insert(0, 'vendor/nvidiatranslator/src'); from sasslift.toolchain import fetch_nvdisasm; print(fetch_nvdisasm())").Trim()
-          python vendor\nvidiatranslator\packaging\build_exe.py --out build\compat --work build\sasslift-work --smoke-nvdisasm "$nvd"
+          $pin = (Get-Content vendor\nvidiatranslator\PIN.json -Raw | ConvertFrom-Json).commit
+          python vendor\nvidiatranslator\packaging\build_exe.py --out build\compat --work build\sasslift-work --smoke-nvdisasm "$nvd" --commit $pin
           if (-not (Test-Path build\compat\sasslift\sasslift.exe)) { throw "no sasslift.exe" }
       - name: DirectML check
         run: python -c "import onnxruntime as o; print(o.__version__, o.get_available_providers())"

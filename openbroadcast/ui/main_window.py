@@ -106,6 +106,7 @@ class MainWindow(QMainWindow):
         self.settings.hotkeysChanged.connect(self._setup_hotkeys)
         self.settings.showWalkthrough.connect(lambda: WalkthroughDialog(engine, self.c, self).exec())
         self.settings.showModels.connect(lambda: ModelsDialog(self.c, self).exec())
+        self.settings.showSetup.connect(self._open_setup)
         self.bridge.event.connect(self._on_event)
 
         self._setup_tray()
@@ -118,8 +119,18 @@ class MainWindow(QMainWindow):
         self.gpu_label.setText(inference.describe_backend())
         if not start_minimized:
             self.show()
-            if engine.state.setting("show_walkthrough", True):
-                QTimer.singleShot(400, lambda: WalkthroughDialog(engine, self.c, self).exec())
+            QTimer.singleShot(400, self._first_run)
+
+    def _open_setup(self) -> None:
+        from .setup_wizard import SetupWizard
+        SetupWizard(self.engine, self.c, self).exec()
+
+    def _first_run(self) -> None:
+        """The setup first (it prepares NVIDIA's engine and asks for the mode), then the tour."""
+        if not self.engine.state.setting("setup_completed", False):
+            self._open_setup()
+        if self.engine.state.setting("show_walkthrough", True):
+            WalkthroughDialog(self.engine, self.c, self).exec()
 
     # ------------------------------------------------------------ navigation
     def go(self, i: int):

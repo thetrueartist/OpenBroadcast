@@ -35,7 +35,7 @@ def test_main_window_builds(app, engine, monkeypatch):
     monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
     from openbroadcast.ui.main_window import MainWindow
     e = engine
-    e.state.update_settings(show_walkthrough=False, gateway_enabled=False)
+    e.state.update_settings(show_walkthrough=False, gateway_enabled=False, setup_completed=True)
     w = MainWindow(e, start_minimized=True)
     w.live._tick()
     for i in range(3):
@@ -64,3 +64,35 @@ def test_dialogs_build(app, engine):
     for d in (walk, models):
         d.close()
         d.deleteLater()
+
+
+def test_setup_wizard_walks_through_and_saves_the_choice(app, engine, monkeypatch, tmp_path):
+    """The setup shows this computer, asks for the mode, and records it only when finished."""
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "amd")
+    monkeypatch.setenv("OPENBROADCAST_COMPAT_DIR", str(tmp_path / "compat"))
+    from openbroadcast.core import modes
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    assert w.report.path == "amd"
+    assert any("compatibility layer is missing" in p for p in w.report.problems)
+    w._go(1)
+    checked = w.mode_group.checkedButton().property("mode")
+    assert checked == modes.NVIDIA_PREFERRED                # the recommended, primary choice
+    w.mode_group.buttons()[2].setChecked(True)              # open models only
+    w._go(1)
+    assert w.stack.currentIndex() == 3                      # components skipped for open models
+    assert engine.state.setting("inference_mode") == modes.OPEN_ONLY
+    assert not engine.state.setting("setup_completed")
+    w._go(1)
+    assert engine.state.setting("setup_completed") is True
+
+
+def test_closing_the_setup_changes_nothing(app, engine):
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    before = engine.state.settings()
+    w = SetupWizard(engine, theme.palette("dark"))
+    w._go(1)
+    w.reject()
+    assert engine.state.settings() == before
