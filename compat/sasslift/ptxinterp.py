@@ -85,6 +85,16 @@ def _fmin(x: float, y: float) -> float:
     return x if x < y else y
 
 
+def _fdiv(a: float, b: float) -> float:
+    """IEEE 754 division. Python raises on a zero divisor; IEEE gives NaN for 0/0 and NaN/0, and
+    otherwise an infinity whose sign is the XOR of both signs, including the sign of -0."""
+    if b == 0.0:
+        if a == 0.0 or a != a:
+            return math.nan
+        return math.copysign(math.inf, a) * math.copysign(1.0, b)
+    return a / b
+
+
 def _fmax(x: float, y: float) -> float:
     if math.isnan(x):
         return y
@@ -824,7 +834,7 @@ class Interpreter:
             elif op in ("mad", "fma"):
                 v = fma(xs[0], xs[1], xs[2])
             elif op == "div":
-                v = xs[0] / xs[1] if xs[1] != 0 else math.copysign(math.inf, xs[0] or 1.0)
+                v = _fdiv(xs[0], xs[1])
             elif op == "min":
                 v = _fmin(xs[0], xs[1])
             elif op == "max":

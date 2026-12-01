@@ -111,6 +111,8 @@ class PtxBuilder:
     param_chunks: dict[int, str] = field(default_factory=dict)  # byte offset -> %pr name
     notes: list[str] = field(default_factory=list)
     shared_symbol: str | None = None  # name of the .shared array this kernel declares
+    #: Set when the kernel's division slow path is replaced by div.rn: FCHK then always selects it.
+    fchk_takes_slow_path: bool = False
     local_symbol: str | None = None   # name of the .local frame this kernel declares
     local_bytes: int = 0              # size of that frame, needed to model the stack pointer
     #: Cached (low, high) words of the shared generic-window base, see _shared_window_half.

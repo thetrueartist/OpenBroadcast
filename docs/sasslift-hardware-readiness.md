@@ -128,11 +128,9 @@ Roughly in order of how likely they are to cause failures:
 
 ## Known limitations
 
-* The correctly-rounded `div.rn.f32`, `sqrt.rn.f32` and `__frcp_rn` sequences are refused. ptxas
-  refines a `MUFU` estimate and then uses directed-rounding FFMAs to pick the last bit, which is only
-  correct for an estimate with NVIDIA's accuracy. `lift.py` detects this by tracking registers derived
-  from `MUFU` results. The fast Newton path alone lifts correctly.
-* `FCHK` is refused. Its exact predicate is undocumented.
+* ptxas's correctly-rounded `div.rn.f32`, `rcp.rn.f32` and `sqrt.rn.f32` constructs are replaced by
+  the exact PTX instructions (docs/compat-research.md, 5e). Other `MUFU` estimates refined with directed
+  rounding are refused, as are `FCHK` outside such a division and the flush-to-zero variants.
 * Tensor cores, texture and surface memory and `cp.async` are not implemented. Kernels using them are
   refused by name.
 * `HSETP2`, `F2IP`, `S2UR`, `WARPSYNC` and `YIELD` have handlers that no test reaches, because ptxas

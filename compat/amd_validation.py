@@ -161,6 +161,14 @@ def criteria(part_b: Path) -> list[tuple[str, str, str]]:
         rows.append((f"Genuine inference denoises ({tag})", verdict(st),
                      f"SI-SDR gain {detail.get('si_sdr_improvement_db', '?')} dB, pauses "
                      f"{detail.get('pause_floor_reduction_db', '?')} dB quieter (needs >=3 and >=6)"))
+    for effect in ("dereverb", "dereverb_denoiser"):
+        other = _load(probes / f"probe_nvafx_{effect}_cc86.json")
+        ran_o, sane_o = _step(other, "NvAFX_Run"), _step(other, "output sanity")
+        rt_o = _step(other, "real time")
+        res = ("not reached" if ran_o is None else
+               "pass" if ran_o["ok"] and sane_o and sane_o["ok"] else "FAIL")
+        rows.append((f"Other effect runs: {effect}_48k", res,
+                     f"inference over the file, output sanity; real time: {verdict(rt_o)}"))
     rt = _step(main, "real time")
     det = rt.get("detail", {}) if rt else {}
     rows.append(("Real-time performance", verdict(rt),

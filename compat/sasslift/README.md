@@ -216,14 +216,16 @@ NVIDIA's disassembler.
 
 ### Refused on purpose
 
-* The correctly-rounded float divide, square root and reciprocal sequence. ptxas builds `div.rn.f32`,
-  `sqrt.rn.f32` and `__frcp_rn` by refining a `MUFU` estimate and then using directed-rounding FFMAs to
-  pick the last mantissa bit. That is only correct for an estimate within NVIDIA's error bound, so on
-  another GPU it gives a wrong result, not just a differently rounded one. `lift.py` tracks registers
-  derived from `MUFU` and refuses when one reaches a directed-rounding instruction. The fast Newton path
-  on its own lifts correctly.
-* `FCHK`. Its predicate is undocumented; it has to cover zero, subnormal, infinite and NaN operands and
-  quotients that would overflow or underflow.
+* A `MUFU` estimate refined with directed rounding anywhere except ptxas's recognised slow paths. Such
+  a sequence is only correct for an estimate within NVIDIA's error bound, so on another GPU it gives a
+  wrong result, not just a differently rounded one. `lift.py` tracks registers derived from `MUFU`
+  along the control-flow graph and refuses when one reaches a directed-rounding instruction.
+* The recognised slow paths themselves are not translated instruction by instruction: ptxas's
+  correctly-rounded `div.rn.f32`, `rcp.rn.f32` and `sqrt.rn.f32` constructs are replaced by those PTX
+  instructions, which is exact because the correctly rounded result is unique. `FCHK` is lifted as
+  always set inside such a division and refused anywhere else, since its condition is undocumented.
+  Details and validation: [docs/compat-research.md](../../docs/compat-research.md), section 5e. The
+  flush-to-zero variants are not recognised yet.
 * `DSETP.MIN`/`DSETP.MAX`, used for double `min`/`max`. The obvious reading of the first predicate output
   did not reproduce NVIDIA's `min.f64` for infinities and NaN, which points at the second output, so it
   is refused.
@@ -236,9 +238,9 @@ NVIDIA's disassembler.
   hardware unit on NVIDIA, so results match there but not on AMD. Kernels containing `MUFU` are marked
   `device_specific` in the corpus, and their float outputs are compared with a tolerance. Integer outputs
   are still compared exactly, since integer division corrects its `MUFU.RCP` estimate exactly.
-* `sqrtf` refines `MUFU.RSQ` with ordinary FFMAs, so there is nothing to refuse, but on a GPU with a
-  different approximation the result can be a few ulp off. The differential test cannot detect this,
-  because the interpreter computes both `sqrt.rn.f32` and `rsqrt.approx.f32` exactly.
+* A `sqrtf` or reciprocal compiled with fast math has no slow path to recognise; it refines `MUFU`
+  with ordinary FFMAs and can be a few ulp off on another GPU. The differential test cannot detect
+  this, because the interpreter computes `.approx` operations exactly.
 * Cache, scope and coherence modifiers (`.CONSTANT`, `.STRONG`, `.SYS`, `.PRIVATE`) are dropped. They do
   not change what a single thread computes, but they affect visibility between threads, which the tests
   do not cover.

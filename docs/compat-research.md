@@ -45,6 +45,7 @@ not show that anything will run.
 | 5 | Lifting the denoiser engine's SASS-only kernels | section 5c: all 37 lift, assemble and compile to `gfx1201` code objects. Not executed |
 | 6 | Load-time translation inside ZLUDA | `compat/sasslift/translate_module.py` plus ZLUDA patch 0002 (`compat/zluda-patches/README.md`); tested here with the real translator, not yet inside ZLUDA on a GPU |
 | 7 | One command for the hardware test | `compat/amd_validation.py` (section 7); rehearsed here with `--simulate` |
+| 8 | Other audio effects | section 5d: dereverb and dereverb+denoiser fully translate and compile; superres partly |
 | 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
@@ -417,6 +418,64 @@ What this does and does not show. It shows that every instruction in the engine'
 has a translation whose semantics were established on this project's own kernels, and that ZLUDA
 compiles the result for the RX 9070 XT's ISA. It does not show that the kernels compute the right
 values on AMD: that needs the GPU run in section 7.
+
+### 5d. The other audio effects in the same runtime [M, V for compilation]
+
+The same method (NVIDIA's unchanged sample against the mock driver, then the translator over what
+NVIDIA's loader handed the driver, in memory, aggregate figures only) was applied to the other 48 kHz
+models in the Ampere 1.6.1.2 package. "Compiles" means every GPU module the engine loads, translated
+or PTX, compiles to a `gfx1201` code object with this project's patched `zoc`. Nothing has executed.
+
+| model | mock run | SASS-only kernels | translated | PTX modules | all GPU code compiles for gfx1201 |
+|---|---|---|---|---|---|
+| `denoiser_48k` | whole file processed | 37 | 37 | 13 | yes, 50 of 50 |
+| `dereverb_48k` | whole file processed | 38 | 38 | 10 | yes, 48 of 48 |
+| `dereverb_denoiser_48k` | whole file processed | 31 | 31 | 13 | yes, 44 of 44 |
+| `superres_16kto48k` | stopped with a page fault before the load finished | 17 modules | 6 | 17 | no: 23 of 34 |
+
+`dereverb_denoiser_48k` needed one more lifter feature: 17 of its kernels compute a sigmoid with an
+IEEE-exact reciprocal, which ptxas expands into a fast path and a slow-path routine refined from a
+`MUFU.RCP` estimate (next section). The superres gaps, none of which is a confirmed impossibility:
+
+- the page fault: the mock skips kernel launches, so a loader that reads back a GPU result during
+  initialisation sees garbage. Likely a property of the mock, not of the engine (untested);
+- 3 kernels use the flush-to-zero division routine. It has the same structure as the one now lifted,
+  but this project's interpreter does not model flush-to-zero yet, so it cannot be validated;
+- 6 kernels round a `MUFU`-derived value with `FMUL.RZ` in an inline sequence that is not a recognised
+  routine;
+- 2 SASS-only TensorRT GEMM modules use relocated symbol addresses (`32@lo(...)`) and register-indexed
+  constant-bank reads (`c[0x0][R87+0x2e8]`), which the lifter does not handle.
+
+### 5e. Correctly-rounded divide, reciprocal and square root [V]
+
+ptxas compiles `div.rn.f32`, `rcp.rn.f32` and `sqrt.rn.f32` into a fast path (a `MUFU` estimate and a
+Newton step), a range test (`FCHK` for division, an exponent check otherwise) and a call to a slow-path
+routine named for its meaning, such as `__cuda_sm20_rcp_rn_f32_slowpath`. The slow path refines a
+`MUFU` estimate and settles the last bit with directed-rounding `FFMA.RM`/`FFMA.RP`, which is tuned to
+NVIDIA's estimate. The lifter used to refuse these kernels.
+
+The result of each of these operations is unique (IEEE 754 defines exactly one correctly rounded
+value), so the lifter now replaces the construct with the PTX instruction that has that meaning:
+
+- the slow-path call becomes `div.rn.f32`, `rcp.rn.f32` or `sqrt.rn.f32`. Its input and result
+  registers are found by data flow (the routine's live-in registers, minus the return address; the
+  register the caller reads after the call), and a division's numerator and denominator are told apart
+  by tracing the operands of its `FCHK` through the copies made before the call;
+- `FCHK` is lifted as always set, so every division takes the now exact path. Its undocumented
+  condition no longer matters;
+- for the reciprocal and square root, the fast path also had to go. Measured here: with an estimate
+  other than NVIDIA's (even an exact one), its single Newton step returns 0.5 instead of 0.50000006 for
+  1/1.9999999. The lifter saves the input at the fast path's `MUFU` and at the call, and writes the
+  exact value into the join register where both paths meet.
+
+Any other shape is refused. The routines recognised are the non-flush-to-zero f32 ones.
+
+Validation: kernel `precise_math` (two divisions, a reciprocal and a square root) over 2,048 operand
+pairs covering every combination of signed zeros, infinities, NaN, subnormals, the smallest and largest
+normals and overflowing or underflowing quotients, plus random magnitudes across the whole range:
+bit-identical to NVIDIA's PTX for the same source and to NumPy. Swapping numerator and denominator in
+the lifter changes 1,949 of the 2,048 quotients; dropping the join overwrite brings back 28 wrong
+reciprocals. Writing this test also found an interpreter bug: 0/0 gave infinity instead of NaN.
 
 ### ZLUDA's parser on NVIDIA's real PTX (measured)
 

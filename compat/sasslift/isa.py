@@ -897,33 +897,30 @@ def _frnd(b: PtxBuilder, i: Instr) -> None:
 
 @handler("FCHK", "DCHK")
 def _fchk(b: PtxBuilder, i: Instr) -> None:
-    """Refused: the predicate that selects a division's slow path is not established.
+    """The test that sends a correctly-rounded division to its slow path.
 
-    ptxas expands a correctly-rounded divide, square root or reciprocal into three parts: a fast
-    Newton sequence, an FCHK test, and a conditional call to a slow-path subroutine. Translating
-    it needs two things this environment cannot supply.
+    ptxas expands `div.rn.f32` into a Newton sequence on a MUFU.RCP estimate, an FCHK, and a
+    call to `__cuda_sm3x_div_rn_noftz_f32_slowpath` when FCHK is set. FCHK's exact condition is
+    undocumented (it must catch zero, subnormal, infinite and NaN operands and quotients that
+    would over- or underflow). The lifter does not need it: the slow-path call is replaced by an
+    exact `div.rn.f32` (lift.recognise_exact_slowpaths), so FCHK is lifted as always set and
+    every division takes that path. The fast path's result is then simply unused.
 
-    First, FCHK's condition is undocumented. It must cover zero, subnormal, infinite and NaN
-    operands, and also normal operands whose quotient would over- or underflow, since
-    div.rn.f32 is required to be exactly rounded.
-
-    Second, forcing the slow path unconditionally, which would side-step the first problem
-    because that subroutine is a complete correctly-rounded division, does not reproduce here:
-    its results differ from NVIDIA's own by large margins, not by rounding. The subroutine
-    refines from MUFU.RCP and MUFU.RSQ, whose exact bit patterns are a property of the hardware's
-    approximation tables, so the sequence cannot be checked without the GPU.
-
-    What IS established: with the slow path skipped, the fast Newton sequence alone lifts
-    bit-identically to NVIDIA's div.rn.f32 for normal operands. So the gap is specifically the
-    special-case path, and the local-subroutine inlining that reaches it works.
-
-    Refusing is deliberate. Emitting this would mean shipping a translation whose numerics have
-    not been verified, which is worse than declining to translate it.
+    Anywhere else FCHK is refused, as is DCHK (the double-precision form).
     """
+    if i.op == "FCHK" and getattr(b, "fchk_takes_slow_path", False):
+        dst = next((o for o in i.operands if isinstance(o, Pred)), None)
+        if dst is None:
+            raise LiftError(f"FCHK form not modelled: {i}")
+        p = b.tmp_pred()
+        b.emit(f"setp.eq.u32 {p}, 1, 1;")
+        b.write_pred(dst, p)
+        b.notes.append("FCHK: always takes the division slow path, which is an exact div.rn.f32")
+        return
     raise LiftError(
-        f"{i.key}: the correctly-rounded float divide/sqrt/reciprocal expansion needs FCHK's "
-        "undocumented predicate and a bit-exact model of MUFU's approximation, neither of which "
-        "can be established without the GPU. The fast path alone is verified; see the docstring")
+        f"{i.key}: the condition that selects a division's slow path is undocumented, and this "
+        "kernel has no recognised slow-path routine to send every division to instead. "
+        "Not translated.")
 
 
 @handler("FSET", "DSET")

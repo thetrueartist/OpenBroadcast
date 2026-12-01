@@ -526,6 +526,58 @@ def _p2r_spill_model(x, n, m, nb=10):
     return out
 
 
+def _special_pairs(seed: int = 34):
+    """Every special value against every other, then random magnitudes across the whole range."""
+    f = np.float32
+    pool = np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 1.0, -1.0, 3.0, 0.1, -7.5,
+                     1.4e-45, -1.4e-45, 1e-40, 1.1754944e-38, -1.1754942e-38, 3.4028235e38,
+                     -3.4028235e38, 1e30, 1e-30, 2.0 ** 126, 2.0 ** -126, 2.0 ** 127, 2.0 ** -149,
+                     5e-39, 1.9999999, 0.33333334, 16777216.0, 1e38], dtype=np.float32)
+    x, y = np.meshgrid(pool, pool)
+    rng = np.random.default_rng(seed)
+    n = 2048
+    rx = (rng.uniform(-1, 1, n) * 2.0 ** rng.integers(-149, 128, n)).astype(f)
+    ry = (rng.uniform(-1, 1, n) * 2.0 ** rng.integers(-149, 128, n)).astype(f)
+    xs = np.concatenate([x.ravel(), rx])[:n]
+    ys = np.concatenate([y.ravel(), ry])[:n]
+    return xs.astype(f), ys.astype(f)
+
+
+_PM_X, _PM_Y = _special_pairs()
+
+
+spec(KernelSpec(
+    name="precise_math",
+    source=r"""
+extern "C" __global__ void precise_math(const float *x, const float *y, float *q, float *q2,
+                                        float *r, float *s, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a = x[i], b = y[i];
+    q[i] = a / b;
+    q2[i] = b / (a * 0.5f);
+    r[i] = 1.0f / b;
+    s[i] = sqrtf(a);
+}
+""",
+    params=[Buf("x", F32), Buf("y", F32), Buf("q", F32, out=True), Buf("q2", F32, out=True),
+            Buf("r", F32, out=True), Buf("s", F32, out=True), Scalar("n", I32, 2048)],
+    n=2048,
+    exercises=("FCHK", "MUFU"),
+    oracle=lambda b, s, n: _precise_math_model(b["x"], b["y"]),
+    seed=34,
+    extra={"inputs": {"x": _PM_X, "y": _PM_Y}},
+    notes="ptxas's correctly-rounded divide, reciprocal and sqrt: slow paths become div.rn etc.",
+))
+
+
+def _precise_math_model(x, y):
+    with np.errstate(all="ignore"):
+        x, y = x.astype(np.float32), y.astype(np.float32)
+        return {"q": x / y, "q2": y / (x * np.float32(0.5)), "r": np.float32(1.0) / y,
+                "s": np.sqrt(x)}
+
+
 spec(KernelSpec(
     name="half2_convert",
     source=r"""

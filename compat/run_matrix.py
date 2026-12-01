@@ -262,6 +262,16 @@ def main() -> int:
         add(f"zluda_nvafx_{tag}", Z + probe_cmd("nvafx", a, a.runtime, tag,
                                                 ["--model", model_amp, "--clean", clean, "--noise", noise_kind,
                                                  "--snr", str(snr)]), {"ZLUDA_CC": "8.6"}, tag, "nvafx")
+    # The other 48 kHz effects in the same runtime. Their engines' SASS-only kernels also translate
+    # (docs/compat-research.md, 5d); there is no clean reference for them, so this checks that
+    # NVIDIA's inference runs end to end, the output is sane audio, and it keeps up in real time.
+    for effect in ("dereverb", "dereverb_denoiser"):
+        model = Path(a.runtime) / "models" / f"{effect}_48k.trtpkg"
+        if model.exists():
+            add(f"zluda_nvafx_{effect}_cc86", Z + probe_cmd("nvafx", a, a.runtime, f"{effect}_cc86",
+                                                         ["--effect", effect, "--model", str(model),
+                                                          "--input", a.input]),
+                {"ZLUDA_CC": "8.6"}, f"{effect}_cc86", "nvafx")
     add("zluda_driver_only_nvafx_ampere_cc86",
         Z_DRIVER_ONLY + probe_cmd("nvafx", a, a.runtime, "driver_only_cc86", nv), {"ZLUDA_CC": "8.6"},
         "driver_only_cc86", "nvafx")

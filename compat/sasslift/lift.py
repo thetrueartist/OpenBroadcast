@@ -13,6 +13,7 @@ reason, never emitted partially translated.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isa  # noqa: E402
 import sassir  # noqa: E402
 from ptxbuild import LiftError, PtxBuilder  # noqa: E402
-from sassir import Kernel, Pred, Reg  # noqa: E402
+from sassir import RZ_NUM, Kernel, Pred, Reg  # noqa: E402
 from toolchain import ParamLayout, Toolchain, kernel_params, frame_size, shared_size  # noqa: E402
 
 PTX_VERSION = "8.5"
@@ -131,7 +132,312 @@ def _def_use(instr) -> tuple[int | None, list[int]]:
     return None, rs
 
 
-def hardware_dependent_refinement(kernel: Kernel) -> str:
+#: ptxas's slow-path routines for IEEE-exact float operations, recognised by name. Each returns
+#: one correctly rounded result, which is unique, so a call can be replaced by the PTX
+#: instruction with that meaning and the result is bit-exact on any GPU. The routines themselves
+#: refine a MUFU estimate with directed-rounding steps tuned to NVIDIA's hardware, which is why
+#: they are never translated instruction by instruction.
+EXACT_SLOWPATHS = [
+    (re.compile(r"__cuda_sm3x_div_rn_noftz_f32_slowpath$"), "div.rn.f32", 2),
+    (re.compile(r"__cuda_sm20_rcp_rn_f32_slowpath$"), "rcp.rn.f32", 1),
+    (re.compile(r"__cuda_sm20_sqrt_rn_f32_slowpath$"), "sqrt.rn.f32", 1),
+]
+
+
+@dataclass
+class ExactCall:
+    """A call to a recognised slow path, replaced by one exact PTX instruction."""
+    op: str
+    inputs: list[int]      # registers; for division, numerator then denominator
+    output: int
+    #: For reciprocal and sqrt: the fast path's MUFU, the label where both paths join, and the
+    #: register that holds the result there. The fast path refines NVIDIA's own MUFU estimate
+    #: and rounds wrongly from any other estimate (even an exact one), so the exact value is
+    #: written over its result at the join.
+    mufu: int | None = None
+    mufu_src: int | None = None   # the register the MUFU reads, which holds x at that point
+    join_label: str = ""
+    join_reg: int | None = None
+
+
+#: MUFU variant feeding each fast path
+_FAST_MUFU = {"rcp.rn.f32": "RCP", "sqrt.rn.f32": "RSQ"}
+
+
+def _fast_path_join(kernel: Kernel, call: int, ec: ExactCall, label: str) -> None:
+    """Find the join label and register after a reciprocal or sqrt slow-path call, and the fast
+    path's MUFU on the same input. Refuses any shape other than the one ptxas emits:
+    CALL; [copy Rj <- result;] BRA join, with the fast path's MUFU reading the same register."""
+    j = call + 1
+    ec.join_reg = ec.output
+    src = _copy_source(kernel.instrs[j]) if j < len(kernel.instrs) else None
+    if src == ec.output:
+        ec.join_reg = _reg_def_use(kernel.instrs[j])[0]
+        j += 1
+    bra = kernel.instrs[j] if j < len(kernel.instrs) else None
+    if bra is None or bra.op != "BRA" or (bra.pred is not None and not bra.pred.is_true):
+        raise LiftError(f"{label}: no branch to a join point after the call; this shape of "
+                        "fast/slow path is not recognised")
+    ec.join_label = next((o.name for o in bra.operands if isinstance(o, sassir.Label)), "")
+    if ec.join_label not in kernel.labels:
+        raise LiftError(f"{label}: join label {ec.join_label!r} not found")
+    want = _FAST_MUFU[ec.op]
+    # The fast block runs from just after that branch to the join label. Its estimate is a MUFU
+    # inside it, or one before it whose result it reads before overwriting (ptxas hoists the
+    # sqrt estimate above the range check).
+    block = range(j + 1, kernel.labels[ec.join_label])
+
+    def feeds_block(n: int) -> bool:
+        if n in block:
+            return True
+        dst = _reg_def_use(kernel.instrs[n])[0]
+        if any(_reg_def_use(kernel.instrs[m])[0] == dst for m in range(n + 1, block.start)):
+            return False
+        for m in block:
+            d, uses = _reg_def_use(kernel.instrs[m])
+            if dst in uses:
+                return True
+            if d == dst:
+                return False
+        return False
+
+    # The caller may copy the operand into the routine's input register just before the call
+    # (`IMAD.MOV R2, RZ, RZ, R8; ... CALL`) while the fast path reads the original, so the
+    # input's name is followed back through those copies.
+    names = {ec.inputs[0]}
+    for n in range(call - 1, max(call - 8, -1), -1):
+        src = _copy_source(kernel.instrs[n])
+        if src is not None and _reg_def_use(kernel.instrs[n])[0] in names:
+            names.add(src)
+    cands = [n for n in range(max(0, call - 48), block.stop) if kernel.instrs[n].op == "MUFU"
+             and kernel.instrs[n].mod(want)
+             and [o.num for o in kernel.instrs[n].operands[1:] if isinstance(o, Reg)][:1]
+             and [o.num for o in kernel.instrs[n].operands[1:] if isinstance(o, Reg)][0] in names
+             and feeds_block(n)]
+    if len(cands) != 1:
+        raise LiftError(f"{label}: expected one MUFU.{want} on R{ec.inputs[0]} feeding the fast "
+                        f"path, found {len(cands)}")
+    ec.mufu = cands[0]
+    ec.mufu_src = [o.num for o in kernel.instrs[ec.mufu].operands[1:] if isinstance(o, Reg)][0]
+
+
+#: Instructions whose outputs are predicates only: every register operand is a source.
+_PRED_ONLY_DST = {"ISETP", "FSETP", "DSETP", "HSETP2", "PSETP", "PLOP3", "FCHK", "DCHK", "R2P",
+                  "BRA", "EXIT", "RET", "BSSY", "BSYNC", "STG", "STS", "ST", "STL", "RED", "BAR"}
+
+
+def _reg_def_use(instr) -> tuple[int | None, list[int]]:
+    """Exact register definition and uses, for the slow-path interface analysis.
+
+    `_def_use` is deliberately loose (it serves the conservative taint check); here a compare
+    that reads a register must not be mistaken for one that writes it.
+    """
+    if instr.op in _PRED_ONLY_DST:
+        return None, [o.num for o in instr.operands if isinstance(o, Reg) and o.num != RZ_NUM]
+    dst, srcs = _def_use(instr)
+    return dst, [r for r in srcs if r != RZ_NUM]
+
+
+def _routine_inputs(kernel: Kernel, lo: int, hi: int) -> list[int]:
+    """Registers a routine reads before writing, minus its return address.
+
+    The return address arrives in a register and reaches RET directly or through moves; those
+    registers are the calling convention, not data.
+    """
+    written: set[int] = set()
+    live_in: list[int] = []
+    ret_regs: set[int] = set()
+    for instr in kernel.instrs[lo:hi]:
+        if instr.op == "RET":
+            ret_regs.update(o.num for o in instr.operands if isinstance(o, Reg))
+            continue
+        dst, srcs = _reg_def_use(instr)
+        for r in srcs:
+            if r not in written and r not in live_in:
+                live_in.append(r)
+        if dst is not None:
+            written.add(dst)
+    changed = True
+    while changed:
+        changed = False
+        for instr in kernel.instrs[lo:hi]:
+            dst = _reg_def_use(instr)[0]
+            src = _copy_source(instr)
+            if dst in ret_regs and src is not None and src not in ret_regs:
+                ret_regs.add(src)
+                changed = True
+    return [r for r in live_in if r not in ret_regs]
+
+
+def _reads_after(kernel: Kernel, start: int, candidates: set[int], limit: int = 96) -> list[int]:
+    """Registers in `candidates` that the code after `start` reads before overwriting them,
+    following unconditional branches. Used to find which register a slow path returns in."""
+    idx, steps, written, reads = start, 0, set(), []
+    while idx < len(kernel.instrs) and steps < limit:
+        instr = kernel.instrs[idx]
+        steps += 1
+        if instr.op == "CALL":
+            break               # the next call defines its own result registers
+        dst, srcs = _reg_def_use(instr)
+        for r in srcs:
+            if r in candidates and r not in written and r not in reads:
+                reads.append(r)
+        if dst is not None:
+            written.add(dst)
+        if instr.op in ("EXIT", "RET"):
+            break
+        if instr.op == "BRA" and (instr.pred is None or instr.pred.is_true):
+            target = next((o.name for o in instr.operands if isinstance(o, sassir.Label)), None)
+            if target is None or target not in kernel.labels:
+                break
+            idx = kernel.labels[target]
+            continue
+        idx += 1
+    return reads
+
+
+def _copy_source(instr) -> int | None:
+    """The register a plain register copy reads (MOV Rd, Rs or IMAD.MOV Rd, RZ, RZ, Rs)."""
+    if instr.pred is not None and not instr.pred.is_true:
+        return None
+    if instr.op == "MOV" or (instr.op == "IMAD" and instr.mod("MOV")):
+        srcs = _reg_def_use(instr)[1]
+        consts = [o for o in instr.operands[1:] if not isinstance(o, Reg)]
+        if len(srcs) == 1 and not consts:
+            return srcs[0]
+    return None
+
+
+def _division_operands(kernel: Kernel, call: int, inputs: list[int], label: str) -> list[int]:
+    """Order a division slow path's two input registers as [numerator, denominator].
+
+    FCHK checks (numerator, denominator) and guards every division ptxas expands this way. The
+    caller then copies the operands into the routine's input registers, in any order, so each
+    register's value is traced from the FCHK through those copies to the call.
+    """
+    fchk_at = next((j for j in range(call - 1, max(call - 64, -1), -1)
+                    if kernel.instrs[j].op == "FCHK"), None)
+    if fchk_at is None:
+        raise LiftError(f"{label}: no FCHK before the call, so numerator and denominator cannot "
+                        "be told apart")
+    regs = [o.num for o in kernel.instrs[fchk_at].operands if isinstance(o, Reg)]
+    if len(regs) != 2:
+        raise LiftError(f"FCHK form not modelled: {kernel.instrs[fchk_at]}")
+    holds = {regs[0]: "num", regs[1]: "den"}
+    for instr in kernel.instrs[fchk_at + 1:call]:
+        if instr.op == "BRA":
+            continue
+        dst = _reg_def_use(instr)[0]
+        if dst is None:
+            continue
+        src = _copy_source(instr)
+        holds[dst] = holds.get(src) if src is not None else None
+    role = {r: holds.get(r) for r in inputs}
+    num = [r for r, v in role.items() if v == "num"]
+    den = [r for r, v in role.items() if v == "den"]
+    if len(num) != 1 or len(den) != 1:
+        raise LiftError(f"{label}: cannot trace the FCHK operands {regs} to the routine's inputs "
+                        f"{inputs}, so numerator and denominator cannot be told apart")
+    return [num[0], den[0]]
+
+
+def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set[int]]:
+    """Calls to recognised slow paths: {call index: ExactCall}, and the routines' instruction
+    indices. Raises LiftError when a recognised routine's interface cannot be pinned down."""
+    calls: dict[int, ExactCall] = {}
+    starts = sorted({kernel.labels[o.name] for i in kernel.instrs if i.op == "CALL"
+                     for o in i.operands if isinstance(o, sassir.Label) and o.name in kernel.labels})
+    body: set[int] = set()
+    for idx, instr in enumerate(kernel.instrs):
+        if instr.op != "CALL":
+            continue
+        label = next((o.name for o in instr.operands if isinstance(o, sassir.Label)), None)
+        spec = next(((op, n) for rx, op, n in EXACT_SLOWPATHS if label and rx.search(label)), None)
+        if spec is None:
+            continue
+        op, n_inputs = spec
+        lo = kernel.labels[label]
+        later = [x for x in starts if x > lo]
+        hi = later[0] if later else len(kernel.instrs)
+        inputs = _routine_inputs(kernel, lo, hi)
+        if len(inputs) != n_inputs:
+            raise LiftError(f"{label}: expected {n_inputs} input register(s), found {inputs}")
+        written = {d for d in (_reg_def_use(i)[0] for i in kernel.instrs[lo:hi])
+                   if d is not None and d != RZ_NUM}
+        outs = _reads_after(kernel, idx + 1, written)
+        if len(outs) != 1:
+            raise LiftError(f"{label}: cannot tell which register returns the result "
+                            f"(the caller reads {outs} after the call)")
+        if op.startswith("div"):
+            inputs = _division_operands(kernel, idx, inputs, label)
+        ec = ExactCall(op, inputs, outs[0])
+        if op in _FAST_MUFU:
+            _fast_path_join(kernel, idx, ec, label)
+            body.add(ec.mufu)      # its estimate no longer reaches any result
+        calls[idx] = ec
+        body.update(range(lo, hi))
+    return calls, body
+
+
+def _taint_regs(op) -> list[int]:
+    """Register numbers an operand covers, including the upper halves of 64- and 128-bit pairs."""
+    if not isinstance(op, Reg) or op.num == RZ_NUM:
+        return []
+    return list(range(op.num, op.num + max(1, op.size // 32)))
+
+
+def _flow_taint_hit(kernel: Kernel, exclude: set[int]):
+    """Flow-sensitive version of the MUFU taint check, over the control-flow graph.
+
+    A register is tainted at a point if a MUFU result can reach it there; writing it from
+    untainted values clears the taint, and paths merge by union. This follows program order,
+    so a register that is reused after an unrelated directed-rounding instruction (expf's
+    round-to-integer step, `FFMA.RM`) no longer looks MUFU-derived. Returns the first
+    directed-rounding instruction that reads a tainted register, or None.
+    """
+    n = len(kernel.instrs)
+    succ: list[list[int]] = []
+    for i, ins in enumerate(kernel.instrs):
+        out = []
+        cond = ins.pred is not None and not ins.pred.is_true
+        if ins.op == "BRA":
+            tgt = next((o.name for o in ins.operands if isinstance(o, sassir.Label)), None)
+            if tgt in kernel.labels:
+                out.append(kernel.labels[tgt])
+            if cond and i + 1 < n:
+                out.append(i + 1)
+        elif ins.op in ("EXIT", "RET"):
+            if cond and i + 1 < n:
+                out.append(i + 1)
+        elif i + 1 < n:
+            out.append(i + 1)
+        succ.append(out)
+    state: list[set[int] | None] = [None] * n
+    state[0] = set()
+    work = [0]
+    while work:
+        i = work.pop()
+        tainted = set(state[i])
+        ins = kernel.instrs[i]
+        if i not in exclude:
+            dst_op = next((o for o in ins.operands if isinstance(o, Reg)), None) \
+                if _reg_def_use(ins)[0] is not None else None
+            dsts = _taint_regs(dst_op) if dst_op is not None else []
+            srcs = [r for o in ins.operands[1 if dsts else 0:] for r in _taint_regs(o)]
+            if ins.op in _DIRECTED_FP and ins.mod(*_DIRECTED_MODS) and tainted & set(srcs):
+                return ins
+            if ins.op == "MUFU" or tainted & set(srcs):
+                tainted |= set(dsts)
+            elif dsts and (ins.pred is None or ins.pred.is_true):
+                tainted -= set(dsts)
+        for j in succ[i]:
+            if state[j] is None or not tainted <= state[j]:
+                state[j] = tainted | (state[j] or set())
+                work.append(j)
+    return None
+
+
+def hardware_dependent_refinement(kernel: Kernel, exclude: set[int] = frozenset()) -> str:
     """Find a correctly-rounded sequence built on a MUFU estimate, which cannot be lifted.
 
     MUFU maps to PTX `.approx` instructions, which are approximate by definition, so lifting
@@ -147,10 +453,25 @@ def hardware_dependent_refinement(kernel: Kernel) -> str:
     Returns the reason as text, or "" if the kernel has no such sequence.
     """
 
+    calls_elsewhere = any(
+        ins.op == "CALL" and i not in exclude for i, ins in enumerate(kernel.instrs)
+        if not any(rx.search(next((o.name for o in ins.operands if isinstance(o, sassir.Label)),
+                                  "")) for rx, _, _ in EXACT_SLOWPATHS))
+    if not calls_elsewhere:
+        hit = _flow_taint_hit(kernel, exclude)
+        if hit is None:
+            return ""
+        return (f"{hit.key} at 0x{hit.addr:x} rounds a value derived from MUFU with a "
+                "directed rounding mode: this is ptxas's correctly-rounded divide, sqrt or "
+                "reciprocal sequence, whose result depends on the GPU's exact MUFU "
+                "approximation. Not translated.")
+    # Calls into routines that are inlined: keep the simpler flow-insensitive check, which
+    # can over-report but not under-report.
+    instrs = [ins for i, ins in enumerate(kernel.instrs) if i not in exclude]
     tainted: set[int] = set()
-    for _ in range(len(kernel.instrs) + 1):
+    for _ in range(len(instrs) + 1):
         before = len(tainted)
-        for instr in kernel.instrs:
+        for instr in instrs:
             dst, srcs = _def_use(instr)
             if dst is None:
                 continue
@@ -163,7 +484,7 @@ def hardware_dependent_refinement(kernel: Kernel) -> str:
             break
     if not tainted:
         return ""
-    for instr in kernel.instrs:
+    for instr in instrs:
         if instr.op not in _DIRECTED_FP or not instr.mod(*_DIRECTED_MODS):
             continue
         if any(r in tainted for r in _def_use(instr)[1]):
@@ -174,7 +495,7 @@ def hardware_dependent_refinement(kernel: Kernel) -> str:
     return ""
 
 
-def hardware_sensitive_ops(kernel: Kernel) -> list[str]:
+def hardware_sensitive_ops(kernel: Kernel, exclude: set[int] = frozenset()) -> list[str]:
     """The MUFU forms in a kernel. Their results depend on the GPU.
 
     For example `sqrtf` compiles to MUFU.RSQ plus an ordinary FFMA refinement, so there is
@@ -186,17 +507,25 @@ def hardware_sensitive_ops(kernel: Kernel) -> list[str]:
     float outputs with a tolerance. Integer outputs are still compared exactly: integer division
     also uses MUFU.RCP but corrects the quotient exactly.
     """
-    return sorted({i.key for i in kernel.instrs if i.op == "MUFU"})
+    return sorted({i.key for n, i in enumerate(kernel.instrs) if i.op == "MUFU" and n not in exclude})
 
 def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 shared_bytes: int = 0, local_bytes: int = 0) -> LiftResult:
     res = LiftResult(kernel.name, instruction_count=len(kernel.instrs))
-    reason = hardware_dependent_refinement(kernel)
+    try:
+        exact_calls, exact_body = recognise_exact_slowpaths(kernel)
+    except LiftError as e:
+        res.error = str(e)
+        return res
+    reason = hardware_dependent_refinement(kernel, exact_body)
     if reason:
         res.error = reason
         return res
-    res.device_specific = hardware_sensitive_ops(kernel)
+    res.device_specific = hardware_sensitive_ops(kernel, exact_body)
     b = PtxBuilder(kernel.name, layout)
+    # FCHK picks a division's slow path. With the slow path now an exact div.rn, always taking
+    # it is correct, which removes the need to know FCHK's undocumented condition.
+    b.fchk_takes_slow_path = any(c.op.startswith("div") for c in exact_calls.values())
     uses_shared = any(ins.op in ("LDS", "STS", "ATOMS", "LDSM") for ins in kernel.instrs)
     if uses_shared:
         # With no static size in the cubin, the only shared memory the kernel can reach is the
@@ -253,6 +582,16 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
         skip.update(range(lo, hi))
 
     instance = [0]
+    # reciprocal and sqrt constructs: input saved at the fast MUFU and at the call, exact value
+    # written at the join label
+    joins: dict[str, list[ExactCall]] = {}
+    save_at: dict[int, ExactCall] = {}
+    saved: dict[int, str] = {}
+    for ec in exact_calls.values():
+        if ec.mufu is not None:
+            joins.setdefault(ec.join_label, []).append(ec)
+            save_at[ec.mufu] = ec
+            saved[id(ec)] = b.tmp_b32()
 
     def emit_range(lo: int, hi: int, depth: int) -> None:
         if depth > 4:
@@ -261,6 +600,18 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
             instr = kernel.instrs[idx]
             for lbl in index_to_labels.get(idx, []):
                 b.label(lbl)
+                for ec in joins.get(lbl, []):
+                    t = b.tmp_f32()
+                    b.comment(f"exact {ec.op} at the join of its fast and slow paths")
+                    b.emit(f"mov.b32 {t}, {saved[id(ec)]};")
+                    r = b.tmp_f32()
+                    b.emit(f"{ec.op} {r}, {t};")
+                    b.write_b32(Reg(ec.join_reg), r)
+            if idx in save_at:
+                # x as the fast path's MUFU sees it, which may be in a different register from
+                # the one the slow-path call is given
+                ec = save_at[idx]
+                b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.mufu_src))};")
             if instr.op == "NOP":
                 continue
             if instr.op == "CALL":
@@ -270,6 +621,18 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     raise LiftError(f"CALL without a target label: {instr}")
                 if instr.pred is not None and not instr.pred.is_true:
                     raise LiftError(f"predicated CALL is not implemented: {instr}")
+                if idx in exact_calls:
+                    ec = exact_calls[idx]
+                    if ec.mufu is not None:
+                        b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.inputs[0]))};")
+                    vals = [b.read_f32(Reg(r)) for r in ec.inputs]
+                    t = b.tmp_f32()
+                    b.comment(f"{target} replaced by its exact meaning")
+                    b.emit(f"{ec.op} {t}, {', '.join(vals)};")
+                    b.write_b32(Reg(ec.output), t)
+                    b.notes.append(f"{ec.op}: ptxas slow path replaced by the exact PTX instruction")
+                    res.translated += 1
+                    continue
                 instance[0] += 1
                 sub_lo, sub_hi = subroutine_range(kernel.labels[target])
                 saved_prefix, saved_return = b.label_prefix, b.return_label
