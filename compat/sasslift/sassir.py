@@ -93,9 +93,10 @@ class Const:
     size: int = 32
     neg: bool = False
     absolute: bool = False
+    sel: str = ""           # half-word swizzle of a packed-half operand, e.g. H0_H0
 
     def __str__(self) -> str:
-        s = f"c[{self.bank:#x}][{self.offset:#x}]"
+        s = f"c[{self.bank:#x}][{self.offset:#x}]" + (f".{self.sel}" if self.sel else "")
         if self.absolute:
             s = f"|{s}|"
         return ("-" if self.neg else "") + s
@@ -262,7 +263,8 @@ _CONSTIDX = re.compile(r"^c\[(0x[0-9a-f]+)\]\[(U?)R(\d+)(?:\+(-?0x[0-9a-f]+))?\]
 _RELOC = re.compile(r"^32@(lo|hi)\(\(\s*([^\s()+]+)(?:\s*\+\s*([.$\w]+)@srel)?\s*\)\)$")
 _SCOREBOARD = re.compile(r"^SB([0-5])$")
 _PRED = re.compile(r"^(!)?(UP\d|UPT|P\d|PT)$")
-_CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\](\|)?$")
+# nvdisasm writes a packed-half constant operand with a space and a swizzle: c[0x0] [0x170].H0_H0
+_CONST = re.compile(r"^(-)?(\|)?c\[(0x[0-9a-f]+)\] ?\[(-?0x[0-9a-f]+)\](?:\.(H0_H0|H1_H1|H0_H1|H1_H0))?(\|)?$")
 _HEXIMM = re.compile(r"^(-?)(0x[0-9a-f]+)$")
 _DECIMM = re.compile(r"^-?\d+$")
 _LABELREF = re.compile(r"^`\(([\w$.]+)\)$")
@@ -341,8 +343,8 @@ def parse_operand(tok: str) -> Operand:
         return Scoreboard(int(m.group(1)))
     m = _CONST.match(tok)
     if m:
-        neg, abs1, bank, off, abs2 = m.groups()
-        return Const(int(bank, 16), int(off, 16), 32, neg == "-", bool(abs1 and abs2))
+        neg, abs1, bank, off, sel, abs2 = m.groups()
+        return Const(int(bank, 16), int(off, 16), 32, neg == "-", bool(abs1 and abs2), sel or "")
     m = _HEXIMM.match(tok)
     if m:
         sign, hexv = m.groups()

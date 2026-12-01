@@ -211,6 +211,8 @@ class Program:
     #: .local variable -> size in bytes. PTX's local space is PER THREAD, so unlike a shared
     #: array each thread needs its own allocation; see Interpreter.run_thread.
     local: dict[str, int] = field(default_factory=dict)
+    #: module-scope .global/.const variables: name -> (initial bytes, alignment)
+    data: dict[str, tuple[bytes, int]] = field(default_factory=dict)
 
     def width_of(self, reg: str) -> int:
         if reg in self.widths:
@@ -227,6 +229,36 @@ _REGDECL = re.compile(r"\.reg\s+\.(\w+)\s+%([A-Za-z_$]+)<(\d+)>\s*$")
 _REGDECL_NAMED = re.compile(r"\.reg\s+\.(\w+)\s+([A-Za-z_$%][\w$%, ]*)$")
 _SHAREDDECL = re.compile(
     r"(?:\.extern\s+)?\.shared\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d*)\])?")
+_DATADECL = re.compile(r"^(?:\.visible\s+|\.weak\s+)?\.(global|const)\s+(?:\.align\s+(\d+)\s+)?"
+                       r"\.(\w+)\s+([\w$]+)(?:\[(\d*)\])?(?:\s*=\s*(.+))?$", re.S)
+
+
+def _data_bytes(ty: str, count: int, init: str | None) -> bytes:
+    """The initial contents of a module-scope variable: `= {1, 2, ...}`, `= value`, or zeros."""
+    width = TYPE_WIDTH.get(ty, 8) // 8
+    out = bytearray(width * count)
+    if init:
+        values = [v.strip() for v in init.strip().strip("{}").replace("\n", " ").split(",") if v.strip()]
+        for k, v in enumerate(values[:count]):
+            if ty.startswith("f"):
+                if v.startswith(("0f", "0F", "0d", "0D")):
+                    raw = int(v[2:], 16)
+                else:
+                    raw = int.from_bytes(struct.pack("<f" if width == 4 else "<d", float(v)), "little")
+            else:
+                raw = int(v, 0)
+            out[k * width:(k + 1) * width] = (raw & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
+    return bytes(out)
+
+
+def _alloc_data(prog: "Program", mem: "Memory") -> dict[str, int]:
+    base = {}
+    for name, (data, align) in prog.data.items():
+        base[name] = mem.alloc(max(len(data), 1), max(align, 1))
+        mem.write(base[name], data)
+    return base
+
+
 _LOCALDECL = re.compile(r"\.local\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
 TYPE_WIDTH = {"b8": 8, "s8": 8, "u8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 16,
               "b32": 32, "u32": 32, "s32": 32, "f32": 32, "b64": 64, "u64": 64, "s64": 64,
@@ -256,6 +288,18 @@ def parse_ptx(text: str, entry: str | None = None) -> Program:
             prog.shared[name] = (int(count) if count else 1) * (TYPE_WIDTH.get(ty, 32) // 8)
             if stmt.startswith(".extern"):
                 prog.extern_shared.add(name)
+    # Module-scope variables (__device__ / __constant__ data); their initialisers hold commas and
+    # may span lines, so statements are split on ";" only.
+    for stmt in re.sub(r"//.*", "", text).split(";"):
+        # a chunk can start with directives (.version, .target) on earlier lines
+        start = re.search(r"(?:^|\n)\s*((?:\.visible\s+|\.weak\s+)?\.(?:global|const)\s[^;]*)$", stmt)
+        if not start:
+            continue
+        dm = _DATADECL.match(" ".join(start.group(1).split()))
+        if dm:
+            space, align, ty, name, count, init = dm.groups()
+            n = int(count) if count else 1
+            prog.data[name] = (_data_bytes(ty, n, init), int(align) if align else TYPE_WIDTH.get(ty, 8) // 8)
     body = text[m.end():]
     depth = 1
     out = []
@@ -387,7 +431,8 @@ class Thread:
 class Interpreter:
     def __init__(self, prog: Program, mem: Memory, param_bytes: dict[str, bytes],
                  shared_base: dict[str, int] | None = None,
-                 param_base: dict[str, int] | None = None):
+                 param_base: dict[str, int] | None = None,
+                 global_base: dict[str, int] | None = None):
         self.p = prog
         self.mem = mem
         self.params = param_bytes
@@ -397,6 +442,7 @@ class Interpreter:
         #: nvcc does to index an array inside a by-value struct, so the parameters also live in
         #: memory.
         self.param_base = param_base if param_base is not None else place_params(mem, param_bytes)
+        self.global_base = global_base if global_base is not None else _alloc_data(prog, mem)
         #: Base address of each `.local` array for the thread currently running. PTX's local
         #: space is per thread, so unlike shared_base this is reallocated in run_thread.
         self.local_base: dict[str, int] = {}
@@ -438,6 +484,8 @@ class Interpreter:
             return self.shared_base[tok] & MASK[width]
         if tok in self.param_base:
             return self.param_base[tok] & MASK[width]
+        if tok in self.global_base:
+            return self.global_base[tok] & MASK[width]
         if tok in self.local_base:
             return self.local_base[tok] & MASK[width]
         if re.match(r"^[A-Za-z_$][\w$]*$", tok):
@@ -1262,11 +1310,14 @@ class Group:
     WARP = 32
 
     def __init__(self, prog: Program, mem: Memory, params: dict[str, bytes], width: int,
-                 shared_base: dict[str, int] | None = None):
+                 shared_base: dict[str, int] | None = None, global_base: dict[str, int] | None = None):
         self.p = prog
         self.width = width
         param_base = place_params(mem, params)
-        self.lanes = [Interpreter(prog, mem, params, shared_base, param_base) for _ in range(width)]
+        if global_base is None:
+            global_base = _alloc_data(prog, mem)
+        self.lanes = [Interpreter(prog, mem, params, shared_base, param_base, global_base)
+                      for _ in range(width)]
 
     def _warp_values(self, index: int) -> range:
         """The indices of the warp containing `index`."""
@@ -1601,11 +1652,12 @@ def run_kernel_warp(ptx: str, params: dict[str, bytes], mem: Memory,
     size = block[0] * block[1] * block[2]
     if size % Group.WARP:
         raise InterpError("lockstep mode needs a block size that is a multiple of 32")
+    global_base = _alloc_data(prog, mem)   # module variables: one copy for the whole grid
     for bz in range(grid[2]):
         for by in range(grid[1]):
             for bx in range(grid[0]):
                 shared_base = _alloc_shared(prog, mem, dynamic_shared)
-                group = Group(prog, mem, params, size, shared_base)
+                group = Group(prog, mem, params, size, shared_base, global_base)
                 flat = [(tx, ty, tz) for tz in range(block[2]) for ty in range(block[1])
                         for tx in range(block[0])]
                 group.run([Thread(t, (bx, by, bz), block, grid) for t in flat])
@@ -1628,11 +1680,12 @@ def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int,
     missing = [p.name for p in prog.params if p.name not in params]
     if missing:
         raise InterpError(f"no value supplied for parameter(s) {missing}")
+    global_base = _alloc_data(prog, mem)   # module variables: one copy for the whole grid
     for bz in range(grid[2]):
         for by in range(grid[1]):
             for bx in range(grid[0]):
                 shared_base = _alloc_shared(prog, mem, dynamic_shared)
-                interp = Interpreter(prog, mem, params, shared_base)
+                interp = Interpreter(prog, mem, params, shared_base, global_base=global_base)
                 for tz in range(block[2]):
                     for tyi in range(block[1]):
                         for tx in range(block[0]):

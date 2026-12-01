@@ -225,6 +225,8 @@ class PtxBuilder:
                 return f32_literal(op.value)
             return str(op.value & 0xFFFFFFFF if op.value >= 0 else op.value)
         if isinstance(op, Const):
+            if op.sel:
+                raise LiftError(f"half-word selector on a 32-bit read of {op}")
             base = self._read_const32(op)
             if op.neg:
                 t = self.tmp_b32()
@@ -265,8 +267,12 @@ class PtxBuilder:
     def _read_const32(self, op: Const) -> str:
         if op.bank == 2:
             return self._read_bank2(op.offset)
+        if op.bank == 3:
+            return self._read_bank3(op.offset)
+        if op.bank == 4:
+            return self._read_bank4(op.offset)
         if op.bank != 0:
-            raise LiftError(f"constant bank {op.bank:#x} (only banks 0 and 2 are modelled)")
+            raise LiftError(f"constant bank {op.bank:#x} (only banks 0, 2, 3 and 4 are modelled)")
         off = op.offset
         if off in BANK0_SPECIAL:
             t = self.tmp_b32()
@@ -293,6 +299,48 @@ class PtxBuilder:
                                 "within the parameter block")
             return chunk
         raise LiftError(f"constant bank read c[0x0][{off:#x}] outside the parameter block")
+
+    def _module(self):
+        module = getattr(self.layout, "module", None)
+        if module is None:
+            raise LiftError("the kernel reads module data, but the image's symbols were not given")
+        return module
+
+    def _read_bank3(self, off: int) -> str:
+        """c[0x3][off]: a __constant__ variable. It is read from the module's own .const variable
+        of the same name, not folded into an immediate, because the host may rewrite it
+        (cuModuleGetGlobal + a copy) after the module is loaded."""
+        d = self._module().bank3_symbol(off)
+        if d is None or off % 4 or off + 4 > d.offset + d.size:
+            raise LiftError(f"c[0x3][{off:#x}] is not inside a __constant__ variable of the module")
+        t = self.tmp_b32()
+        self.emit(f"ld.const.b32 {t}, [{d.name}+{off - d.offset}];")
+        return t
+
+    def _read_bank4(self, off: int) -> str:
+        """c[0x4][off]: half of a relocated 64-bit address of a __device__ variable."""
+        bank4 = self._module().bank4
+        if off in bank4:
+            half, (name, addend) = "lo", bank4[off]
+        elif off - 4 in bank4:
+            half, (name, addend) = "hi", bank4[off - 4]
+        else:
+            raise LiftError(f"c[0x4][{off:#x}] holds no address relocation this lifter models")
+        raw, addr = self.tmp_b64(), self.tmp_b64()
+        self.emit(f"mov.u64 {raw}, {name};")
+        self.emit(f"cvta.global.u64 {addr}, {raw};")
+        if addend:
+            t = self.tmp_b64()
+            self.emit(f"add.s64 {t}, {addr}, {addend};")
+            addr = t
+        out = self.tmp_b32()
+        if half == "lo":
+            self.emit(f"cvt.u32.u64 {out}, {addr};")
+        else:
+            t = self.tmp_b64()
+            self.emit(f"shr.u64 {t}, {addr}, 32;")
+            self.emit(f"cvt.u32.u64 {out}, {t};")
+        return out
 
     def _read_bank2(self, off: int) -> str:
         """c[0x2][off]: a constant ptxas placed in the kernel's own `.nv.constant2` section. It
@@ -355,7 +403,7 @@ class PtxBuilder:
             plain = Reg(plain.num, plain.size, False, False, plain.invert, "")
         elif isinstance(plain, Const):
             plain = Const(plain.bank, plain.offset, plain.size, False, False)
-        value = self.read_b32(plain)
+        value = self.read_b32(plain)   # the swizzle (op.sel) is applied below
         sel = getattr(op, "sel", "")
         if sel not in self.SWIZZLE_PRMT:
             raise LiftError(f"half-word selector .{sel} is not modelled")
@@ -578,6 +626,8 @@ class PtxBuilder:
         cannot be indexed by a register in every compiler; local memory can). Bank 0 below the
         parameters holds launch values the driver writes; an address outside the parameter block
         traps instead of reading unrelated local memory."""
+        if op.bank == 3:
+            return self._read_bank3_indexed(op, width, kind)
         if op.bank != 0:
             raise LiftError(f"indexed read of constant bank {op.bank:#x}")
         if self.indexed_block is None:
@@ -598,6 +648,26 @@ class PtxBuilder:
         out = self.tmp_b64() if width == 64 else self.tmp_b32()
         # a sub-word kind (u8, s8, u16, s16) is widened to the 32-bit register by the load
         self.emit(f"ld.local.{kind or 'b%d' % width} {out}, [{addr}];")
+        return out
+
+    def _read_bank3_indexed(self, op: ConstIdx, width: int, kind: str) -> str:
+        """LDC c[0x3][Rn+off]: an index into the __constant__ array that contains `off`. An
+        address outside that variable traps, as variables need not be laid out contiguously."""
+        d = self._module().bank3_symbol(op.offset)
+        if d is None:
+            raise LiftError(f"indexed constant read {op} does not start inside a __constant__ variable")
+        rel = self.tmp_b32()
+        index = self.read_b32(UReg(op.reg) if op.uniform else Reg(op.reg))
+        self.emit(f"add.s32 {rel}, {index}, {op.offset - d.offset};")
+        bad = self.tmp_pred()
+        self.emit(f"setp.gt.u32 {bad}, {rel}, {d.size - width // 8};")
+        self.emit(f"@{bad} trap;")
+        idx, base, addr = self.tmp_b64(), self.tmp_b64(), self.tmp_b64()
+        self.emit(f"cvt.u64.u32 {idx}, {rel};")
+        self.emit(f"mov.u64 {base}, {d.name};")
+        self.emit(f"add.s64 {addr}, {base}, {idx};")
+        out = self.tmp_b64() if width == 64 else self.tmp_b32()
+        self.emit(f"ld.const.{kind or 'b%d' % width} {out}, [{addr}];")
         return out
 
     def read_const_subword(self, op: Const, kind: str) -> str:
@@ -682,7 +752,7 @@ def _without_float_mods(op):
     if isinstance(op, Reg):
         return Reg(op.num, op.size, False, False, op.invert, op.sel)
     if isinstance(op, Const):
-        return Const(op.bank, op.offset, op.size, False, False)
+        return Const(op.bank, op.offset, op.size, False, False, op.sel)
     if isinstance(op, UReg):
         return UReg(op.num, op.size, False)
     return op

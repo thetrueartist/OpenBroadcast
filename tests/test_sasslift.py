@@ -2127,3 +2127,49 @@ def test_convergent_branch_is_taken_when_the_warp_is_converged():
     ptxinterp.run_kernel_warp(res.ptx, {"k_param_0": base.to_bytes(8, "little")}, mem,
                               (1, 1, 1), (32, 1, 1))
     assert [int.from_bytes(mem.read(base + 4 * t, 4), "little") for t in range(32)] == [7] * 32
+
+
+def _run_warp_sass(lines: list[str], lockstep: bool = True) -> list[int]:
+    """Lift a synthetic one-warp kernel that stores R5 per thread, and run it, in lockstep mode
+    unless the kernel diverges (which lockstep mode does not model)."""
+    text, n = '\t.section\t.text.k,"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=32"\n', 0
+    for line in lines:
+        if line.endswith(":"):
+            text += line + "\n"
+        else:
+            text += f"        /*{16 * n:04x}*/                   {line} ;\n"
+            n += 1
+    kernel = sassir.parse_sass(text)[0]
+    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=8,
+                                   params=[toolchain.Param(ordinal=0, offset=0, size=8)])
+    res = lift.lift_kernel(kernel, layout)
+    assert res.ok, res.error
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4 * 32)
+    runner = ptxinterp.run_kernel_warp if lockstep else ptxinterp.run_kernel
+    runner(res.ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1), (32, 1, 1))
+    return [int.from_bytes(mem.read(base + 4 * t, 4), "little") for t in range(32)]
+
+
+_STORE_R5 = [".L_x_9:", "MOV R2, c[0x0][0x160]", "MOV R3, c[0x0][0x164]",
+             "IMAD.WIDE.U32 R2, R0, 0x4, R2", "STG.E [R2.64], R5", "EXIT"]
+
+
+def test_divergent_branch_is_not_taken_when_the_warp_is_converged():
+    got = _run_warp_sass(["S2R R0, SR_TID.X", "MOV R5, 0x7", "BRA.DIV ~URZ, `(.L_x_9)",
+                          "MOV R5, 0x9"] + _STORE_R5)
+    assert got == [9] * 32
+
+
+def test_predicated_call_runs_only_where_the_predicate_holds():
+    # subroutines come last in a section, as ptxas lays them out
+    got = _run_warp_sass(["S2R R0, SR_TID.X", "MOV R5, 0x7", "LOP3.LUT P0, RZ, R0, 0x1, RZ, 0xc0, !PT",
+                          "@!P0 CALL.REL.NOINC `(.L_x_8)"] + _STORE_R5
+                         + [".L_x_8:", "IMAD R5, R5, 0x3, RZ", "RET.REL.NODEC R20 `(k)"], lockstep=False)
+    assert got == [21 if t % 2 == 0 else 7 for t in range(32)]
+
+
+def test_r2ur_copies_a_uniform_value():
+    got = _run_warp_sass(["S2R R0, SR_TID.X", "S2R R7, SR_CTAID.X", "IADD3 R7, R7, 0x29, RZ",
+                          "R2UR UR4, R7", "IMAD R5, R0, 0x2, RZ", "IADD3 R5, R5, UR4, RZ"] + _STORE_R5)
+    assert got == [2 * t + 41 for t in range(32)]

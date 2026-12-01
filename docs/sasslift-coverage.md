@@ -14,9 +14,9 @@ Of the 169 Ampere/Ada mnemonics in the reference list:
   vector opcode. ptxas decides when to use uniform registers and did not do so in any
   test kernel, even fully warp-uniform ones. Uniform operand decoding is covered by the
   uniform forms that did appear (`UFLO.U32`, `UIADD3`, `ULDC`, `UMOV`, `USHF.L.U32`, `USHF.R.S32.HI`).
-* 6 untested: a handler exists, but no test kernel produces the
+* 7 untested: a handler exists, but no test kernel produces the
   instruction. The table gives the reason for each.
-* 4 refused: the handler rejects the instruction on purpose and gives
+* 3 refused: the handler rejects the instruction on purpose and gives
   the reason.
 * 64 absent: no handler. A kernel containing one is rejected with the
   opcode named.
@@ -51,7 +51,7 @@ The `dec` column marks mnemonics found by source 2.
 | `FFMA` | validated | 14 | y | `.FTZ`, `.RM`, `.RP`, `.RZ`, `.SAT` |
 | `FFMA32I` | absent | -- |  |  |
 | `FMNMX` | validated | 5 | y | `.FTZ`, `.NAN` |
-| `FMUL` | validated | 13 | y | `.FTZ`, `.RM`, `.RP`, `.RZ`, `.SAT` |
+| `FMUL` | validated | 14 | y | `.FTZ`, `.RM`, `.RP`, `.RZ`, `.SAT` |
 | `FMUL32I` | absent | -- |  |  |
 | `FSEL` | validated | 1 | y |  |
 | `FSET` | validated | 2 | y | `.BF`, `.F32`, `.F64`, `.FTZ` |
@@ -59,11 +59,11 @@ The `dec` column marks mnemonics found by source 2.
 | `FSWZADD` | absent | -- | y | FP32 swizzle add; emitted only for quad-level graphics derivatives |
 | `HADD2` | validated | 8 | y | `.F32`, `.FTZ`, `.MRG_H1`, `.SAT` |
 | `HADD2_32I` | absent | -- |  |  |
-| `HFMA2` | validated | 3 | y | `.F32`, `.FTZ`, `.MRG_H1`, `.SAT` |
+| `HFMA2` | validated | 4 | y | `.F32`, `.FTZ`, `.MRG_H1`, `.SAT` |
 | `HFMA2_32I` | absent | -- |  |  |
 | `HMMA` | validated | 2 | y | `.16816`, `.BF16`, `.F16`, `.F32` |
 | `HMNMX2` | validated | 3 | y | `.FTZ`, `.NAN` |
-| `HMUL2` | validated | 4 | y | `.F32`, `.FTZ`, `.MRG_H1`, `.SAT` |
+| `HMUL2` | validated | 5 | y | `.F32`, `.FTZ`, `.MRG_H1`, `.SAT` |
 | `HMUL2_32I` | absent | -- |  |  |
 | `HSET2` | validated | 5 | y | `.BF`, `.FTZ` |
 | `HSETP2` | untested | -- | y | ptxas emits HSET2 instead for every half2 comparison tried, including the __hb*2 intrinsics and __hisnan2 |
@@ -79,24 +79,24 @@ The `dec` column marks mnemonics found by source 2.
 | `FLO` | validated | 3 | y | `.NZ`, `.S32`, `.SH`, `.U32` |
 | `IABS` | validated | 4 | y | `.S32`, `.U32` |
 | `IADD` | absent | -- |  |  |
-| `IADD3` | validated | 31 | y | `.X` |
+| `IADD3` | validated | 33 | y | `.X` |
 | `IADD32I` | absent | -- |  |  |
 | `IDP` | validated | 5 | y | `.2A`, `.4A`, `.HI`, `.LO`, `.S16`, `.S8`, `.U16`, `.U8` |
 | `IDP4A` | absent | -- |  | integer dot product, as IDP |
-| `IMAD` | validated | 180 | y |  |
+| `IMAD` | validated | 188 | y |  |
 | `IMMA` | validated | 1 | y | `.16832`, `.S8`, `.SAT` |
 | `IMNMX` | validated | 5 | y | `.S32`, `.U32` |
 | `IMUL` | absent | -- |  |  |
 | `IMUL32I` | absent | -- |  |  |
 | `ISCADD` | absent | -- |  |  |
 | `ISCADD32I` | absent | -- |  |  |
-| `ISETP` | validated | 99 | y | `.AND`, `.EX`, `.U32` |
+| `ISETP` | validated | 101 | y | `.AND`, `.EX`, `.U32` |
 | `LEA` | validated | 39 | y | `.HI`, `.SX32`, `.U32`, `.X` |
 | `LOP` | absent | -- |  |  |
-| `LOP3` | validated | 28 | y | `.LUT` |
+| `LOP3` | validated | 29 | y | `.LUT` |
 | `LOP32I` | absent | -- |  |  |
 | `POPC` | validated | 4 | y | `.S32`, `.U32` |
-| `SHF` | validated | 41 | y | `.CLAMP`, `.HI`, `.L`, `.LO`, `.R`, `.S32`, `.S64`, `.U32`, `.U64`, `.W`, `.WRAP` |
+| `SHF` | validated | 43 | y | `.CLAMP`, `.HI`, `.L`, `.LO`, `.R`, `.S32`, `.S64`, `.U32`, `.U64`, `.W`, `.WRAP` |
 | `SHL` | absent | -- |  |  |
 | `SHR` | absent | -- |  |  |
 | `VABSDIFF` | absent | -- | y |  |
@@ -112,7 +112,7 @@ The `dec` column marks mnemonics found by source 2.
 | `F2IP` | validated | 1 | y | `.CEIL`, `.F32`, `.FLOOR`, `.FTZ`, `.NTZ`, `.S8`, `.TRUNC`, `.U8` |
 | `FRND` | validated | 3 | y | `.F32`, `.F64`, `.FTZ` |
 | `I2F` | validated | 10 | y | `.F16`, `.F32`, `.RM`, `.RP`, `.RZ`, `.S16`, `.S32`, `.S8`, `.U16`, `.U32`, `.U8` |
-| `I2FP` | validated | 3 | y | `.F16`, `.F32`, `.RM`, `.RP`, `.RZ`, `.S16`, `.S32`, `.S8`, `.U16`, `.U32`, `.U8` |
+| `I2FP` | validated | 4 | y | `.F16`, `.F32`, `.RM`, `.RP`, `.RZ`, `.S16`, `.S32`, `.S8`, `.U16`, `.U32`, `.U8` |
 | `I2I` | absent | -- | y |  |
 | `I2IP` | validated | 1 | y | `.S32`, `.S8`, `.SAT`, `.U8` |
 
@@ -120,7 +120,7 @@ The `dec` column marks mnemonics found by source 2.
 
 | opcode | state | lifts | dec | modifiers accepted / why absent |
 | --- | --- | --- | --- | --- |
-| `MOV` | validated | 29 | y | `.32I` |
+| `MOV` | validated | 30 | y | `.32I` |
 | `MOV32I` | absent | -- |  |  |
 | `MOVM` | absent | -- | y | tensor-core matrix move, only emitted alongside the MMA instructions |
 | `PRMT` | validated | 7 | y |  |
@@ -149,8 +149,8 @@ The `dec` column marks mnemonics found by source 2.
 | `CCTLT` | absent | -- |  | cache control, as CCTL |
 | `ERRBAR` | validated | 1 | y |  |
 | `LD` | validated | 1 | y | `.U`, `.ZD` |
-| `LDC` | validated | 4 | y | `.32`, `.64`, `.S16`, `.S8`, `.U16`, `.U8` |
-| `LDG` | validated | 53 | y | `.U`, `.ZD` |
+| `LDC` | validated | 5 | y | `.32`, `.64`, `.S16`, `.S8`, `.U16`, `.U8` |
+| `LDG` | validated | 55 | y | `.U`, `.ZD` |
 | `LDGDEPBAR` | validated | 1 | y |  |
 | `LDGSTS` | validated | 4 |  | `.BYPASS`, `.CONSTANT`, `.E`, `.LTC128B`, `.LTC256B`, `.LTC64B`, `.ZFILL` |
 | `LDL` | validated | 4 | y | `.LU`, `.U`, `.ZD` |
@@ -161,7 +161,7 @@ The `dec` column marks mnemonics found by source 2.
 | `QSPC` | absent | -- | y | generic-pointer space query; not emitted by any kernel here |
 | `RED` | validated | 7 |  |  |
 | `ST` | validated | 1 |  | `.U` |
-| `STG` | validated | 48 |  | `.U` |
+| `STG` | validated | 50 |  | `.U` |
 | `STL` | validated | 3 |  | `.LU`, `.U`, `.ZD` |
 | `STS` | validated | 7 |  | `.U`, `.ZD` |
 
@@ -169,7 +169,7 @@ The `dec` column marks mnemonics found by source 2.
 
 | opcode | state | lifts | dec | modifiers accepted / why absent |
 | --- | --- | --- | --- | --- |
-| `R2UR` | refused | -- | y |  |
+| `R2UR` | untested | -- | y | TensorRT's generated pointwise kernels copy the stack pointer with it; ptxas 11.8, 12.6 and 12.9 used vector registers in every kernel tried. Checked by a synthetic-SASS test |
 | `REDUX` | validated | 5 | y | `.S32`, `.U32` |
 | `S2UR` | untested | -- | y | ptxas kept special registers in vector registers in every test kernel |
 | `UBMSK` | absent | -- |  |  |
@@ -180,7 +180,7 @@ The `dec` column marks mnemonics found by source 2.
 | `UIADD3` *(uniform alias)* | validated | 3 |  | `.X` |
 | `UIMAD` *(uniform alias)* | alias | -- |  |  |
 | `UISETP` *(uniform alias)* | alias | -- |  | `.AND`, `.EX`, `.U32` |
-| `ULDC` | validated | 51 | y | `.32`, `.64`, `.S16`, `.S8`, `.U16`, `.U8` |
+| `ULDC` | validated | 53 | y | `.32`, `.64`, `.S16`, `.S8`, `.U16`, `.U8` |
 | `ULEA` *(uniform alias)* | alias | -- |  | `.HI`, `.SX32`, `.U32`, `.X` |
 | `ULOP` | absent | -- |  |  |
 | `ULOP3` *(uniform alias)* | alias | -- |  | `.LUT` |
@@ -220,14 +220,14 @@ The `dec` column marks mnemonics found by source 2.
 | --- | --- | --- | --- | --- |
 | `BMOV` | absent | -- |  |  |
 | `BPT` | absent | -- |  | breakpoint/trap; emitted only by debug builds |
-| `BRA` | validated | 49 |  | `.CONV`, `.DIV`, `.U` |
+| `BRA` | validated | 51 |  | `.CONV`, `.DIV`, `.U` |
 | `BREAK` | absent | 1 |  |  |
 | `BRX` | refused | -- |  |  |
 | `BRXU` | absent | -- |  | indirect relative branch, as JMX |
 | `BSSY` | validated | 5 |  |  |
 | `BSYNC` | validated | 5 |  |  |
 | `CALL` | absent | 3 |  |  |
-| `EXIT` | validated | 49 |  |  |
+| `EXIT` | validated | 51 |  |  |
 | `JMP` | refused | -- |  |  |
 | `JMX` | refused | -- |  |  |
 | `JMXU` | absent | -- |  | indirect absolute jump, as JMX |
@@ -248,9 +248,9 @@ The `dec` column marks mnemonics found by source 2.
 | `DEPBAR` | validated | 1 |  |  |
 | `GETLMEMBASE` | absent | -- | y | local memory window base; paired with the local memory window, below |
 | `LEPC` | untested | -- | y | only TensorRT's cuDNN-style kernels use it, as LEPC Rn; CALL.REL.NOINC; ... RET.ABS.NODEC Rn 0x20, while ptxas returns from calls with RET.REL.NODEC. Checked by synthetic-SASS tests, which also check that any other return target is refused |
-| `NOP` | validated | 49 | y |  |
+| `NOP` | validated | 51 | y |  |
 | `PMTRIG` | absent | -- | y | performance monitor trigger; no numerical effect |
-| `S2R` | validated | 49 | y |  |
+| `S2R` | validated | 51 | y |  |
 | `SETCTAID` | absent | -- | y | graphics/driver-internal CTA id override; not reachable from CUDA C++ |
 | `SETLMEMBASE` | absent | -- |  | local memory window base, as GETLMEMBASE |
 | `VOTE` | validated | 1 | y |  |

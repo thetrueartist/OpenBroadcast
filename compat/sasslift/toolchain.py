@@ -257,6 +257,8 @@ class ParamLayout:
     #: whether the cubin relocates them, in which case their values are only known after linking
     bank2: bytes = b""
     bank2_relocated: bool = False
+    #: the module's __constant__/__device__ variables and bank-4 relocations (module_data)
+    module: "ModuleData | None" = None
 
     def sorted_params(self) -> list[Param]:
         return sorted(self.params, key=lambda p: p.ordinal)
@@ -297,6 +299,79 @@ def symbol_names(elf: bytes) -> dict[int, str]:
             continue
         end = strtab.index(b"\0", name_off)
         out[idx] = strtab[name_off:end].decode(errors="replace")
+    return out
+
+
+@dataclass
+class DataSymbol:
+    """A variable defined in the module: a __constant__ (bank 3) or __device__ global."""
+    name: str
+    section: str          # .nv.constant3, .nv.global.init or .nv.global
+    offset: int           # within that section (for bank 3, the c[0x3] offset)
+    size: int
+    align: int
+    data: bytes | None    # initial bytes; None for zero-initialised (.nv.global, NOBITS)
+
+
+@dataclass
+class ModuleData:
+    """Module-level data a kernel can reach: bank 3 (__constant__ variables) and the relocated
+    addresses in bank 4 (c[0x4][off] holds the address of a __device__ variable plus addend)."""
+    symbols: dict = field(default_factory=dict)       # name -> DataSymbol
+    bank4: dict = field(default_factory=dict)         # offset -> (symbol name, addend)
+    bank4_unsupported: list = field(default_factory=list)   # relocations of other kinds
+
+    def bank3_symbol(self, offset: int):
+        return next((d for d in self.symbols.values() if d.section == ".nv.constant3"
+                     and d.offset <= offset < d.offset + max(d.size, 1)), None)
+
+
+#: CUDA ELF relocation type of a 64-bit absolute address (what c[0x4] slots hold)
+R_CUDA_64 = 2
+
+
+def module_data(elf: bytes) -> ModuleData:
+    """__constant__ and __device__ variables, and the bank-4 address relocations, of a cubin."""
+    shoff = struct.unpack_from("<Q", elf, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x3A)
+
+    def sh(i):
+        return struct.unpack_from("<IIQQQQIIQQ", elf, shoff + i * shentsize)
+    stroff = sh(shstrndx)[4]
+    names, headers = [], []
+    for i in range(shnum):
+        h = sh(i)
+        names.append(elf[stroff + h[0]:elf.index(b"\0", stroff + h[0])].decode(errors="replace"))
+        headers.append(h)
+    secs = _sections(elf)
+    symtab, strtab = secs.get(".symtab", b""), secs.get(".strtab", b"")
+    out = ModuleData()
+    syms = []
+    for idx in range(len(symtab) // 24):
+        name_off, info, _other, shndx, value, size = struct.unpack_from("<IBBHQQ", symtab, idx * 24)
+        name = strtab[name_off:strtab.index(b"\0", name_off)].decode(errors="replace") if name_off else ""
+        syms.append((name, info & 0xF, shndx, value, size))
+        if (info & 0xF) != 1 or not (0 < shndx < shnum):      # STT_OBJECT in a real section
+            continue
+        sec = names[shndx]
+        if sec not in (".nv.constant3", ".nv.global.init", ".nv.global"):
+            continue
+        h = headers[shndx]
+        nobits = h[1] == 8
+        data = None if nobits else elf[h[4] + value:h[4] + value + size]
+        out.symbols[name] = DataSymbol(name, sec, value, size, max(int(h[8]), 1), data)
+    for rel_name, rela in ((".rel.nv.constant4", False), (".rela.nv.constant4", True)):
+        blob = secs.get(rel_name, b"")
+        step = 24 if rela else 16
+        for k in range(0, len(blob) - step + 1, step):
+            r_offset, r_info = struct.unpack_from("<QQ", blob, k)
+            addend = struct.unpack_from("<q", blob, k + 16)[0] if rela else 0
+            sym, rtype = r_info >> 32, r_info & 0xFFFFFFFF
+            name = syms[sym][0] if sym < len(syms) else ""
+            if rtype == R_CUDA_64 and name in out.symbols:
+                out.bank4[r_offset] = (name, addend)
+            else:
+                out.bank4_unsupported.append((r_offset, rtype, name))
     return out
 
 
@@ -407,6 +482,7 @@ def kernel_params(cubin: bytes) -> dict[str, ParamLayout]:
     """Parameter layout for every kernel in a cubin, from its own metadata."""
     out = {}
     sections = _sections(cubin)
+    shared_module = module_data(cubin) if cubin[:4] == b"\x7fELF" else None
     for name, blob in sections.items():
         if name.startswith(".nv.info.") and blob:
             kernel = name[len(".nv.info."):]
@@ -414,6 +490,7 @@ def kernel_params(cubin: bytes) -> dict[str, ParamLayout]:
             out[kernel].bank2 = sections.get(f".nv.constant2.{kernel}", b"")
             out[kernel].bank2_relocated = any(n in sections for n in (
                 f".rel.nv.constant2.{kernel}", f".rela.nv.constant2.{kernel}"))
+            out[kernel].module = shared_module
     return out
 
 

@@ -13,7 +13,14 @@ It runs, in order, and records everything under --dir:
      denoiser_48k model, loaded by NVIDIA's own loader, run through ZLUDA with load-time
      translation of the engine's SASS-only kernels; output quality against a clean reference and
      per-frame timing (compat/setup_amd_test.py and compat/run_matrix.py)
-  6. report.md, scored against the success criteria, and amd_validation.zip to send back
+  6. part C, NVIDIA's Video Effects 0.7.6 and AR 0.8.7 runtimes: every effect and feature
+     (segmentation, background blur, video denoising, super resolution, artifact reduction,
+     upscaling, face and body detection, landmarks, eye contact, body pose, expressions) run by
+     NVIDIA's own code through ZLUDA with load-time translation (compat/video_matrix.py). Pass
+     --input with a photo of yourself so the face features have a face to find, and
+     --video-reference with the result folder of `video_matrix.py --native` from an NVIDIA GPU
+     to compare outputs numerically
+  7. report.md, scored against the success criteria, and amd_validation.zip to send back
 
 NVIDIA's runtime installers are downloaded from NVIDIA's public Broadcast download page, or taken
 from --nvidia-files if you already have them. They are NVIDIA's files under NVIDIA's licence,
@@ -21,7 +28,7 @@ which limits use to NVIDIA GPUs; whether to run them on an AMD GPU is your decis
 them goes into the zip, apart from names, sizes and hashes in the logs.
 
 --simulate rehearses steps 1, 3 and 4 without a GPU (part A runs in this project's interpreter)
-and skips part B. A simulated run is never hardware evidence, and the report says so.
+and skips parts B and C. A simulated run is never hardware evidence, and the report says so.
 """
 from __future__ import annotations
 
@@ -200,6 +207,10 @@ def write_report(root: Path, record: dict) -> Path:
             lines.append(f"| {c} | {res} | {ev} |")
         lines += ["", "Correctness here is judged against a clean reference recording, since there is no "
                   "NVIDIA GPU to produce NVIDIA's own output for comparison. Details: part_b/summary.md."]
+    part_c = root / "part_c" / "video_report.md"
+    if part_c.exists():
+        lines += ["", "## Part C: NVIDIA's Video Effects and AR runtimes on AMD", "",
+                  part_c.read_text(encoding="utf-8").split("\n", 2)[-1]]
     path = root / "report.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -214,6 +225,11 @@ def main() -> int:
     ap.add_argument("--simulate", action="store_true", help="no GPU: rehearse steps 1, 3 and 4")
     ap.add_argument("--skip-part-a", action="store_true")
     ap.add_argument("--skip-part-b", action="store_true")
+    ap.add_argument("--skip-part-c", action="store_true")
+    ap.add_argument("--input", default="", help="part C: a photo with your face (PPM, PNG or JPEG)")
+    ap.add_argument("--video-reference", default="",
+                    help="part C: result folder of `video_matrix.py --native` from an NVIDIA GPU")
+    ap.add_argument("--harness-dir", default="", help="part C: prebuilt vfx_harness.exe / ar_harness.exe")
     a = ap.parse_args()
     root = Path(a.dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -284,6 +300,30 @@ def main() -> int:
             record["criteria"] = criteria(dest)
         record["steps"].append(("part B: NVIDIA's denoiser", "completed" if src.exists() else f"no results (exit {rc})"))
 
+    if not a.simulate and not a.skip_part_c:
+        print("6. part C: NVIDIA's Video Effects and AR runtimes through ZLUDA")
+        cmd = [sys.executable, HERE / "video_matrix.py", "--dir", root / "video", "--zluda", zluda,
+               "--sasslift-cache", root / "sasslift-cache"]
+        for flag, value in (("--input", a.input), ("--reference", a.video_reference),
+                            ("--harness-dir", a.harness_dir), ("--nvidia-files", a.nvidia_files)):
+            if value:
+                cmd += [flag, value]
+        rc = run(cmd, logs / "part_c.log")
+        res = root / "video" / "video_results.json"
+        if res.exists():
+            dest = root / "part_c"
+            dest.mkdir(exist_ok=True)
+            for f in ("video_results.json", "video_report.md", "sass_translator.jsonl"):
+                if (root / "video" / f).exists():
+                    shutil.copy2(root / "video" / f, dest / f)
+            if (root / "video" / "logs").exists():
+                shutil.copytree(root / "video" / "logs", dest / "logs", dirs_exist_ok=True)
+            runs = _load(res).get("runs", [])
+            record["part_c"] = {"completed": sum(1 for r in runs if r.get("ok")), "total": len(runs)}
+        record["steps"].append(("part C: NVIDIA's video and AR runtimes",
+                                f"{record['part_c']['completed']}/{record['part_c']['total']} configurations completed"
+                                if res.exists() else f"no results (exit {rc})"))
+
     record["finished"] = dt.datetime.now().isoformat(timespec="seconds")
     report = write_report(root, record)
     (root / "amd_validation.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
@@ -294,7 +334,7 @@ def main() -> int:
             rel = f.relative_to(root)
             if (f.is_file() and f.suffix.lower() in keep and f.stat().st_size < 50 << 20
                     and rel.parts[0] in ("report.md", "amd_validation.json", "translator_selftest.json",
-                                         "logs", "part_a", "part_b")):
+                                         "logs", "part_a", "part_b", "part_c")):
                 z.write(f, rel)
     print(f"\nreport: {report}\nsend back: {zpath}")
     return 0

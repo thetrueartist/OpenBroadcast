@@ -112,6 +112,20 @@ static int load_ppm(const char *path, unsigned char **px, unsigned *w, unsigned 
   return n == (size_t)(*w) * (*h) * 3;
 }
 
+static void save_bgr_ppm(const NvCVImage *im, const char *save, const char *name) {
+  if (!save || im->numComponents != 3) return;
+  char path[MAX_PATH];
+  snprintf(path, sizeof path, "%s_%s.ppm", save, name);
+  FILE *f = fopen(path, "wb");
+  if (!f) return;
+  fprintf(f, "P6\n%u %u\n255\n", im->width, im->height);
+  for (unsigned y = 0; y < im->height; ++y) {
+    const unsigned char *row = (const unsigned char *)im->pixels + (size_t)y * im->pitch;
+    for (unsigned x = 0; x < im->width; ++x) { fputc(row[3 * x + 2], f); fputc(row[3 * x + 1], f); fputc(row[3 * x], f); }
+  }
+  fclose(f);
+}
+
 static void image_stats(const NvCVImage *im, const char *name) {
   double sum = 0;
   long long n = 0;
@@ -128,11 +142,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: ar_harness <runtime dir> <feature> [options]\n");
     return 2;
   }
-  const char *rt = argv[1], *feature = argv[2], *input = NULL;
+  const char *rt = argv[1], *feature = argv[2], *input = NULL, *save = NULL;
   unsigned frames = 3, w = 640, h = 480;
   for (int i = 3; i + 1 < argc; i += 2) {
     if (!strcmp(argv[i], "--frames")) frames = (unsigned)atoi(argv[i + 1]);
     else if (!strcmp(argv[i], "--input")) input = argv[i + 1];
+    else if (!strcmp(argv[i], "--save")) save = argv[i + 1];
   }
   SetDllDirectoryA(rt);
   HMODULE cv = LoadLibraryA("NVCVImage.dll"), ar = LoadLibraryA("nvARPose.dll");
@@ -282,10 +297,35 @@ int main(int argc, char **argv) {
   if (count2) printf(", \"expressions\": %u, \"coefficient0\": %.4f", count2, coeffs[0]);
   if (!strcmp(feature, "GazeRedirection")) printf(", \"gaze\": [%.4f, %.4f]", gaze[0], gaze[1]);
   printf("}\n");
+  if (save) {
+    /* every output, for comparison with a run on NVIDIA hardware (compat/video_matrix.py) */
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s_outputs.json", save);
+    FILE *f = fopen(path, "w");
+    if (f) {
+      fprintf(f, "{\"feature\": \"%s\", \"boxes\": [", feature);
+      for (unsigned k = 0; k < bboxes.num_boxes; ++k)
+        fprintf(f, "%s[%.3f, %.3f, %.3f, %.3f]", k ? ", " : "", boxes[k].x, boxes[k].y, boxes[k].width, boxes[k].height);
+      fprintf(f, "], \"points\": [");
+      for (unsigned k = 0; k < count; ++k)
+        fprintf(f, "%s[%.3f, %.3f]", k ? ", " : "", points[k].x, points[k].y);
+      fprintf(f, "], \"confidence\": [");
+      for (unsigned k = 0; k < count; ++k) fprintf(f, "%s%.5f", k ? ", " : "", conf[k]);
+      fprintf(f, "], \"keypoints3d\": [");
+      for (unsigned k = 0; k < count && !strcmp(feature, "BodyPoseEstimation"); ++k)
+        fprintf(f, "%s[%.4f, %.4f, %.4f]", k ? ", " : "", points3d[k].x, points3d[k].y, points3d[k].z);
+      fprintf(f, "], \"expressions\": [");
+      for (unsigned k = 0; k < count2; ++k) fprintf(f, "%s%.5f", k ? ", " : "", coeffs[k]);
+      fprintf(f, "], \"gaze\": [%.5f, %.5f], \"head_translation\": [%.5f, %.5f, %.5f]}\n",
+              gaze[0], gaze[1], headT[0], headT[1], headT[2]);
+      fclose(f);
+    }
+  }
   if (dstGpu.pixels) {
     STEP("download output", F.transfer(&dstGpu, &dstCpu, 1.0f, stream, &tmp));
     image_stats(&srcCpu, "input");
     image_stats(&dstCpu, "output");
+    save_bgr_ppm(&dstCpu, save, "output");
   }
   is = 1;
 

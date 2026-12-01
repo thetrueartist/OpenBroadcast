@@ -35,7 +35,7 @@ sys.path.insert(0, str(HERE.parent))
 import lift  # noqa: E402
 import sassir  # noqa: E402
 from toolchain import (disassemble_with, fetch_nvdisasm, frame_size, kernel_params,  # noqa: E402
-                       shared_size, symbol_names)
+                       module_data, shared_size, symbol_names)
 
 EM_CUDA = 190
 SUPPORTED_SM = {86}
@@ -177,11 +177,25 @@ def _body(ptx: str) -> list[str]:
     return lines[i:]
 
 
-def join_modules(results: list[lift.LiftResult], arch: str = "sm_86") -> str:
+def join_modules(results: list[lift.LiftResult], arch: str = "sm_86", module=None) -> str:
+    """One module from lifted kernels. Module-scope declarations (data variables, extern shared
+    arrays) appear once, and every __constant__/__device__ variable of the image is declared even
+    if no translated kernel uses it, since the host may look it up by name."""
     out = ["// Translated from sm_86 SASS at load time by compat/sasslift.",
            f".version {lift.PTX_VERSION}", f".target {arch}", ".address_size 64", ""]
+    seen: set[str] = set()
+    for line in lift.module_data_decls(module):
+        seen.add(line)
+        out.append(line)
+    if seen:
+        out.append("")
     for r in results:
-        out += _body(r.ptx)
+        for line in _body(r.ptx):
+            if line.startswith((".visible .global", ".visible .const", ".extern .shared")):
+                if line in seen:
+                    continue
+                seen.add(line)
+            out.append(line)
         out.append("")
     return "\n".join(out)
 
@@ -284,7 +298,7 @@ def translate(image: bytes, nvdisasm: Path | None = None,
     elif not lifted:
         tr.status, tr.reason = "refused", "no kernel could be translated"
     else:
-        tr.ptx = join_modules(lifted, f"sm_{tr.sm}")
+        tr.ptx = join_modules(lifted, f"sm_{tr.sm}", module_data(elf))
         tr.status = "translated" if len(lifted) == len(tr.kernels) else "partial"
     tr.seconds = time.perf_counter() - t0
     return tr

@@ -145,6 +145,9 @@ WHY_UNTESTED: dict[str, str] = {
     "LEPC": "only TensorRT's cuDNN-style kernels use it, as LEPC Rn; CALL.REL.NOINC; ... "
             "RET.ABS.NODEC Rn 0x20, while ptxas returns from calls with RET.REL.NODEC. Checked "
             "by synthetic-SASS tests, which also check that any other return target is refused",
+    "R2UR": "TensorRT's generated pointwise kernels copy the stack pointer with it; ptxas 11.8, "
+            "12.6 and 12.9 used vector registers in every kernel tried. Checked by a "
+            "synthetic-SASS test",
     "R2P": "TensorRT's implicit-GEMM kernels restore parked predicates with it, but ptxas 11.8 "
            "and 12.6 restored them with ISETP in every kernel tried (register pressure, calls, "
            "14-20 live inline-PTX predicates). Checked by a synthetic-SASS round trip with "

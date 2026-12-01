@@ -1955,9 +1955,20 @@ def _exit(b: PtxBuilder, i: Instr) -> None:
 @handler("BRA")
 def _bra(b: PtxBuilder, i: Instr) -> None:
     _check_mods(i, {"U", "DIV", "CONV"})
-    if i.mod("DIV"):
-        raise LiftError(f"{i.key} (divergent branch form) is not modelled")
     targets = [o for o in i.operands if isinstance(o, Label)]
+    if i.mod("DIV"):
+        # BRA.DIV mask, target: taken when some thread in `mask` is inactive (the warp has
+        # diverged), the opposite test to BRA.CONV. ptxas guards warp-synchronous shuffles with it,
+        # branching to a slow path that synchronises first; both paths compute the same values.
+        masks = [o for o in i.operands if isinstance(o, (Reg, UReg, Imm))]
+        if len(targets) != 1 or len(masks) != 1 or (i.pred is not None and not i.pred.is_true):
+            raise LiftError(f"BRA.DIV form not modelled: {i}")
+        active = b.tmp_b32()
+        b.emit(f"activemask.b32 {active};")
+        p = b.tmp_pred()
+        b.emit(f"setp.ne.b32 {p}, {active}, {b.materialize(b.read_b32(masks[0]))};")
+        b.emit(f"@{p} bra {b.label_name(targets[0].name)};")
+        return
     if i.mod("CONV"):
         # BRA.CONV mask, target: taken when the threads in `mask` are all active, i.e. the warp
         # has converged. ptxas uses it as the fast path of __syncwarp() in relocatable code,
@@ -2068,11 +2079,24 @@ def _r2p(b: PtxBuilder, i: Instr) -> None:
             b.write_pred(Pred(k, False), p)
 
 
-@handler("P2UR", "R2UR")
+@handler("R2UR")
+def _r2ur(b: PtxBuilder, i: Instr) -> None:
+    """Copy a vector register into a uniform register. ptxas emits it only for values that are
+    the same in every thread of the warp (TensorRT's pointwise kernels move the stack pointer
+    this way). Uniform registers are lifted as per-thread registers, so for such a value a plain
+    copy gives every thread the same result."""
+    _check_mods(i, set())
+    ops = _drop_trailing_preds(i)
+    if len(ops) != 2 or not isinstance(ops[0], UReg) or not isinstance(ops[1], Reg):
+        raise LiftError(f"R2UR form not modelled: {i}")
+    b.write_b32(ops[0], b.read_b32(ops[1]))
+
+
+@handler("P2UR")
 def _predicate_file_move(b: PtxBuilder, i: Instr) -> None:
     raise LiftError(
-        f"{i.key}: moves into the uniform register file (from predicates or a vector register) "
-        "have not been seen in this project's kernels, so they are not validated or translated")
+        f"{i.key}: moving predicates into a uniform register has not been seen in this project's "
+        "kernels, so it is not validated or translated")
 
 
 @handler("JMP", "JMX", "BRX", "RTT", "CALL.ABS")

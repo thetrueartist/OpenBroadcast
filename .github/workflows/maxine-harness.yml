@@ -1,0 +1,36 @@
+name: Maxine harness
+# Builds compat/maxine_harness (vfx_harness.exe, ar_harness.exe) with MinGW-w64 for the hardware
+# test's part C (compat/video_matrix.py), which downloads maxine-harness-win64.zip from a release
+# when the test machine has no C compiler. NVIDIA's MIT-licensed SDK headers are fetched at pinned
+# commits during the build; no NVIDIA runtime or model is involved.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "compat/maxine_harness/**"
+      - ".github/workflows/maxine-harness.yml"
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Build
+        run: sh compat/maxine_harness/build.sh out
+      - name: Package
+        run: |
+          cd out
+          sha256sum vfx_harness.exe ar_harness.exe > SHA256SUMS
+          zip ../maxine-harness-win64.zip vfx_harness.exe ar_harness.exe SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maxine-harness-win64
+          path: maxine-harness-win64.zip
+      - name: Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: maxine-harness-win64.zip

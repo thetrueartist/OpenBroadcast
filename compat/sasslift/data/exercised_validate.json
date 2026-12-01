@@ -1370,6 +1370,87 @@
   "contraction_instruction_selection_detail": ""
  },
  {
+  "kernel": "half_param_broadcast",
+  "exercises": [
+   "HFMA2",
+   "HMUL2"
+  ],
+  "status": "ok",
+  "detail": "",
+  "sass_instructions": 24,
+  "opcodes": [
+   "BRA",
+   "EXIT",
+   "HFMA2",
+   "HMUL2",
+   "IMAD",
+   "IMAD.WIDE",
+   "ISETP.GE.AND",
+   "LDG.E",
+   "MOV",
+   "NOP",
+   "S2R",
+   "STG.E",
+   "ULDC.64"
+  ],
+  "notes": [],
+  "lifted_lines": 88,
+  "reassembles": true,
+  "instruction_selection_reproduced": false,
+  "instruction_selection_detail": "MOV: 2->3, PRMT: 0->2",
+  "equivalent_to_nvidia_ptx": true,
+  "matches_model": true,
+  "contraction_bit_identical_to_uncontracted": true,
+  "contraction_max_rel_error_vs_uncontracted": 0.0,
+  "contraction_instruction_selection_reproduced": false,
+  "contraction_instruction_selection_detail": "MOV: 2->3, PRMT: 0->2"
+ },
+ {
+  "kernel": "module_data",
+  "exercises": [
+   "c[0x3]",
+   "c[0x4]"
+  ],
+  "status": "ok",
+  "detail": "",
+  "sass_instructions": 48,
+  "opcodes": [
+   "BRA",
+   "EXIT",
+   "FMUL",
+   "I2FP.F32.S32",
+   "IADD3",
+   "IADD3.X",
+   "IMAD",
+   "IMAD.IADD",
+   "IMAD.MOV.U32",
+   "IMAD.SHL.U32",
+   "IMAD.WIDE",
+   "IMAD.X",
+   "ISETP.GE.AND",
+   "LDC",
+   "LDG.E",
+   "LOP3.LUT",
+   "NOP",
+   "S2R",
+   "SHF.L.U32",
+   "SHF.R.U32.HI",
+   "STG.E",
+   "ULDC.64"
+  ],
+  "notes": [],
+  "lifted_lines": 260,
+  "reassembles": true,
+  "instruction_selection_reproduced": false,
+  "instruction_selection_detail": "BPT.TRAP: 0->1, BRA: 1->2, IADD3: 3->7, IADD3.X: 2->1, IMAD.MOV.U32: 2->7, IMAD.SHL.U32: 1->2, IMAD.U32: 0->1, IMAD.X: 1->2",
+  "equivalent_to_nvidia_ptx": true,
+  "matches_model": true,
+  "contraction_bit_identical_to_uncontracted": true,
+  "contraction_max_rel_error_vs_uncontracted": 0.0,
+  "contraction_instruction_selection_reproduced": false,
+  "contraction_instruction_selection_detail": "BPT.TRAP: 0->1, BRA: 1->2, IADD3: 3->7, IADD3.X: 2->1, IMAD.MOV.U32: 2->7, IMAD.SHL.U32: 1->2, IMAD.U32: 0->1, IMAD.X: 1->2"
+ },
+ {
   "kernel": "dot_products",
   "exercises": [
    "IDP"

@@ -1196,6 +1196,72 @@ extern "C" __global__ void nan_minmax(const float *a, const float *b, float *out
 ))
 
 
+_HALF_PAIR = int(np.array([0.75, -1.5], dtype=np.float16).view(np.uint32)[0])
+
+
+def _half_param_model(x):
+    v = x.astype(np.float16).reshape(-1, 2).astype(np.float64)
+    lo, hi = np.float16(0.75), np.float16(-1.5)
+    prod = (v * float(hi)).astype(np.float16).astype(np.float64)      # __hmul2 rounds to f16
+    out = (v * float(lo) + prod).astype(np.float16)                    # __hfma2 rounds once
+    return {"out": out.reshape(-1)}
+
+
+spec(KernelSpec(
+    name="half_param_broadcast",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void half_param_broadcast(const __half2 *x, __half2 *out, unsigned hp, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __half2 pair = *reinterpret_cast<__half2 *>(&hp), v = x[i];
+    out[i] = __hfma2(v, __low2half2(pair), __hmul2(v, __high2half2(pair)));
+}
+""",
+    params=[Buf("x", F16), Buf("out", F16, out=True), Scalar("hp", U32, _HALF_PAIR), Scalar("n", I32, 128)],
+    n=128,
+    exercises=("HFMA2", "HMUL2"),
+    oracle=lambda b, s, n: _half_param_model(b["x"][:2 * n]),
+    seed=53,
+    extra={"elements_per_thread": 2},
+    notes="a half2 kernel parameter broadcast lane by lane: c[0x0] [off].H0_H0 / .H1_H1 operands",
+))
+
+
+_MD_TABLE = np.array([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3], dtype=np.int64)
+_MD_SCALE = np.array([0.5, 2.0, -1.0, 4.0], dtype=np.float32)
+
+
+def _module_data_model(x, n):
+    x = x[:n].astype(np.int64)
+    i = np.arange(n)
+    return {"out": (_MD_TABLE[x & 15] * 10 + _MD_TABLE[(x >> 4) & 15]).astype(np.int32),
+            "f": (x.astype(np.float32) * _MD_SCALE[i & 3]).astype(np.float32)}
+
+
+spec(KernelSpec(
+    name="module_data",
+    source=r"""
+__device__ int table[16] = {3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3};
+__device__ int zeros[4];
+__constant__ float scale[4] = {0.5f, 2.0f, -1.0f, 4.0f};
+extern "C" __global__ void module_data(const int *x, int *out, float *f, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = table[x[i] & 15] * 10 + table[(x[i] >> 4) & 15] + zeros[i & 3];
+    f[i] = (float)x[i] * scale[i & 3];
+}
+""",
+    params=[Buf("x", I32), Buf("out", I32, out=True), Buf("f", F32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("c[0x3]", "c[0x4]"),
+    oracle=lambda b, s, n: _module_data_model(b["x"], n),
+    seed=54,
+    notes="__device__ variables (initialised and zeroed) reached through relocated addresses in "
+          "constant bank 4, and a __constant__ array in bank 3 read with a register index",
+))
+
+
 def _dp_model(a, b, signed_a, signed_b, acc):
     bytes_a = a.view(np.uint8).reshape(-1, 4).astype(np.int64)
     bytes_b = b.view(np.uint8).reshape(-1, 4).astype(np.int64)

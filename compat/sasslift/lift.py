@@ -530,6 +530,21 @@ def _callees(kernel: Kernel, functions: dict[str, Kernel]) -> dict[str, Kernel]:
     return out
 
 
+def module_data_decls(module) -> list[str]:
+    """Module-scope PTX for every __constant__ and __device__ variable of the image, under its
+    own name and with its initial bytes, so that the host can still find it with
+    cuModuleGetGlobal after translation (TensorRT reads a kernel's `_metadata` that way)."""
+    if module is None:
+        return []
+    out = []
+    for d in sorted(module.symbols.values(), key=lambda x: (x.section, x.offset)):
+        space = ".const" if d.section == ".nv.constant3" else ".global"
+        size = max(d.size, 1)
+        init = "" if d.data is None else " = {" + ", ".join(str(x) for x in d.data) + "}"
+        out.append(f".visible {space} .align {min(max(d.align, 1), 16)} .b8 {d.name}[{size}]{init};")
+    return out
+
+
 def _stack_below(kernel: Kernel, functions: dict[str, Kernel], frames: dict[str, int],
                  seen: tuple = ()) -> int:
     """Bytes of stack the deepest chain of calls out of `kernel` uses below its own frame."""
@@ -825,8 +840,15 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                               None)
                 if target is None:
                     raise LiftError(f"CALL without a target label: {instr}")
+                skip = None
                 if instr.pred is not None and not instr.pred.is_true:
-                    raise LiftError(f"predicated CALL is not implemented: {instr}")
+                    if instr.pred.num == 7 and instr.pred.negated:
+                        continue  # @!PT never calls
+                    # @P CALL: branch around this call's inlined copy when P is false
+                    instance[0] += 1
+                    skip = f"{b.label_prefix}nocall{instance[0]}"
+                    inverse = b.read_pred(Pred(instr.pred.num, not instr.pred.negated, instr.pred.uniform))
+                    b.emit(f"@{inverse} bra {skip};")
                 if target not in k.labels:
                     # a function in another section: CALL.ABS.NOINC, with the return address
                     # (the label of the next instruction) in a register pair as two relocations
@@ -845,6 +867,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     code_addr.pop(ret_reg + 1)
                     inline(fns[target], 0, None, depth, (ret_reg, 0, None), target)
                     res.translated += 1
+                    if skip:
+                        b.body.append(skip + ":")
                     continue
                 if is_main and idx in exact_calls:
                     ec = exact_calls[idx]
@@ -858,6 +882,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     b.write_b32(Reg(ec.output), t)
                     b.notes.append(f"{ec.op}: ptxas slow path replaced by the exact PTX instruction")
                     res.translated += 1
+                    if skip:
+                        b.body.append(skip + ":")
                     continue
                 sub_lo, sub_hi = fn.subroutine_range(k.labels[target])
                 if lepc is not None:
@@ -868,6 +894,8 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 ret, lepc = lepc, None
                 inline(fn, sub_lo, sub_hi, depth, ret, target)
                 res.translated += 1
+                if skip:
+                    b.body.append(skip + ":")
                 continue
             before = len(b.body)
             isa.lift_instruction(b, instr)
@@ -900,7 +928,7 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
         decls.append(f"\t.reg .pred %upp<{max(b.used_upreds) + 2}>;")
     if b.shared_symbol and shared_bytes > 0:
         decls.append(f"\t.shared .align 16 .b8 {b.shared_symbol}[{shared_bytes}];")
-    module_decls: list[str] = []
+    module_decls: list[str] = module_data_decls(getattr(layout, "module", None))
     if b.shared_symbol and shared_bytes <= 0:
         # PTX allows `.extern` only at module scope.
         module_decls.append(f".extern .shared .align 16 .b8 {b.shared_symbol}[];")
