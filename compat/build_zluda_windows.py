@@ -58,6 +58,16 @@ def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
 
+def build_stamp() -> str:
+    """What a build was made from: the ZLUDA commit and the hash of every patch and bitcode file.
+    A folder whose _build.txt equals this can be reused instead of rebuilt."""
+    import hashlib
+    lines = [f"ZLUDA {ZLUDA_COMMIT}"]
+    for f in sorted(PATCH_DIR.glob("0*.patch")) + sorted((PATCH_DIR / "bc").glob("*.bc")):
+        lines.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(PATCH_DIR).as_posix()}")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", required=True, help="work directory (outside this repository)")
@@ -103,7 +113,14 @@ def main() -> int:
     if exe is None:
         sys.exit("zluda.exe not found in the build output")
     shutil.copytree(exe.parent, out)
-    (out / "_build.txt").write_text(f"ZLUDA {ZLUDA_COMMIT} + {patch[0].name}\n")
+    lic = out / "licenses"
+    lic.mkdir(exist_ok=True)
+    for name, rel in (("ZLUDA-LICENSE-MIT", "LICENSE-MIT"), ("ZLUDA-LICENSE-APACHE", "LICENSE-APACHE"),
+                      ("LLVM-LICENSE.TXT", "ext/llvm-project/llvm/LICENSE.TXT"),
+                      ("ROCm-Device-Libs-LICENSE.TXT", "ext/llvm-project/amd/device-libs/LICENSE.TXT")):
+        if (src / rel).exists():
+            shutil.copy2(src / rel, lic / name)
+    (out / "_build.txt").write_text(build_stamp(), encoding="utf-8")
     print(f"\npatched ZLUDA: {out}\nuse it with: python compat\\run_matrix.py --zluda {out} ...")
     return 0
 

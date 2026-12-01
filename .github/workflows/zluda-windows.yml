@@ -1,0 +1,63 @@
+name: ZLUDA for Windows (patched)
+
+# Builds ZLUDA at the pinned commit with compat/zluda-patches, the way ZLUDA's own CI builds it on
+# windows-2022, so users do not need Rust, CMake and Visual Studio. The output carries _build.txt
+# (commit and patch hashes) and the licences; amd_validation.py checks the stamp against its own
+# checkout before using a downloaded build.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - compat/zluda-patches/**
+      - compat/build_zluda_windows.py
+      - .github/workflows/zluda-windows.yml
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Build patched ZLUDA
+        run: python compat/build_zluda_windows.py --dir "${{ github.workspace }}\zb"
+      - name: Check the build output
+        shell: pwsh
+        run: |
+          foreach ($f in "zluda.exe", "nvcuda.dll", "_build.txt") {
+            if (-not (Test-Path "zb\zluda\$f")) { throw "missing $f" }
+          }
+          Get-Content zb\zluda\_build.txt
+          Get-ChildItem zb\zluda -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path zb\zluda\* -DestinationPath zluda-openbroadcast-win64.zip
+          $h = (Get-FileHash zluda-openbroadcast-win64.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  zluda-openbroadcast-win64.zip" | Out-File -Encoding ascii zluda-openbroadcast-win64.zip.sha256
+          Get-Content zluda-openbroadcast-win64.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zluda-openbroadcast-win64
+          path: |
+            zluda-openbroadcast-win64.zip
+            zluda-openbroadcast-win64.zip.sha256
+      - name: Attach to the release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            zluda-openbroadcast-win64.zip
+            zluda-openbroadcast-win64.zip.sha256
