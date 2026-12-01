@@ -1027,8 +1027,24 @@ index 16ec787..33a24a8 100644
      use crate::first_optional;
      use crate::module;
      use crate::multi_variable;
+diff --git a/zluda/src/impl/array.rs b/zluda/src/impl/array.rs
+index 70bc9e6..51cfbe5 100644
+--- a/zluda/src/impl/array.rs
++++ b/zluda/src/impl/array.rs
+@@ -17,3 +17,11 @@ pub(crate) unsafe fn _3d_create_v2(
+ ) -> hipError_t {
+     hipArray3DCreate(handle, desc)
+ }
++
++// OpenBroadcast compat patch: Maxine's GreenScreen reads back its arrays' descriptors
++pub(crate) unsafe fn _3d_get_descriptor_v2(
++    desc: *mut HIP_ARRAY3D_DESCRIPTOR,
++    array: hipArray_t,
++) -> hipError_t {
++    hipArray3DGetDescriptor(desc, array)
++}
 diff --git a/zluda/src/impl/driver.rs b/zluda/src/impl/driver.rs
-index d4342e7..1ea72f7 100644
+index d4342e7..80e3813 100644
 --- a/zluda/src/impl/driver.rs
 +++ b/zluda/src/impl/driver.rs
 @@ -595,6 +595,24 @@ impl ::dark_api::zluda32::CudaDarkApi for Zluda32DarkApi {
@@ -1066,7 +1082,25 @@ index d4342e7..1ea72f7 100644
      } else if let Some(table) = ZLUDA32_EXPORT_TABLE.get(p_export_table_id) {
          *pp_export_table = table.start();
          cuda_types::cuda::CUresult::SUCCESS
-@@ -802,6 +823,54 @@ pub(crate) unsafe fn get_error_string(
+@@ -701,6 +722,17 @@ pub(crate) unsafe fn occupancy_max_active_blocks_per_multiprocessor_with_flags(
+     Ok(())
+ }
+ 
++// OpenBroadcast compat patch: used by Maxine's SuperRes; the same as the _WithFlags form with
++// CU_OCCUPANCY_DEFAULT
++pub(crate) unsafe fn occupancy_max_active_blocks_per_multiprocessor(
++    num_blocks: &mut ::core::ffi::c_int,
++    func: &function::Function,
++    block_size: ::core::ffi::c_int,
++    dynamic_smem_size: usize,
++) -> hipError_t {
++    occupancy_max_active_blocks_per_multiprocessor_with_flags(num_blocks, func, block_size, dynamic_smem_size, 0)
++}
++
+ pub(crate) unsafe fn occupancy_max_potential_block_size(
+     grid_size: &mut ::core::ffi::c_int,
+     block_size: &mut ::core::ffi::c_int,
+@@ -802,6 +834,54 @@ pub(crate) unsafe fn get_error_string(
      Ok(())
  }
  
@@ -1121,11 +1155,79 @@ index d4342e7..1ea72f7 100644
  #[cfg(test)]
  mod tests {
      use crate::r#impl::driver::AllocationInfo;
+diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
+index 9776c16..6318be7 100644
+--- a/zluda/src/impl/graph.rs
++++ b/zluda/src/impl/graph.rs
+@@ -2,6 +2,11 @@ use cuda_types::cuda::{CUerror, CUgraphExecUpdateResult, CUresult, CUresultConst
+ use hip_runtime_sys::*;
+ use zluda_common::FromCuda;
+ 
++// OpenBroadcast compat patch: NVIDIA's Audio Effects runtime creates its CUDA graphs this way
++pub(crate) unsafe fn create(graph: *mut hipGraph_t, flags: ::core::ffi::c_uint) -> hipError_t {
++    hipGraphCreate(graph, flags)
++}
++
+ pub(crate) unsafe fn destroy(graph: hipGraph_t) -> hipError_t {
+     hipGraphDestroy(graph)
+ }
+diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
+index f003ce0..00ee405 100644
+--- a/zluda/src/impl/memory.rs
++++ b/zluda/src/impl/memory.rs
+@@ -284,6 +284,23 @@ pub(crate) unsafe fn copy_2d_v2(memcpy: hip_Memcpy2D) -> CUresult {
+     Ok(())
+ }
+ 
++// OpenBroadcast compat patch: unified-address copy (cuMemcpy), for completeness beside
++// cuMemcpyAsync, which Maxine's AR features use
++pub(crate) unsafe fn copy(dst: hipDeviceptr_t, src: hipDeviceptr_t, byte_count: usize) -> hipError_t {
++    hipMemcpy(dst.0, src.0, byte_count, hipMemcpyKind::hipMemcpyDefault)
++}
++
++// OpenBroadcast compat patch: NvCVImage_Transfer (Maxine Video Effects and AR) copies images
++// with cuMemcpy2DAsync, and GreenScreen uses cuMemcpy3DAsync
++pub(crate) unsafe fn copy_2d_async_v2(memcpy: hip_Memcpy2D, stream: hipStream_t) -> CUresult {
++    hipMemcpyParam2DAsync(&memcpy, stream)?;
++    Ok(())
++}
++
++pub(crate) unsafe fn copy_3d_async_v2(memcpy: HIP_MEMCPY3D, stream: hipStream_t) -> hipError_t {
++    hipDrvMemcpy3DAsync(&memcpy, stream)
++}
++
+ pub(crate) unsafe fn copy_2d_unaligned_v2(memcpy: hip_Memcpy2D) -> CUresult {
+     hipDrvMemcpy2DUnaligned(&memcpy)?;
+     Ok(())
+diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
+index 708b043..32eb6bf 100644
+--- a/zluda/src/impl/stream.rs
++++ b/zluda/src/impl/stream.rs
+@@ -4,6 +4,11 @@ pub(crate) fn synchronize(stream: hipStream_t) -> hipError_t {
+     unsafe { hipStreamSynchronize(stream) }
+ }
+ 
++// OpenBroadcast compat patch: used by Maxine's GreenScreen
++pub(crate) fn get_flags(stream: hipStream_t, flags: &mut ::core::ffi::c_uint) -> hipError_t {
++    unsafe { hipStreamGetFlags(stream, flags) }
++}
++
+ pub(crate) fn create(stream: *mut hipStream_t, flags: ::core::ffi::c_uint) -> hipError_t {
+     unsafe { hipStreamCreateWithFlags(stream, flags) }
+ }
 diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
-index 666f926..52571b1 100644
+index 666f926..8a18c04 100644
 --- a/zluda/src/lib.rs
 +++ b/zluda/src/lib.rs
-@@ -138,6 +138,7 @@ cuda_macros::cuda_function_declarations!(
+@@ -83,6 +83,7 @@ cuda_macros::cuda_function_declarations!(
+     implemented
+         <= [
+             cuArray3DCreate_v2,
++            cuArray3DGetDescriptor_v2,
+             cuArrayCreate_v2,
+             cuArrayDestroy,
+             cuCtxCreate_v2,
+@@ -138,10 +139,12 @@ cuda_macros::cuda_function_declarations!(
              cuFuncGetAttribute,
              cuFuncSetAttribute,
              cuFuncSetCacheConfig,
@@ -1133,6 +1235,40 @@ index 666f926..52571b1 100644
              cuGetErrorString,
              cuGetExportTable,
              cuGetProcAddress_v2,
+             cuGetProcAddress,
++            cuGraphCreate,
+             cuGraphDestroy,
+             cuGraphExecDestroy,
+             cuGraphExecUpdate_v2,
+@@ -162,9 +165,12 @@ cuda_macros::cuda_function_declarations!(
+             cuMemAlloc_v2,
+             cuMemAllocHost_v2,
+             cuMemAllocPitch_v2,
++            cuMemcpy,
+             cuMemcpy2D_v2,
++            cuMemcpy2DAsync_v2,
+             cuMemcpy2DUnaligned_v2,
+             cuMemcpy3D_v2,
++            cuMemcpy3DAsync_v2,
+             cuMemcpyAsync,
+             cuMemcpyAtoH_v2,
+             cuMemcpyDtoD_v2,
+@@ -203,6 +209,7 @@ cuda_macros::cuda_function_declarations!(
+             cuModuleLoadDataEx,
+             cuModuleLoadFatBinary,
+             cuModuleUnload,
++            cuOccupancyMaxActiveBlocksPerMultiprocessor,
+             cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
+             cuOccupancyMaxPotentialBlockSize,
+             cuPointerGetAttribute,
+@@ -219,6 +226,7 @@ cuda_macros::cuda_function_declarations!(
+             cuStreamIsCapturing,
+             cuStreamQuery,
+             cuStreamSynchronize,
++            cuStreamGetFlags,
+             cuStreamWaitEvent,
+             cuSurfObjectCreate,
+             cuSurfObjectDestroy,
 diff --git a/zluda_blaslt/src/algo.rs b/zluda_blaslt/src/algo.rs
 new file mode 100644
 index 0000000..2f0f868

@@ -107,3 +107,23 @@ def test_mock_dll_builds_and_exports(tmp_path):
     assert len(names) > 600
     imports = {i.dll.decode().lower() for i in pe.DIRECTORY_ENTRY_IMPORT}
     assert not any(re.match(r"nv|cu", d) for d in imports)
+
+
+def test_api_census_reports_called_functions_zluda_lacks(tmp_path):
+    import subprocess
+    import sys
+    root = Path(__file__).resolve().parents[1]
+    z = tmp_path / "zluda" / "zluda" / "src"
+    z.mkdir(parents=True)
+    (z / "lib.rs").write_text("cuda_function_declarations!(unimplemented, implemented <= [cuInit, cuMemAlloc_v2,],"
+                              " implemented_in_function <= [cuGetProcAddress_v2,]);")
+    run = tmp_path / "gaze" / "run"
+    run.mkdir(parents=True)
+    (run / "mockcuda.log").write_text("1\t36\tcalled\tcuInit\n2\t36\tcalled\tcuMemcpy2DAsync_v2\n"
+                                      "3\t36\tcuGetProcAddress\tcuGraphCreate\tversion=10000\tflags=0\tcuGraphCreate\n"
+                                      "4\t36\tcalled\tcuGetProcAddress_v2\n")
+    r = subprocess.run([sys.executable, str(root / "compat" / "mockcuda" / "api_census.py"), "--zluda",
+                        str(tmp_path / "zluda"), str(run)], capture_output=True, text=True)
+    assert r.returncode == 1
+    assert "3 driver functions called; 1 not implemented" in r.stdout
+    assert "cuMemcpy2DAsync_v2" in r.stdout and "cuGraphCreate" not in r.stdout   # looked up, never called

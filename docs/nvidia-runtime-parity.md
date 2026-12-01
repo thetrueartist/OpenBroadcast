@@ -138,6 +138,17 @@ Some forms have only synthetic-SASS tests because no available ptxas (11.8, 12.6
 from source: `R2P`, `LEPC`, `BRA.CONV`/`.DIV`, `R2UR`, register-indexed sub-word `LDC`, uniform-register
 local addressing. The coverage matrix lists them as untested with that reason.
 
+## CUDA driver functions
+
+Translating the GPU code is not enough: ZLUDA must also implement every CUDA driver function the
+runtimes call. The mock driver logs the first call of each function, and
+`compat/mockcuda/api_census.py` checks those calls against ZLUDA's implemented list. Across every
+Video Effects and AR configuration and the four audio effects, the runtimes call 78 driver
+functions; upstream ZLUDA lacked 7 of them, among them `cuMemcpy2DAsync_v2`, through which
+`NvCVImage_Transfer` copies every image (21 of the 22 runs, including the audio denoiser). Patch 0001
+now implements all 7 with their HIP equivalents, so the census finds none missing. They are checked
+by compilation only; the hardware test is the first time they run.
+
 ## PTX that ZLUDA could not parse
 
 Some of NVIDIA's video and AR modules ship PTX rather than SASS, and use instructions ZLUDA's parser

@@ -41,3 +41,10 @@ formats, counts, target architectures and kernel-name patterns.
 
 ZLUDA (MIT / Apache-2.0) is the source of the export-table semantics, the integrity hash and the
 symbol table; see the file headers.
+
+## Which driver functions a runtime calls
+
+Every driver function the mock implements logs its first call as a `called` line in
+`mockcuda.log`. `api_census.py --zluda <ZLUDA checkout> <run dirs>` lists the called functions a
+ZLUDA build does not implement; cuGetProcAddress lookups alone would overstate it, since TensorRT
+looks up far more functions than it calls.
