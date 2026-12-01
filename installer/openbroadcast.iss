@@ -21,13 +21,17 @@ ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=openbroadcast.ico
 UninstallDisplayIcon={app}\OpenBroadcast.exe
 WizardStyle=modern
-PrivilegesRequired=admin
+; Installing for the current user needs no administrator rights. Only the virtual camera (a
+; DirectShow filter registered machine-wide) needs them: it is offered when installing for all users,
+; and can be added later from Settings, which asks for elevation once.
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
 Name: "startup"; Description: "Launch {#AppName} when I sign in (recommended, keeps the virtual camera and mic ready)"; GroupDescription: "Startup:"
 #if HaveVcam
-Name: "vcam"; Description: "Install the ""Camera ({#AppName})"" virtual camera"; GroupDescription: "Virtual devices:"
+Name: "vcam"; Description: "Install the ""Camera ({#AppName})"" virtual camera"; GroupDescription: "Virtual devices:"; Check: IsAdminInstallMode
 #endif
 
 [Files]
@@ -50,6 +54,6 @@ Filename: "{app}\OpenBroadcast.exe"; Description: "Launch {#AppName}"; Flags: no
 
 [UninstallRun]
 #if HaveVcam
-Filename: "{sys}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter64.dll"""; Flags: runhidden; RunOnceId: "vcam64"
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter32.dll"""; Flags: runhidden; RunOnceId: "vcam32"; Check: IsWin64
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter64.dll"""; Flags: runhidden; RunOnceId: "vcam64"; Check: IsAdminInstallMode
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s /u ""{app}\vcam\UnityCaptureFilter32.dll"""; Flags: runhidden; RunOnceId: "vcam32"; Check: IsWin64 and IsAdminInstallMode
 #endif
