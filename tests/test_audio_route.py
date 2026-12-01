@@ -40,7 +40,11 @@ def test_route_processes_injected_audio(monkeypatch):
     route.stop()
     raw, proc = rec.stop()
     assert len(raw) >= 48000 and len(proc) == len(raw)
-    assert route.in_level > -40
+    # the route saw the injected tone (RMS 0.21). Measured on what it recorded, not on its smoothed
+    # level meter, which decays to the real microphone's silence once injection ends on a machine
+    # with a working audio device
+    assert np.sqrt(np.mean(raw[:48000] ** 2)) > 0.15
+    assert np.sqrt(np.mean(proc[:48000] ** 2)) > 0.01
 
 
 def test_stereo_side_processing(monkeypatch):
