@@ -47,9 +47,12 @@ class LiftResult:
         return not self.error and bool(self.ptx)
 
 
-def _param_alignment(size: int) -> int:
+def _param_alignment(size: int, offset: int = 0) -> int:
+    """The alignment to declare a parameter with, so that PTX's packing puts it where the cubin
+    says it is. Both its size and its recorded offset must be multiples: a struct of two ints is
+    8 bytes but only 4-aligned, and may sit at offset 4."""
     for a in (16, 8, 4, 2):
-        if size % a == 0:
+        if size % a == 0 and offset % a == 0:
             return a
     return 1
 
@@ -67,7 +70,7 @@ def _emit_params(b: PtxBuilder, kernel: str, layout: ParamLayout) -> list[str]:
     decls, loads = [], []
     for p in layout.sorted_params():
         name = f"{kernel}_param_{p.ordinal}"
-        decls.append(f"\t.param .align {_param_alignment(p.size)} .b8 {name}[{p.size}]")
+        decls.append(f"\t.param .align {_param_alignment(p.size, p.offset)} .b8 {name}[{p.size}]")
         off = 0
         while off < p.size:
             remaining = p.size - off

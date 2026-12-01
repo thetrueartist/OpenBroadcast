@@ -1903,7 +1903,35 @@ def test_translator_checks_parameter_offsets_against_the_cubin():
     from toolchain import Param, ParamLayout
     ptx = (".visible .entry k(\n\t.param .align 8 .b8 k_param_0[8],\n"
            "\t.param .align 4 .b8 k_param_1[4],\n\t.param .align 8 .b8 k_param_2[8]\n)\n{\n}\n")
-    good = ParamLayout(0x160, 24, [Param(0, 0x160, 8), Param(1, 0x168, 4), Param(2, 0x170, 8)])
+    good = ParamLayout(0x160, 24, [Param(0, 0, 8), Param(1, 8, 4), Param(2, 16, 8)])
     assert tm.param_layout_problem(ptx, "k", good) == ""
-    bad = ParamLayout(0x160, 20, [Param(0, 0x160, 8), Param(1, 0x168, 4), Param(2, 0x16C, 8)])
+    bad = ParamLayout(0x160, 20, [Param(0, 0, 8), Param(1, 8, 4), Param(2, 12, 8)])
     assert "differs" in tm.param_layout_problem(ptx, "k", bad)
+
+
+def test_struct_parameter_keeps_its_unaligned_offset():
+    """An 8-byte struct of two ints is 4-aligned; after an int it sits at offset 4, not 8."""
+    import numpy as np
+    import struct
+    import translate_module as tm
+    tc = _toolchain_or_skip()
+    src = r"""
+struct P { int a; int b; };
+extern "C" __global__ void ks(int n, P p, int *out) {
+    int i = threadIdx.x;
+    if (i < n) out[i] = p.a * i + p.b;
+}
+"""
+    ptx = tc.compile_cu(src, "sm_86")
+    tr = tm.translate(tc.assemble(ptx, "sm_86"), tc.nvdisasm)
+    assert tr.status == "translated", tr.report()
+    outs = []
+    for module in (ptx, tr.ptx):
+        mem = ptxinterp.Memory()
+        out = mem.alloc(4 * 8)
+        prog = ptxinterp.parse_ptx(module, "ks")
+        vals = [struct.pack("<i", 8), struct.pack("<ii", 3, 100), out.to_bytes(8, "little")]
+        ptxinterp.run_kernel(module, {p.name: v for p, v in zip(prog.params, vals)}, mem,
+                             (1, 1, 1), (8, 1, 1), entry="ks")
+        outs.append(np.frombuffer(mem.read(out, 32), dtype=np.int32))
+    assert np.array_equal(outs[0], outs[1]) and list(outs[1]) == [3 * i + 100 for i in range(8)]

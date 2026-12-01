@@ -159,8 +159,7 @@ def param_layout_problem(ptx: str, kernel: str, layout) -> str:
         off = (off + align - 1) // align * align
         got.append((off, size))
         off += size
-    want = [(q.offset - layout.cbank_base if q.offset >= layout.cbank_base else q.offset, q.size)
-            for q in layout.sorted_params()]
+    want = [(q.offset, q.size) for q in layout.sorted_params()]   # offsets within the block
     return "" if got == want else f"parameter layout {got} differs from the cubin's {want}"
 
 
