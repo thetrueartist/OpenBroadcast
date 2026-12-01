@@ -143,6 +143,9 @@ WHY_UNTESTED: dict[str, str] = {
     "S2UR": "ptxas kept special registers in vector registers in every test kernel",
     "YIELD": "a scheduling hint with no effect on results; no test source produced it "
              "(__nanosleep compiles to NANOSLEEP)",
+    "LEPC": "only TensorRT's cuDNN-style kernels use it, as LEPC Rn; CALL.REL.NOINC; ... "
+            "RET.ABS.NODEC Rn 0x20, while ptxas returns from calls with RET.REL.NODEC. Checked "
+            "by synthetic-SASS tests, which also check that any other return target is refused",
     "R2P": "TensorRT's implicit-GEMM kernels restore parked predicates with it, but ptxas 11.8 "
            "and 12.6 restored them with ISETP in every kernel tried (register pressure, calls, "
            "14-20 live inline-PTX predicates). Checked by a synthetic-SASS round trip with "
@@ -224,7 +227,9 @@ def exercised(paths: list[Path]) -> dict[str, int]:
                 continue
             if rec.get("status", "ok") not in _PASSED:
                 continue
-            for k in rec.get("opcodes", []) or []:
+            # contraction_opcodes: forms from the contracted build, recorded only when its
+            # output also matched a model of the fused result
+            for k in (rec.get("opcodes") or []) + (rec.get("contraction_opcodes") or []):
                 seen[k] += 1
 
     for path in paths:

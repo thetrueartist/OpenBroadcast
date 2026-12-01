@@ -702,6 +702,136 @@ extern "C" __global__ void bit_masks(const int *x, const int *y, int *out, int n
 ))
 
 
+def _scaled_products_model(a, b, ftz):
+    def flush(x):
+        x = x.astype(np.float32)
+        if ftz:
+            x = np.where(np.abs(x) < np.float32(1.17549435e-38), np.copysign(np.float32(0), x), x)
+        return x.astype(np.float32)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        p = flush(flush(a) * flush(b))
+        out = [flush(p * np.float32(s)) for s in (0.5, 0.25, 0.125)]
+    return np.stack(out, axis=1).reshape(-1)
+
+
+def _scaled_fused_model(a, b, ftz):
+    """FMUL.D2/.D4/.D8 as ptxas emits them when contracting: the exact product, scaled, rounded
+    once (computed in float64, where the product of two floats and the scale are exact)."""
+    def flush(x):
+        if not ftz:
+            return x
+        return np.where(np.abs(x) < np.float32(1.17549435e-38), np.copysign(np.float32(0), x), x)
+    a64, b64 = flush(a).astype(np.float64), flush(b).astype(np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = [flush((a64 * b64 * s).astype(np.float32)) for s in (0.5, 0.25, 0.125)]
+    return np.stack(out, axis=1).reshape(-1).astype(np.float32)
+
+
+def _scaled_inputs(seed):
+    rng = np.random.default_rng(seed)
+    a = rng.standard_normal(256).astype(np.float32) * np.float32(4)
+    b = rng.standard_normal(256).astype(np.float32) * np.float32(4)
+    # products near the bottom of the normal range (halving makes them subnormal), products
+    # that overflow, and exact zeros, infinities and NaN
+    a[:32] = np.float32(1.5e-38) * rng.uniform(1, 4, 32).astype(np.float32)
+    b[:32] = rng.uniform(0.5, 2, 32).astype(np.float32)
+    a[32:48] = np.float32(3e38)
+    b[32:48] = rng.uniform(0.9, 4, 16).astype(np.float32)
+    a[48:52] = [0.0, -0.0, np.inf, np.nan]
+    return {"a": a, "b": b}
+
+
+_SCALED_SRC = r"""
+extern "C" __global__ void NAME(const float *a, const float *b, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    // each product is recomputed after a store that may alias a and b, so ptxas cannot share
+    // it and folds every scale into its own FMUL.Dn
+    out[3 * i + 0] = a[i] * b[i] * 0.5f;
+    out[3 * i + 1] = (a[i] * b[i]) * 0.25f;
+    out[3 * i + 2] = a[i] * b[i] * 0.125f;
+}
+"""
+
+for _ftz_on in (False, True):
+    spec(KernelSpec(
+        name="scaled_products_ftz" if _ftz_on else "scaled_products",
+        source=_SCALED_SRC.replace("NAME", "scaled_products_ftz" if _ftz_on else "scaled_products"),
+        params=[Buf("a", F32), Buf("b", F32), Buf("out", F32, out=True), Scalar("n", I32, 256)],
+        n=256,
+        exercises=("FMUL.D2", "FMUL.D4", "FMUL.D8"),
+        oracle=(lambda ftz: lambda bufs, s, n: {"out": _scaled_products_model(bufs["a"], bufs["b"], ftz)})(_ftz_on),
+        seed=40 + _ftz_on,
+        extra={"elements_per_thread": 3, "inputs": _scaled_inputs(40 + _ftz_on),
+               "contracted_oracle": (lambda ftz: lambda bufs, s, n: {
+                   "out": _scaled_fused_model(bufs["a"], bufs["b"], ftz)})(_ftz_on),
+               **({"nvrtc_flags": ["-ftz=true"]} if _ftz_on else {})},
+        notes="a*b scaled by 1/2, 1/4, 1/8: ptxas fuses the scale into FMUL.D2/.D4/.D8, "
+              "with operands chosen so products overflow and halved products go subnormal",
+    ))
+
+
+spec(KernelSpec(
+    name="l2_prefetch_hints",
+    source=r"""
+extern "C" __global__ void l2_prefetch_hints(const int *a, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int v, w, x;
+    asm volatile("ld.global.nc.L2::128B.u32 %0, [%1];" : "=r"(v) : "l"(a + i));
+    asm volatile("ld.global.L2::64B.u32 %0, [%1];" : "=r"(w) : "l"(a + n - 1 - i));
+    asm volatile("ld.global.L2::256B.u32 %0, [%1];" : "=r"(x) : "l"(a + (i ^ 1)));
+    out[i] = v * 3 + w - x;
+}
+""",
+    params=[Buf("a", I32), Buf("out", I32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("LDG.LTC64B", "LDG.LTC128B", "LDG.LTC256B"),
+    oracle=lambda b, s, n: {"out": (b["a"].astype(np.int64)[:n] * 3 + b["a"][:n][::-1]
+                                    - b["a"][np.arange(n) ^ 1]).astype(np.int32)},
+    seed=42,
+    notes="loads with L2 prefetch-size hints, which TensorRT's convolution kernels use",
+))
+
+
+_SW_BYTES = np.random.default_rng(43).integers(0, 256, 32, dtype=np.int64).astype(np.uint8)
+_SW_HALVES = np.random.default_rng(44).integers(-32768, 32767, 8, dtype=np.int64).astype(np.int16)
+_SW_SBYTES = np.random.default_rng(45).integers(-128, 127, 8, dtype=np.int64).astype(np.int8)
+_SW_WORDS = [int(w) for w in np.concatenate([_SW_BYTES.view(np.uint8), _SW_HALVES.view(np.uint8),
+                                             _SW_SBYTES.view(np.uint8)]).view(np.int32)]
+
+
+def _subword_model(sel):
+    s = sel.astype(np.int64)
+    b = _SW_BYTES.astype(np.int64)[s & 31]
+    h = _SW_HALVES.astype(np.int64)[(s >> 5) & 7]
+    sb = _SW_SBYTES.astype(np.int64)[(s >> 8) & 7]
+    fixed = int(_SW_BYTES[3]) * 7 + int(_SW_HALVES[1]) * 3 - int(_SW_SBYTES[5])
+    return {"out": ((b * 1000003 + h * 131 + sb + fixed) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)}
+
+
+spec(KernelSpec(
+    name="subword_param",
+    source=r"""
+struct Q { unsigned char b[32]; short h[8]; signed char sb[8]; };
+extern "C" __global__ void subword_param(Q q, const int *sel, int *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int s = sel[i];
+    int fixed = q.b[3] * 7 + q.h[1] * 3 - q.sb[5];
+    out[i] = q.b[s & 31] * 1000003 + q.h[(s >> 5) & 7] * 131 + q.sb[(s >> 8) & 7] + fixed;
+}
+""",
+    params=[Scalar("q", I32, _SW_WORDS), Buf("sel", I32), Buf("out", I32, out=True),
+            Scalar("n", I32, 256)],
+    n=256,
+    exercises=("LDC.U8", "LDC.S16", "LDC.S8"),
+    oracle=lambda b, s, n: _subword_model(b["sel"][:n]),
+    seed=46,
+    notes="bytes and half-words of a by-value struct, by register index and at fixed offsets",
+))
+
+
 def _dp_model(a, b, signed_a, signed_b, acc):
     bytes_a = a.view(np.uint8).reshape(-1, 4).astype(np.int64)
     bytes_b = b.view(np.uint8).reshape(-1, 4).astype(np.int64)

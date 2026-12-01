@@ -150,7 +150,7 @@ def _build(tc: Toolchain, spec, arch: str, contract: bool):
     makes the SASS numerically different from the PTX it came from. For the equivalence test that
     must be off, otherwise a correct lift still disagrees with NVIDIA's PTX in the last bits.
     """
-    ptx = tc.compile_cu(spec.source, arch)
+    ptx = tc.compile_cu(spec.source, arch, spec.extra.get("nvrtc_flags"))   # e.g. -ftz=true
     cubin = tc.assemble(ptx, arch, opt=None if contract else "--fmad=false")
     return ptx, tc.disassemble(cubin), cubin
 
@@ -313,6 +313,18 @@ def validate_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, verbose
         out_c = run_ptx(spec, rc.ptx, inputs)
         same_c, _ = compare(nv_out, out_c)
         rec["contraction_bit_identical_to_uncontracted"] = same_c
+        # Forms that ptxas only emits when contracting (FFMA, FMUL.D2) change the rounding, so
+        # NVIDIA's PTX is no reference for them; a spec can give a model of the fused result.
+        c_oracle = spec.extra.get("contracted_oracle")
+        if c_oracle is not None:
+            model_c = c_oracle({b.name: inputs[b.name] for b in spec.buffers()}, scalars, spec.n)
+            ok_c, why_c = compare(model_c, {k: out_c[k][:len(v)] for k, v in model_c.items()})
+            rec["contraction_matches_model"] = ok_c
+            if not ok_c:
+                rec["status"] = "contraction_model_mismatch"
+                rec["detail"] = why_c
+                return rec
+            rec["contraction_opcodes"] = sorted(kc.opcode_histogram())
         rec["contraction_max_rel_error_vs_uncontracted"] = _max_rel_error(nv_out, out_c)
         ok_struct, why = _roundtrip_structure(tc, kc, rc.ptx, arch, spec.name, contract=True)
         rec["contraction_instruction_selection_reproduced"] = ok_struct

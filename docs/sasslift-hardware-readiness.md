@@ -70,9 +70,9 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 
 | claim | evidence |
 |---|---|
-| Lifted PTX computes what the SASS computes | 31 of 31 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
-| Holds on unusual inputs | About 11,800 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 2,500 found no mismatches. |
-| ZLUDA accepts the lifted PTX | 61 of 61 compile to gfx1201 with this repository's patch. Upstream ZLUDA compiled 53 of the earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
+| Lifted PTX computes what the SASS computes | 40 of 40 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| Holds on unusual inputs | About 12,800 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 1,000 found no mismatches. |
+| ZLUDA accepts the lifted PTX | 70 of 70 compile to gfx1201 with this repository's patch. Upstream ZLUDA compiled 53 of the earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
 | Unsupported input is rejected | Unknown opcodes and modifiers are rejected by name; 11 kinds of malformed input are tested. |
@@ -87,6 +87,19 @@ Six in the interpreter, where the lifted PTX was correct and the interpreter's r
 was wrong: NaN handling in `min`/`max`; float-to-float rounding to integer; the sign of zero; `popc`,
 `brev` and `clz` reading only 32 bits of 64-bit operands; `rcp`, `sqrt` and similar reading only 32 bits
 of doubles; and missing `bfe`, `bfi` and `shf`.
+
+### Defects found by the Video Effects kernels
+
+Writing kernels for the instructions TensorRT's video models use found four more interpreter gaps.
+Because NVIDIA's PTX and the lifted PTX run in the same interpreter, a gap that affects both sides the
+same way cannot show up as a mismatch; the NumPy models caught them.
+
+* `.ftz`, `.sat` and the directed rounding modes (`.rz`, `.rm`, `.rp`) on float arithmetic were
+  ignored. They are now applied, with directed rounding computed exactly from rationals. Earlier FTZ
+  kernels had only been checked on inputs whose results were not subnormal.
+* `ld.param.v2`/`.v4` read only the first element (nvcc uses `ld.param.v2.u8` for byte structs).
+* Vector loads of `s8`/`s16` did not sign-extend each element.
+* `ld.global.L2::128B` was read as a label followed by an instruction.
 
 ### Signed integers
 

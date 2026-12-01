@@ -123,6 +123,9 @@ class PtxBuilder:
     _shared_window: tuple[str, str] | None = None
     label_prefix: str = ""            # distinguishes the labels of each inlined instance
     return_label: str | None = None   # where a RET inside an inlined subroutine branches to
+    #: (register, offset) an inlined subroutine must return through: RET.ABS.NODEC Rn off,
+    #: where the caller's LEPC put its own address in Rn
+    return_check: tuple | None = None
 
     # -- naming ---------------------------------------------------------------------------
     def _fresh(self, kind: str) -> str:
@@ -564,7 +567,7 @@ class PtxBuilder:
             addr = t
         return addr
 
-    def read_const_indexed(self, op: ConstIdx, width: int = 32) -> str:
+    def read_const_indexed(self, op: ConstIdx, width: int = 32, kind: str = "") -> str:
         """LDC c[0x0][Rn+off]: a register-indexed read of constant bank 0, served from the copy
         of the parameter block the kernel made in local memory at entry (PTX's .param space
         cannot be indexed by a register in every compiler; local memory can). Bank 0 below the
@@ -587,8 +590,22 @@ class PtxBuilder:
         addr = self.tmp_b64()
         self.emit(f"add.s64 {addr}, {base}, {idx};")
         out = self.tmp_b64() if width == 64 else self.tmp_b32()
-        self.emit(f"ld.local.b{width} {out}, [{addr}];")
+        # a sub-word kind (u8, s8, u16, s16) is widened to the 32-bit register by the load
+        self.emit(f"ld.local.{kind or 'b%d' % width} {out}, [{addr}];")
         return out
+
+    def read_const_subword(self, op: Const, kind: str) -> str:
+        """A byte or half-word of a constant bank at a fixed offset (LDC/ULDC .U8/.S8/.U16/.S16),
+        zero- or sign-extended. The other bytes of the 32-bit word may be padding or a different
+        argument, so the field is extracted rather than the word read whole."""
+        bits = 8 if kind in ("u8", "s8") else 16
+        shift = (op.offset & 3) * 8
+        if shift + bits > 32:
+            raise LiftError(f"{kind} constant read at {op} straddles two 32-bit words")
+        word = self.read_b32(Const(op.bank, op.offset & ~3))
+        t = self.tmp_b32()
+        self.emit(f"bfe.{'s32' if kind[0] == 's' else 'u32'} {t}, {word}, {shift}, {bits};")
+        return t
 
     def local_address(self, mem: Mem) -> str:
         """A local-memory operand.

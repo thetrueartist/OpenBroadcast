@@ -1,7 +1,7 @@
 """Automated differential fuzzing of the lifter with randomly generated CUDA programs.
 
     python compat/sasslift/fuzz.py --trials 500
-    python compat/sasslift/fuzz.py --trials 2000 --types int,float,half,double --jobs 4
+    python compat/sasslift/fuzz.py --trials 2000 --types int,float,half,double
     python compat/sasslift/fuzz.py --replay 12345 --type int      # reproduce one trial exactly
 
 Each trial builds a random expression tree over a few input variables, renders it as an ordinary

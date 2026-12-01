@@ -29,10 +29,11 @@ from sassir import RZ_NUM, Const, Imm, Instr, Label, Mem, Pred, PredFile, Reg, S
 Handler = Callable[[PtxBuilder, Instr], None]
 HANDLERS: dict[str, Handler] = {}
 
-# Modifiers with no effect on computed values.
+# Modifiers with no effect on computed values. LTC64B/128B/256B are the L2 prefetch-size hints
+# of PTX ld.global.L2::64B/128B/256B (validated by the l2_prefetch_hints kernel).
 IGNORED_MODS = {
     "E", "CONSTANT", "STRONG", "WEAK", "SYS", "GPU", "CTA", "PRIVATE", "NA", "EF", "EL", "LU",
-    "EU", "NC", "RCP", "TRUNC_NOEXCEPT", "SAT_NOEXCEPT",
+    "EU", "NC", "RCP", "TRUNC_NOEXCEPT", "SAT_NOEXCEPT", "LTC64B", "LTC128B", "LTC256B",
 }
 EXIT_LABEL = "$L_sasslift_exit"
 
@@ -152,6 +153,14 @@ def _cs2r(b: PtxBuilder, i: Instr) -> None:
     raise LiftError(f"CS2R from {src!r}")
 
 
+def _const_subword(i: Instr) -> str:
+    """The PTX type of a sub-word constant load (u8, s8, u16, s16), or ""."""
+    kinds = [m for m in i.mods if m in ("U8", "S8", "U16", "S16")]
+    if len(kinds) > 1:
+        raise LiftError(f"two sub-word types on {i}")
+    return kinds[0].lower() if kinds else ""
+
+
 @handler("ULDC")
 def _uldc(b: PtxBuilder, i: Instr) -> None:
     """Uniform load from the constant bank."""
@@ -159,7 +168,10 @@ def _uldc(b: PtxBuilder, i: Instr) -> None:
     dst, src = i.operands[0], i.operands[1]
     if not isinstance(src, Const):
         raise LiftError(f"ULDC from {src!r}")
-    if i.mod("64"):
+    kind = _const_subword(i)
+    if kind:
+        b.write_b32(dst, b.read_const_subword(src, kind))
+    elif i.mod("64"):
         b.write_b64(dst, b.read_b64(src))
     else:
         b.write_b32(dst, b.read_b32(src))
@@ -169,17 +181,22 @@ def _uldc(b: PtxBuilder, i: Instr) -> None:
 def _ldc(b: PtxBuilder, i: Instr) -> None:
     """Load from a constant bank: a fixed offset (like ULDC) or a register-indexed one,
     c[0x0][Rn+off], which ptxas uses to index an array inside a by-value struct parameter."""
-    _check_mods(i, {"64", "32"})
+    _check_mods(i, {"64", "32", "U8", "S8", "U16", "S16"})
     dst, src = i.operands[0], i.operands[1]
+    kind = _const_subword(i)
     if isinstance(src, sassir.ConstIdx):
-        if i.mod("64"):
+        if kind:
+            b.write_b32(dst, b.read_const_indexed(src, 8 if kind[1:] == "8" else 16, kind))
+        elif i.mod("64"):
             b.write_b64(dst, b.read_const_indexed(src, 64))
         else:
             b.write_b32(dst, b.read_const_indexed(src, 32))
         return
     if not isinstance(src, Const):
         raise LiftError(f"LDC from {src!r}")
-    if i.mod("64"):
+    if kind:
+        b.write_b32(dst, b.read_const_subword(src, kind))
+    elif i.mod("64"):
         b.write_b64(dst, b.read_b64(src))
     else:
         b.write_b32(dst, b.read_b32(src))
@@ -782,16 +799,54 @@ def _fadd(b: PtxBuilder, i: Instr) -> None:
     b.write_b32(dst, t)
 
 
+#: FMUL's result scaling: .D2 halves the product, .M2 doubles it, and so on (as f64 literals).
+_FMUL_SCALE = {"D2": "0d3FE0000000000000", "D4": "0d3FD0000000000000", "D8": "0d3FC0000000000000",
+               "M2": "0d4000000000000000", "M4": "0d4010000000000000", "M8": "0d4020000000000000"}
+
+
 @handler("FMUL")
 def _fmul(b: PtxBuilder, i: Instr) -> None:
-    _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT"})
+    """FMUL, optionally with a power-of-two result scale (.D2/.D4/.D8, .M2/.M4/.M8).
+
+    ptxas fuses `a * b * 0.5f` into FMUL.D2 only when contraction is allowed (not under
+    --fmad=false), like FFMA: the fused form rounds once. It is lifted as exactly that: the
+    product of two floats is exact in f64, so is the power-of-two scale, and one cvt rounds.
+    This differs from the two separate multiplies only for products beyond FLT_MAX that the
+    scale brings back into range, and for results near the subnormal boundary. That it rounds
+    once is inferred from ptxas's behaviour; it has not been measured on NVIDIA hardware."""
+    scales = [m for m in i.mods if m in _FMUL_SCALE]
+    _check_mods(i, {"FTZ", "RP", "RM", "RZ", "SAT", *_FMUL_SCALE})
+    if len(scales) > 1:
+        raise LiftError(f"FMUL with two scale modifiers: {i}")
     rnd = _fp_rounding(i)
     ops = _drop_trailing_preds(i)
     dst, a, c = ops[0], ops[1], ops[2]
+    if not scales:
+        t = b.tmp_f32()
+        suffix = (f".{rnd}{_ftz(i)}{_fp_sat(i)}.f32" if rnd != "rn"
+                  else f"{_ftz(i)}{_fp_sat(i)}.f32")
+        b.emit(f"mul{suffix} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
+        b.write_b32(dst, t)
+        return
+    wide = []
+    for src in (a, c):
+        x = b.read_f32(src)
+        if i.mod("FTZ"):  # a subnormal input is read as a zero of the same sign
+            flushed = b.tmp_f32()
+            b.emit(f"mul.ftz.f32 {flushed}, {x}, 0f3F800000;")
+            x = flushed
+        d = b.tmp_f64()
+        b.emit(f"cvt.f64.f32 {d}, {x};")
+        wide.append(d)
+    prod, scaled = b.tmp_f64(), b.tmp_f64()
+    b.emit(f"mul.rn.f64 {prod}, {wide[0]}, {wide[1]};")
+    b.emit(f"mul.rn.f64 {scaled}, {prod}, {_FMUL_SCALE[scales[0]]};")
     t = b.tmp_f32()
-    suffix = (f".{rnd}{_ftz(i)}{_fp_sat(i)}.f32" if rnd != "rn"
-              else f"{_ftz(i)}{_fp_sat(i)}.f32")
-    b.emit(f"mul{suffix} {t}, {b.read_f32(a)}, {b.read_f32(c)};")
+    b.emit(f"cvt.{rnd}.f32.f64 {t}, {scaled};")
+    if i.mod("FTZ") or i.mod("SAT"):  # flush a subnormal result, then clamp
+        fixed = b.tmp_f32()
+        b.emit(f"mul{_ftz(i)}{_fp_sat(i)}.f32 {fixed}, {t}, 0f3F800000;")
+        t = fixed
     b.write_b32(dst, t)
 
 
@@ -1955,12 +2010,30 @@ def _ret(b: PtxBuilder, i: Instr) -> None:
     """
     if b.return_label is None:
         raise LiftError(f"{i.key} outside an inlined subroutine")
+    if i.mod("ABS"):
+        # RET.ABS.NODEC Rn off returns to Rn + off; only the LEPC protocol is modelled, where Rn
+        # holds the LEPC's address and off reaches the instruction after the CALL.
+        ops = [o for o in i.operands if not isinstance(o, Pred)]
+        want = b.return_check
+        if (want is None or len(ops) != 2 or not isinstance(ops[0], Reg) or not isinstance(ops[1], Imm)
+                or ops[0].num != want[0] or want[1] is None or int(ops[1].value) != want[1]):
+            raise LiftError(f"{i}: absolute return that is not to the instruction after the "
+                            f"call whose LEPC set it (expected {want})")
     if i.pred is not None and not i.pred.is_true:
         if i.pred.num == 7 and i.pred.negated:
             return
         b.emit(f"@{b.read_pred(i.pred)} bra {b.return_label};")
     else:
         b.emit(f"bra {b.return_label};")
+
+
+@handler("LEPC")
+def _lepc(b: PtxBuilder, i: Instr) -> None:
+    """LEPC Rn: the address of this instruction. lift.py's call inliner consumes it as the
+    return address of the CALL that follows (returned to by RET.ABS.NODEC Rn off); any other use
+    reaches this handler and is refused, since code addresses do not exist in PTX."""
+    where = f"{i.addr:#x}"
+    raise LiftError(f"LEPC at {where} other than as a call's return address is not implemented")
 
 
 @handler("NOP")

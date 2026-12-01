@@ -13,12 +13,12 @@ Of the 169 Ampere/Ada mnemonics in the reference list:
 * 11 alias: uniform-datapath opcodes that share a handler with a validated
   vector opcode. ptxas decides when to use uniform registers and did not do so in any
   test kernel, even fully warp-uniform ones. Uniform operand decoding is covered by the
-  uniform forms that did appear (`UFLO.U32`, `UIADD3`, `ULDC`, `UMOV`, `USHF.L.U32`).
-* 6 untested: a handler exists, but no test kernel produces the
+  uniform forms that did appear (`UFLO.U32`, `UIADD3`, `ULDC`, `UMOV`, `USHF.L.U32`, `USHF.R.S32.HI`).
+* 7 untested: a handler exists, but no test kernel produces the
   instruction. The table gives the reason for each.
 * 4 refused: the handler rejects the instruction on purpose and gives
   the reason.
-* 74 absent: no handler. A kernel containing one is rejected with the
+* 73 absent: no handler. A kernel containing one is rejected with the
   opcode named.
 
 Only `validated` means the instruction has been checked against NVIDIA's output.
@@ -51,7 +51,7 @@ The `dec` column marks mnemonics found by source 2.
 | `FFMA` | validated | 14 | y | `.FTZ`, `.RM`, `.RP`, `.RZ`, `.SAT` |
 | `FFMA32I` | absent | -- |  |  |
 | `FMNMX` | validated | 3 | y | `.FTZ` |
-| `FMUL` | validated | 5 | y | `.FTZ`, `.RM`, `.RP`, `.RZ`, `.SAT` |
+| `FMUL` | validated | 13 | y | `.FTZ`, `.RM`, `.RP`, `.RZ`, `.SAT` |
 | `FMUL32I` | absent | -- |  |  |
 | `FSEL` | validated | 1 | y |  |
 | `FSET` | validated | 2 | y | `.BF`, `.F32`, `.F64`, `.FTZ` |
@@ -79,24 +79,24 @@ The `dec` column marks mnemonics found by source 2.
 | `FLO` | validated | 3 | y | `.NZ`, `.S32`, `.SH`, `.U32` |
 | `IABS` | validated | 2 | y | `.S32`, `.U32` |
 | `IADD` | absent | -- |  |  |
-| `IADD3` | validated | 20 | y | `.X` |
+| `IADD3` | validated | 23 | y | `.X` |
 | `IADD32I` | absent | -- |  |  |
-| `IDP` | validated | 4 | y | `.2A`, `.4A`, `.HI`, `.LO`, `.S16`, `.S8`, `.U16`, `.U8` |
+| `IDP` | validated | 5 | y | `.2A`, `.4A`, `.HI`, `.LO`, `.S16`, `.S8`, `.U16`, `.U8` |
 | `IDP4A` | absent | -- |  | integer dot product, as IDP |
-| `IMAD` | validated | 133 | y |  |
+| `IMAD` | validated | 150 | y |  |
 | `IMMA` | absent | -- | y | tensor core, as HMMA |
 | `IMNMX` | validated | 4 | y | `.S32`, `.U32` |
 | `IMUL` | absent | -- |  |  |
 | `IMUL32I` | absent | -- |  |  |
 | `ISCADD` | absent | -- |  |  |
 | `ISCADD32I` | absent | -- |  |  |
-| `ISETP` | validated | 78 | y | `.AND`, `.EX`, `.U32` |
-| `LEA` | validated | 25 | y | `.HI`, `.SX32`, `.U32`, `.X` |
+| `ISETP` | validated | 84 | y | `.AND`, `.EX`, `.U32` |
+| `LEA` | validated | 32 | y | `.HI`, `.SX32`, `.U32`, `.X` |
 | `LOP` | absent | -- |  |  |
-| `LOP3` | validated | 21 | y | `.LUT` |
+| `LOP3` | validated | 23 | y | `.LUT` |
 | `LOP32I` | absent | -- |  |  |
 | `POPC` | validated | 4 | y | `.S32`, `.U32` |
-| `SHF` | validated | 35 | y | `.CLAMP`, `.HI`, `.L`, `.LO`, `.R`, `.S32`, `.S64`, `.U32`, `.U64`, `.W`, `.WRAP` |
+| `SHF` | validated | 36 | y | `.CLAMP`, `.HI`, `.L`, `.LO`, `.R`, `.S32`, `.S64`, `.U32`, `.U64`, `.W`, `.WRAP` |
 | `SHL` | absent | -- |  |  |
 | `SHR` | absent | -- |  |  |
 | `VABSDIFF` | absent | -- | y |  |
@@ -120,10 +120,10 @@ The `dec` column marks mnemonics found by source 2.
 
 | opcode | state | lifts | dec | modifiers accepted / why absent |
 | --- | --- | --- | --- | --- |
-| `MOV` | validated | 22 | y | `.32I` |
+| `MOV` | validated | 26 | y | `.32I` |
 | `MOV32I` | absent | -- |  |  |
 | `MOVM` | absent | -- | y | tensor-core matrix move, only emitted alongside the MMA instructions |
-| `PRMT` | validated | 5 | y |  |
+| `PRMT` | validated | 6 | y |  |
 | `SEL` | validated | 5 | y |  |
 | `SGXT` | absent | -- | y |  |
 | `SHFL` | validated | 3 | y |  |
@@ -149,11 +149,11 @@ The `dec` column marks mnemonics found by source 2.
 | `CCTLT` | absent | -- |  | cache control, as CCTL |
 | `ERRBAR` | absent | -- | y | error barrier; emitted only by debug builds |
 | `LD` | validated | 1 | y | `.U`, `.ZD` |
-| `LDC` | validated | 2 | y | `.32`, `.64` |
-| `LDG` | validated | 37 | y | `.U`, `.ZD` |
+| `LDC` | validated | 4 | y | `.32`, `.64`, `.S16`, `.S8`, `.U16`, `.U8` |
+| `LDG` | validated | 45 | y | `.U`, `.ZD` |
 | `LDGDEPBAR` | absent | -- | y |  |
 | `LDGSTS` | absent | -- |  | asynchronous global-to-shared copy; needs cp.async plus its commit/wait group state, which ZLUDA does not implement |
-| `LDL` | validated | 1 | y | `.LU`, `.U`, `.ZD` |
+| `LDL` | validated | 4 | y | `.LU`, `.U`, `.ZD` |
 | `LDS` | validated | 4 | y | `.U`, `.ZD` |
 | `LDSM` | absent | -- | y | tensor-core shared-memory matrix load, only emitted alongside HMMA |
 | `MATCH` | absent | -- | y |  |
@@ -161,8 +161,8 @@ The `dec` column marks mnemonics found by source 2.
 | `QSPC` | absent | -- | y | generic-pointer space query; not emitted by any kernel here |
 | `RED` | validated | 7 |  |  |
 | `ST` | validated | 1 |  | `.U` |
-| `STG` | validated | 35 |  | `.U` |
-| `STL` | validated | 1 |  | `.LU`, `.U`, `.ZD` |
+| `STG` | validated | 41 |  | `.U` |
+| `STL` | validated | 3 |  | `.LU`, `.U`, `.ZD` |
 | `STS` | validated | 6 |  | `.U`, `.ZD` |
 
 ## Uniform datapath  (7/29 validated)
@@ -180,7 +180,7 @@ The `dec` column marks mnemonics found by source 2.
 | `UIADD3` *(uniform alias)* | validated | 3 |  | `.X` |
 | `UIMAD` *(uniform alias)* | alias | -- |  |  |
 | `UISETP` *(uniform alias)* | alias | -- |  | `.AND`, `.EX`, `.U32` |
-| `ULDC` | validated | 38 | y | `.32`, `.64`, `.S16`, `.S8`, `.U16`, `.U8` |
+| `ULDC` | validated | 45 | y | `.32`, `.64`, `.S16`, `.S8`, `.U16`, `.U8` |
 | `ULEA` *(uniform alias)* | alias | -- |  | `.HI`, `.SX32`, `.U32`, `.X` |
 | `ULOP` | absent | -- |  |  |
 | `ULOP3` *(uniform alias)* | alias | -- |  | `.LUT` |
@@ -194,7 +194,7 @@ The `dec` column marks mnemonics found by source 2.
 | `UR2UP` | absent | -- |  |  |
 | `USEL` *(uniform alias)* | alias | -- |  |  |
 | `USGXT` | absent | -- |  |  |
-| `USHF` *(uniform alias)* | validated | 1 |  | `.CLAMP`, `.HI`, `.L`, `.LO`, `.R`, `.S32`, `.S64`, `.U32`, `.U64`, `.W`, `.WRAP` |
+| `USHF` *(uniform alias)* | validated | 2 |  | `.CLAMP`, `.HI`, `.L`, `.LO`, `.R`, `.S32`, `.S64`, `.U32`, `.U64`, `.W`, `.WRAP` |
 | `USHL` | absent | -- |  |  |
 | `USHR` | absent | -- |  |  |
 | `VOTEU` | validated | 2 | y |  |
@@ -220,14 +220,14 @@ The `dec` column marks mnemonics found by source 2.
 | --- | --- | --- | --- | --- |
 | `BMOV` | absent | -- |  |  |
 | `BPT` | absent | -- |  | breakpoint/trap; emitted only by debug builds |
-| `BRA` | validated | 37 |  | `.CONV`, `.DIV`, `.U` |
+| `BRA` | validated | 43 |  | `.CONV`, `.DIV`, `.U` |
 | `BREAK` | absent | 1 |  |  |
 | `BRX` | refused | -- |  |  |
 | `BRXU` | absent | -- |  | indirect relative branch, as JMX |
 | `BSSY` | validated | 3 |  |  |
 | `BSYNC` | validated | 3 |  |  |
 | `CALL` | absent | 2 |  |  |
-| `EXIT` | validated | 37 |  |  |
+| `EXIT` | validated | 43 |  |  |
 | `JMP` | refused | -- |  |  |
 | `JMX` | refused | -- |  |  |
 | `JMXU` | absent | -- |  | indirect absolute jump, as JMX |
@@ -247,10 +247,10 @@ The `dec` column marks mnemonics found by source 2.
 | `CS2R` | validated | 1 | y | `.32`, `.64` |
 | `DEPBAR` | absent | -- |  |  |
 | `GETLMEMBASE` | absent | -- | y | local memory window base; paired with the local memory window, below |
-| `LEPC` | absent | -- | y |  |
-| `NOP` | validated | 37 | y |  |
+| `LEPC` | untested | -- | y | only TensorRT's cuDNN-style kernels use it, as LEPC Rn; CALL.REL.NOINC; ... RET.ABS.NODEC Rn 0x20, while ptxas returns from calls with RET.REL.NODEC. Checked by synthetic-SASS tests, which also check that any other return target is refused |
+| `NOP` | validated | 43 | y |  |
 | `PMTRIG` | absent | -- | y | performance monitor trigger; no numerical effect |
-| `S2R` | validated | 37 | y |  |
+| `S2R` | validated | 43 | y |  |
 | `SETCTAID` | absent | -- | y | graphics/driver-internal CTA id override; not reachable from CUDA C++ |
 | `SETLMEMBASE` | absent | -- |  | local memory window base, as GETLMEMBASE |
 | `VOTE` | validated | 1 | y |  |
@@ -270,7 +270,7 @@ C++ does not produce.
 
 ## Exercised instruction forms, with modifiers
 
-176 distinct opcode-and-modifier forms were lifted and checked in
+195 distinct opcode-and-modifier forms were lifted and checked in
 validation and fuzzing. Modifiers often change behaviour completely (`IMAD.HI` and
 `IMAD.WIDE` are different operations), so this is a more useful count than opcodes alone.
 
@@ -280,23 +280,26 @@ ATOMS.ADD  BAR.SYNC.DEFER_BLOCKING  BMSK  BMSK.W  BRA  BREAK  BREV  BSSY  BSYNC
 CALL.REL.NOINC  CS2R  DADD  DFMA  DMUL  DMUL.RP  DSETP.GTU.AND  DSETP.MAX.AND  DSETP.MIN.AND
 DSETP.NAN.AND  EXIT  F2F.F32.F64  F2F.F64.F32  F2FP.PACK_AB  F2I.FTZ.U32.TRUNC.NTZ
 F2I.TRUNC.NTZ  FADD  FADD.FTZ  FCHK  FFMA  FFMA.RM  FFMA.RP  FFMA.RZ  FLO.U32  FLO.U32.SH
-FMNMX  FMNMX.NAN  FMUL  FMUL.FTZ  FRND.CEIL  FRND.FLOOR  FRND.TRUNC  FSEL  FSET.BF.LE.AND
-FSET.BF.NAN.AND  FSETP.EQ.AND  FSETP.GE.AND  FSETP.GE.OR  FSETP.GEU.AND  FSETP.GEU.FTZ.AND
-FSETP.GT.AND  FSETP.GT.OR  FSETP.GT.XOR  FSETP.GTU.AND  FSETP.GTU.FTZ.AND  FSETP.LTU.AND
-FSETP.NAN.AND  FSETP.NEU.AND  FSETP.NEU.FTZ.AND  HADD2  HADD2.F32  HFMA2  HMNMX2  HMUL2
-HSET2.BF.GT.AND  HSET2.EQ.AND  HSET2.GT.AND  HSET2.LE.AND  I2F.RP  I2F.S16  I2F.S8  I2F.U16
-I2F.U32.RP  I2F.U8  I2FP.F32.S32  I2FP.F32.U32  IABS  IADD3  IADD3.X  IDP.2A.HI.S16.S8
-IDP.2A.LO.S16.S8  IDP.4A.S8.S8  IDP.4A.U8.U8  IMAD  IMAD.HI  IMAD.HI.U32  IMAD.IADD
+FMNMX  FMNMX.NAN  FMUL  FMUL.D2  FMUL.D4  FMUL.D8  FMUL.FTZ  FMUL.FTZ.D2  FMUL.FTZ.D4
+FMUL.FTZ.D8  FRND.CEIL  FRND.FLOOR  FRND.TRUNC  FSEL  FSET.BF.LE.AND  FSET.BF.NAN.AND
+FSETP.EQ.AND  FSETP.GE.AND  FSETP.GE.OR  FSETP.GEU.AND  FSETP.GEU.FTZ.AND  FSETP.GT.AND
+FSETP.GT.OR  FSETP.GT.XOR  FSETP.GTU.AND  FSETP.GTU.FTZ.AND  FSETP.LTU.AND  FSETP.NAN.AND
+FSETP.NEU.AND  FSETP.NEU.FTZ.AND  HADD2  HADD2.F32  HFMA2  HMNMX2  HMUL2  HSET2.BF.GT.AND
+HSET2.EQ.AND  HSET2.GT.AND  HSET2.LE.AND  I2F.RP  I2F.S16  I2F.S8  I2F.U16  I2F.U32.RP
+I2F.U8  I2FP.F32.S32  I2FP.F32.U32  IABS  IADD3  IADD3.X  IDP.2A.HI.S16.S8  IDP.2A.LO.S16.S8
+IDP.2A.LO.S16.U8  IDP.4A.S8.S8  IDP.4A.U8.U8  IMAD  IMAD.HI  IMAD.HI.U32  IMAD.IADD
 IMAD.MOV  IMAD.MOV.U32  IMAD.SHL.U32  IMAD.U32  IMAD.WIDE  IMAD.WIDE.U32  IMAD.X  IMNMX
 IMNMX.U32  ISETP.EQ.AND  ISETP.EQ.OR  ISETP.EQ.U32.AND  ISETP.GE.AND  ISETP.GE.AND.EX
 ISETP.GE.OR  ISETP.GE.U32.AND  ISETP.GE.U32.OR  ISETP.GT.AND  ISETP.GT.OR  ISETP.GT.U32.AND
 ISETP.GT.U32.OR  ISETP.LE.U32.AND  ISETP.LT.AND  ISETP.NE.AND  ISETP.NE.OR  ISETP.NE.U32.AND
-LD.E  LDC  LDG.E  LDG.E.128  LDL  LDS  LDS.U16  LEA  LEA.HI  LEA.HI.SX32  LEA.HI.X  LOP3.LUT
-MEMBAR.SC.CTA  MOV  MUFU.RCP  MUFU.RCP64H  MUFU.RSQ  NOP  P2R  PLOP3.LUT  POPC  PRMT
-RED.E.ADD.F32.FTZ.RN.STRONG.GPU  RED.E.ADD.STRONG.GPU  RED.E.AND.STRONG.GPU
-RED.E.MAX.S32.STRONG.GPU  RED.E.MIN.S32.STRONG.GPU  RED.E.OR.STRONG.GPU
-RED.E.XOR.STRONG.GPU  REDUX  REDUX.MAX.S32  REDUX.MIN.S32  REDUX.OR  REDUX.XOR
-RET.REL.NODEC  S2R  SEL  SHF.L.U32  SHF.L.U64.HI  SHF.L.W.U32  SHF.R.S32.HI  SHF.R.U32.HI
-SHF.R.W.S32.HI  SHF.R.W.U32.HI  SHFL.BFLY  SHFL.IDX  ST.E  STG.E  STG.E.128  STL.128  STS
-STS.U16  UFLO.U32  UIADD3  ULDC  ULDC.64  UMOV  USHF.L.U32  VOTE.ANY  VOTEU.ANY
+LD.E  LDC  LDC.U16  LDC.U8  LDG.E  LDG.E.128  LDG.E.LTC128B.CONSTANT  LDG.E.LTC256B
+LDG.E.LTC64B  LDL  LDL.S8  LDL.U16  LDL.U8  LDS  LDS.U16  LEA  LEA.HI  LEA.HI.SX32  LEA.HI.X
+LEA.HI.X.SX32  LOP3.LUT  MEMBAR.SC.CTA  MOV  MUFU.RCP  MUFU.RCP64H  MUFU.RSQ  NOP  P2R
+PLOP3.LUT  POPC  PRMT  RED.E.ADD.F32.FTZ.RN.STRONG.GPU  RED.E.ADD.STRONG.GPU
+RED.E.AND.STRONG.GPU  RED.E.MAX.S32.STRONG.GPU  RED.E.MIN.S32.STRONG.GPU
+RED.E.OR.STRONG.GPU  RED.E.XOR.STRONG.GPU  REDUX  REDUX.MAX.S32  REDUX.MIN.S32  REDUX.OR
+REDUX.XOR  RET.REL.NODEC  S2R  SEL  SHF.L.U32  SHF.L.U64.HI  SHF.L.W.U32  SHF.R.S32.HI
+SHF.R.U32.HI  SHF.R.W.S32.HI  SHF.R.W.U32.HI  SHFL.BFLY  SHFL.IDX  ST.E  STG.E  STG.E.128
+STL.128  STL.64  STL.U8  STS  STS.U16  UFLO.U32  UIADD3  ULDC  ULDC.64  UMOV  USHF.L.U32
+USHF.R.S32.HI  VOTE.ANY  VOTEU.ANY
 ```

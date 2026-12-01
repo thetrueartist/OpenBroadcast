@@ -623,6 +623,7 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     def emit_range(lo: int, hi: int, depth: int) -> None:
         if depth > 4:
             raise LiftError("inlined subroutines nested more than 4 deep")
+        lepc = None  # (register, return offset) captured by an LEPC for the next CALL
         for idx in range(lo, hi):
             instr = kernel.instrs[idx]
             for lbl in index_to_labels.get(idx, []):
@@ -647,6 +648,20 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.mufu_src))};")
             if instr.op == "NOP":
                 continue
+            if instr.op == "LEPC":
+                # LEPC Rn; CALL.REL.NOINC sub ... RET.ABS.NODEC Rn off: the subroutine returns
+                # to the LEPC's own address plus off. Inlining gives the call its own
+                # continuation, so the address itself is never needed, and is not modelled.
+                nxt = kernel.instrs[idx + 1] if idx + 1 < hi else None
+                dst = instr.operands[0] if instr.operands else None
+                if (nxt is None or nxt.op != "CALL" or not isinstance(dst, Reg)
+                        or (instr.pred is not None and not instr.pred.is_true)
+                        or (nxt.pred is not None and not nxt.pred.is_true)):
+                    raise LiftError(f"{instr}: LEPC other than as the return address of the "
+                                    "call that follows it is not implemented")
+                ret_addr = kernel.instrs[idx + 2].addr if idx + 2 < len(kernel.instrs) else None
+                lepc = (dst.num, None if ret_addr is None else ret_addr - instr.addr)
+                continue
             if instr.op == "CALL":
                 target = next((o.name for o in instr.operands if isinstance(o, sassir.Label)),
                               None)
@@ -669,14 +684,27 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     continue
                 instance[0] += 1
                 sub_lo, sub_hi = subroutine_range(kernel.labels[target])
+                if lepc is not None:
+                    clobber = next((x for x in kernel.instrs[sub_lo:sub_hi]
+                                    if x.operands and isinstance(x.operands[0], Reg)
+                                    and x.operands[0].num in (lepc[0], lepc[0] + 1)
+                                    and x.op not in ("RET", "STG", "STS", "STL", "ST", "RED", "ATOM")),
+                                   None)
+                    if clobber is not None:
+                        raise LiftError(f"{target} overwrites R{lepc[0]}, the return address "
+                                        f"its caller's LEPC put there ({clobber})")
                 saved_prefix, saved_return = b.label_prefix, b.return_label
+                saved_check = b.return_check
                 b.label_prefix = f"{saved_prefix}in{instance[0]}_"
                 cont = f"{b.label_prefix}ret"
                 b.return_label = cont
+                b.return_check = lepc
+                lepc = None
                 b.comment(f"inlined {target} (call site {instance[0]})")
                 emit_range(sub_lo, sub_hi, depth + 1)
                 b.body.append(cont + ":")
                 b.label_prefix, b.return_label = saved_prefix, saved_return
+                b.return_check = saved_check
                 res.translated += 1
                 continue
             before = len(b.body)

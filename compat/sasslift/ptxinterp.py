@@ -22,7 +22,8 @@ import re
 import struct
 from dataclasses import dataclass, field
 
-from exactmath import fma
+from exactmath import fma, is_f32_midpoint, round_to
+from fractions import Fraction
 
 MASK = {1: 0x1, 8: 0xFF, 16: 0xFFFF, 32: 0xFFFFFFFF, 64: 0xFFFFFFFFFFFFFFFF}
 
@@ -121,6 +122,11 @@ def _int_to_f32_bits(x: int, rounding: str) -> int:
     if rounding == "rm" and nearest > x:
         return _f32_bits(math.nextafter(nearest, -math.inf))
     return _f32_bits(nearest)
+
+
+def _flush_subnormal(x: float) -> float:
+    """.ftz: a binary32 subnormal becomes a zero of the same sign."""
+    return math.copysign(0.0, x) if x != 0 and abs(x) < 1.1754943508222875e-38 else x
 
 
 def _signed(v: int, width: int) -> int:
@@ -268,7 +274,7 @@ def parse_ptx(text: str, entry: str | None = None) -> Program:
             if stmt.endswith(":"):
                 prog.labels[stmt[:-1].strip()] = len(prog.insns)
                 continue
-            lm = re.match(r"([\w$.]+):\s*(.+)$", stmt)
+            lm = re.match(r"([\w$.]+):(?!:)\s*(.+)$", stmt)   # not the `::` of L2::128B
             if lm and not lm.group(1).replace(".", "").isdigit():
                 prog.labels[lm.group(1)] = len(prog.insns)
                 stmt = lm.group(2).strip()
@@ -555,14 +561,22 @@ class Interpreter:
             raise InterpError("trap: the kernel aborted")
 
         if op == "ld":
-            if "param" in mods:
-                data = self.load(a[1], w // 8)
-            else:
-                nvec = next((int(m[1:]) for m in mods if re.match(r"^v[24]$", m)), 1)
-                data = self.load(a[1], (w // 8) * nvec)
-                if nvec > 1:
-                    self.write(a[0], int.from_bytes(data, "little"), w * nvec)
-                    return pc + 1
+            nvec = next((int(m[1:]) for m in mods if re.match(r"^v[24]$", m)), 1)
+            data = self.load(a[1], (w // 8) * nvec)
+            if nvec > 1:
+                # each element into its own register, widened (and sign-extended for s8/s16) to
+                # that register's width, as for a scalar load; ld.param.v2.u8 is one example
+                names = _split_args(a[0].strip().strip("{}"))
+                if len(names) != nvec:
+                    raise InterpError(f"vector load into {a[0]!r}")
+                for k, name in enumerate(names):
+                    name = name.strip()
+                    v = int.from_bytes(data[k * (w // 8):(k + 1) * (w // 8)], "little")
+                    rw = self.p.width_of(name)
+                    if ty in ("s8", "s16"):
+                        v = _signed(v, w) & MASK[max(rw, w)]
+                    self.write(name, v, max(w, rw) if w < 32 else w)
+                return pc + 1
             v = int.from_bytes(data, "little")
             if ty in ("s8", "s16"):
                 v = _signed(v, w) & MASK[self.p.width_of(a[0])]
@@ -887,7 +901,14 @@ class Interpreter:
         a = i.args
         if self._is_float(ty):
             xs = [self._rdf(t, ty) for t in a[1:]]
-            if op == "add":
+            ftz = "ftz" in mods and ty == "f32"
+            if ftz:
+                xs = [_flush_subnormal(x) for x in xs]
+            mode = next((m for m in mods if m in ("rn", "rz", "rm", "rp")), "rn")
+            exact = self._exact_float(op, xs, ty, mode, mods)
+            if exact is not None:
+                v = exact
+            elif op == "add":
                 v = xs[0] + xs[1]
             elif op == "sub":
                 v = xs[0] - xs[1]
@@ -907,8 +928,12 @@ class Interpreter:
                 v = -xs[0]
             else:
                 raise InterpError(f"float {op}")
-            if ty == "f32":
+            if ty == "f32" and exact is None:
                 v = _bits_f32(_f32_bits(v))  # round through single precision
+            if ftz:
+                v = _flush_subnormal(v)
+            if "sat" in mods:
+                v = 0.0 if math.isnan(v) else min(max(v, 0.0), 1.0)
             self._wrf(a[0], v, ty)
             return pc + 1
         signed = ty.startswith("s")
@@ -949,6 +974,36 @@ class Interpreter:
         out_w = src_w * 2 if wide else src_w
         self.write(a[0], r & MASK[out_w], out_w)
         return pc + 1
+
+    @staticmethod
+    def _exact_float(op: str, xs: list[float], ty: str, mode: str, mods: list[str]) -> float | None:
+        """The once-rounded result where computing in double and rounding again could differ:
+        every directed rounding mode, and f32 fma whose double result is an f32 midpoint.
+        None means the ordinary double computation is already correctly rounded."""
+        if op not in ("add", "sub", "mul", "mad", "fma", "div") or not all(map(math.isfinite, xs)):
+            return None
+        if op == "div" and ("approx" in mods or "full" in mods or xs[1] == 0):
+            return None
+        if mode == "rn":
+            if ty != "f32" or op not in ("mad", "fma") or not is_f32_midpoint(fma(*xs)):
+                return None
+        f = [Fraction(x) for x in xs]
+        q = {"add": lambda: f[0] + f[1], "sub": lambda: f[0] - f[1], "mul": lambda: f[0] * f[1],
+             "mad": lambda: f[0] * f[1] + f[2], "fma": lambda: f[0] * f[1] + f[2],
+             "div": lambda: f[0] / f[1]}[op]()
+        if q != 0:
+            return round_to(q, ty, mode)
+        # An exact zero: products and quotients keep the sign of the operation; a sum of
+        # opposite-signed terms is +0, or -0 when rounding towards -inf.
+        if op in ("mul", "div"):
+            return math.copysign(0.0, xs[0]) * math.copysign(1.0, xs[1])
+        terms = ([xs[0], xs[1]] if op == "add" else [xs[0], -xs[1]] if op == "sub"
+                 else [math.copysign(0.0, xs[0]) * math.copysign(1.0, xs[1]) if xs[0] * xs[1] == 0
+                       else xs[0] * xs[1], xs[2]])
+        signs = {math.copysign(1.0, t) for t in terms}
+        if len(signs) == 1 and all(t == 0 for t in terms):
+            return math.copysign(0.0, signs.pop())
+        return -0.0 if mode == "rm" else 0.0
 
     def _logic(self, i: Insn, pc: int, op: str, ty: str, w: int) -> int:
         a = i.args

@@ -1942,19 +1942,34 @@ extern "C" __global__ void ks(int n, P p, int *out) {
     assert np.array_equal(outs[0], outs[1]) and list(outs[1]) == [3 * i + 100 for i in range(8)]
 
 
-def _run_synthetic_sass(lines: list[str], outputs: int) -> list[int]:
-    """Lift a hand-written single-thread SASS kernel whose only parameter is an output pointer,
-    run it in the interpreter and return the first `outputs` 32-bit words it stored."""
-    text = '\t.section\t.text.k,"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=16"\n' + "".join(
-        f"        /*{4 * n:04x}*/                   {line} ;\n" for n, line in enumerate(lines))
+def _lift_synthetic_sass(lines: list[str], struct: bytes = b""):
+    """Lift a hand-written SASS kernel (16 bytes per instruction, as on sm_86; a line ending in
+    ':' is a label). Parameters: an output pointer, then optionally a by-value struct."""
+    text, n = '\t.section\t.text.k,"ax",@progbits\n\t.sectioninfo\t@"SHI_REGISTERS=130"\n', 0
+    for line in lines:
+        if line.endswith(":"):
+            text += line + "\n"
+        else:
+            text += f"        /*{16 * n:04x}*/                   {line} ;\n"
+            n += 1
     kernel = sassir.parse_sass(text)[0]
-    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=8,
-                                   params=[toolchain.Param(ordinal=0, offset=0, size=8)])
-    res = lift.lift_kernel(kernel, layout)
+    params = [toolchain.Param(ordinal=0, offset=0, size=8)]
+    if struct:
+        params.append(toolchain.Param(ordinal=1, offset=8, size=len(struct)))
+    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=8 + len(struct), params=params)
+    return lift.lift_kernel(kernel, layout)
+
+
+def _run_synthetic_sass(lines: list[str], outputs: int, struct: bytes = b"") -> list[int]:
+    """Lift and run a single-thread synthetic kernel; returns the first `outputs` words stored."""
+    res = _lift_synthetic_sass(lines, struct)
     assert res.ok, res.error
     mem = ptxinterp.Memory()
     base = mem.alloc(4 * outputs)
-    ptxinterp.run_kernel(res.ptx, {"k_param_0": base.to_bytes(8, "little")}, mem, (1, 1, 1), (1, 1, 1))
+    params = {"k_param_0": base.to_bytes(8, "little")}
+    if struct:
+        params["k_param_1"] = struct
+    ptxinterp.run_kernel(res.ptx, params, mem, (1, 1, 1), (1, 1, 1))
     return [int.from_bytes(mem.read(base + 4 * n, 4), "little") for n in range(outputs)]
 
 
@@ -1984,3 +1999,56 @@ def test_r2p_refuses_unknown_selectors():
     b = _builder()
     with pytest.raises(ptxbuild.LiftError):
         isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ R2P PR, R5.H1, 0x18 ;"))
+
+
+_LEPC_MAIN = ["MOV R4, 0x5",
+              "LEPC R124", "CALL.REL.NOINC `(.L_sub)",
+              "IADD3 R4, R4, 0x1, RZ",
+              "LEPC R124", "CALL.REL.NOINC `(.L_sub)",
+              "MOV R2, c[0x0][0x160]", "MOV R3, c[0x0][0x164]", "STG.E [R2.64], R4", "EXIT",
+              ".L_sub:", "IMAD R4, R4, 0x3, RZ"]
+
+
+def test_lepc_call_returns_to_the_instruction_after_the_call():
+    """TensorRT's cuDNN-style kernels call a local subroutine as LEPC Rn; CALL.REL.NOINC, and
+    return with RET.ABS.NODEC Rn 0x20 (the LEPC's address plus two instructions). ptxas does
+    not emit this (its calls return with RET.REL.NODEC), so it is checked here directly."""
+    assert _run_synthetic_sass(_LEPC_MAIN + ["RET.ABS.NODEC R124 0x20"], 1) == [(5 * 3 + 1) * 3]
+
+
+def test_lepc_return_to_anywhere_else_is_refused():
+    wrong = _lift_synthetic_sass(_LEPC_MAIN + ["RET.ABS.NODEC R124 0x30"])
+    assert not wrong.ok and "absolute return" in wrong.error
+    clobber = _lift_synthetic_sass(_LEPC_MAIN[:-1] + ["MOV R124, 0x0", "RET.ABS.NODEC R124 0x20"])
+    assert not clobber.ok and "overwrites R124" in clobber.error
+    stray = _lift_synthetic_sass(["LEPC R124", "MOV R2, c[0x0][0x160]", "EXIT"])
+    assert not stray.ok and "LEPC" in stray.error
+
+
+_STRUCT16 = bytes(range(0x80, 0x90))
+
+
+def test_indexed_subword_constant_reads_extend_correctly():
+    """LDC.U8/.S8/.U16/.S16 c[0x0][Rn+off] as TensorRT's int8 kernels use them, from a 16-byte
+    by-value struct at parameter offset 8 (bank offset 0x168)."""
+    got = _run_synthetic_sass(
+        ["MOV R2, 0x8",
+         "LDC.U8 R5, c[0x0][R2+0x168]", "LDC.S8 R6, c[0x0][R2+0x168]",
+         "LDC.U16 R7, c[0x0][R2+0x168]", "LDC.S16 R8, c[0x0][R2+0x16a]",
+         "LDC R9, c[0x0][R2+0x164]",
+         "MOV R10, c[0x0][0x160]", "MOV R11, c[0x0][0x164]",
+         "STG.E [R10.64], R5", "STG.E [R10.64+0x4], R6", "STG.E [R10.64+0x8], R7",
+         "STG.E [R10.64+0xc], R8", "STG.E [R10.64+0x10], R9", "EXIT"], 5, _STRUCT16)
+    assert got == [0x88, 0xFFFFFF88, 0x8988, 0xFFFF8B8A, 0x87868584]
+
+
+def test_indexed_constant_read_outside_the_parameters_traps():
+    res = _lift_synthetic_sass(["MOV R2, 0x1000", "LDC.U8 R5, c[0x0][R2+0x168]",
+                                "MOV R10, c[0x0][0x160]", "MOV R11, c[0x0][0x164]",
+                                "STG.E [R10.64], R5", "EXIT"], _STRUCT16)
+    assert res.ok, res.error
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4)
+    with pytest.raises(ptxinterp.InterpError, match="trap"):
+        ptxinterp.run_kernel(res.ptx, {"k_param_0": base.to_bytes(8, "little"),
+                                       "k_param_1": _STRUCT16}, mem, (1, 1, 1), (1, 1, 1))
