@@ -42,6 +42,9 @@ QLabel#H2 {{ font-size: 16px; font-weight: 600; }}
 QLabel#H3 {{ font-size: 14px; font-weight: 600; }}
 QLabel#Muted {{ color: {c['text2']}; }}
 QLabel#Faint {{ color: {c['text3']}; font-size: 12px; }}
+QLabel#EngineNvidia {{ color: {c['ok']}; font-size: 12px; font-weight: 600; }}
+QLabel#EngineFallback {{ color: {c['warn']}; font-size: 12px; }}
+QLabel#EngineOpen {{ color: {c['text3']}; font-size: 12px; }}
 QLabel#Badge {{ background: {c['track']}; color: {c['text']}; border-radius: 8px; padding: 1px 7px;
      font-size: 10px; font-weight: 600; }}
 QLabel#BadgeAccent {{ background: {c['accent']}; color: {c['accent_text']}; border-radius: 8px; padding: 1px 7px;

@@ -10,6 +10,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from ..core import engines
+
 from ..core.log import get_logger
 from .vision import Face, VisionContext, guided_filter
 
@@ -40,9 +42,35 @@ def smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
 
 class VideoEffect:
     effect_id = ""
+    #: what runs this effect when OpenBroadcast's own engine does
+    open_detail = "OpenBroadcast's own processing"
+    #: why NVIDIA's engine never runs this effect, or None when it can (openbroadcast/nvidia)
+    nvidia_none: Optional[str] = "NVIDIA publishes no runtime model for this effect"
+    #: which engine processed the most recent frame (openbroadcast.core.engines)
+    last_engine: Optional[dict] = None
 
     def configure(self, params: dict) -> None:
         self.params = dict(params)
+
+    def why_not_nvidia(self, hub, err: Optional[Exception] = None, ar: bool = False) -> Optional[str]:
+        """Why OpenBroadcast's engine ran although NVIDIA's was chosen; None if it was not chosen."""
+        if not getattr(hub, "nvidia_requested", False):
+            return None
+        if err is not None:
+            return f"NVIDIA call failed: {type(err).__name__}: {err}"
+        if self.nvidia_none:
+            return self.nvidia_none
+        why = getattr(hub, "maxine_ar_unavailable" if ar else "maxine_unavailable", None)
+        return why or "NVIDIA's runtime is not loaded"
+
+    def used(self, engine: str, detail: str, fallback: Optional[str] = None) -> None:
+        self.last_engine = engines.info(engine, detail, fallback)
+
+    def engine_info(self, hub) -> dict:
+        """The engine of the last frame, or, before the first frame, the one that would run."""
+        if self.last_engine is not None:
+            return self.last_engine
+        return engines.info(engines.OPEN, self.open_detail, self.why_not_nvidia(hub))
 
     def process(self, frame: np.ndarray, ctx: VisionContext) -> np.ndarray:  # pragma: no cover
         return frame
@@ -54,6 +82,8 @@ class VideoEffect:
 # ------------------------------------------------------------ video denoise
 class VideoNoiseRemoval(VideoEffect):
     """Motion-adaptive temporal recursion + edge-preserving spatial filtering."""
+    open_detail = "temporal and spatial filter"
+    nvidia_none = None
 
     effect_id = "video_noise_removal"
 
@@ -69,11 +99,16 @@ class VideoNoiseRemoval(VideoEffect):
 
     def process(self, frame, ctx):
         maxine = getattr(ctx.hub, "maxine", None)
+        err = None
         if maxine is not None:
             try:
-                return maxine.denoise(frame, self.strength)
+                out = maxine.denoise(frame, self.strength)
+                self.used(engines.NVIDIA, "Denoising")
+                return out
             except Exception as e:  # noqa: BLE001
                 log.warning("NVIDIA Denoising failed (%s); using OpenBroadcast's", e)
+                err = e
+        self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(ctx.hub, err))
         s = self.strength
         f = frame.astype(np.float32)
         if self.prev is None or self.prev.shape != f.shape:
@@ -110,6 +145,8 @@ class VideoNoiseRemoval(VideoEffect):
 
 # ---------------------------------------------------------------- auto frame
 class AutoFrame(VideoEffect):
+    open_detail = "OpenBroadcast face detection and framing"
+    nvidia_none = None
     effect_id = "auto_frame"
 
     def __init__(self):
@@ -139,14 +176,17 @@ class AutoFrame(VideoEffect):
         h, w = frame.shape[:2]
         face = None
         ar = getattr(ctx.hub, "maxine_ar", None)
+        err = None
         if ar is not None:
             try:   # NVIDIA's FaceBoxDetection, largest face first
                 boxes = sorted(ar.face_boxes(frame), key=lambda b: -b[2] * b[3])
                 face = Face(np.array(boxes[0], np.float32), np.zeros((5, 2), np.float32), 1.0) if boxes else None
+                self.used(engines.NVIDIA, "FaceBoxDetection; framing by OpenBroadcast")
             except Exception as e:  # noqa: BLE001
                 log.warning("NVIDIA FaceBoxDetection failed (%s); using OpenBroadcast's", e)
-                ar = None
+                ar, err = None, e
         if ar is None:
+            self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(ctx.hub, err, ar=True))
             faces = ctx.faces()
             face = faces[0] if faces else None
         now = time.monotonic()
@@ -189,6 +229,8 @@ LEFT_EYE = dict(contour=[263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 
 class EyeContact(VideoEffect):
     """Geometric gaze redirection: moves each iris toward the eye's
     camera-facing position inside the eyelid aperture, refilling the sclera."""
+    open_detail = "landmark-based eye redirection"
+    nvidia_none = None
 
     effect_id = "eye_contact"
 
@@ -321,13 +363,17 @@ class EyeContact(VideoEffect):
 
     def process(self, frame, ctx):
         ar = getattr(ctx.hub, "maxine_ar", None)
+        err = None
         if ar is not None:
             try:   # NVIDIA's GazeRedirection returns the corrected frame
                 out = ar.eye_contact(frame)
                 ctx.rebind(out)
+                self.used(engines.NVIDIA, "GazeRedirection")
                 return out
             except Exception as e:  # noqa: BLE001
                 log.warning("NVIDIA GazeRedirection failed (%s); using OpenBroadcast's", e)
+                err = e
+        self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(ctx.hub, err, ar=True))
         face = ctx.primary_face(with_mesh=True)
         if face is None or face.mesh is None:
             self.fade = max(0.0, self.fade - 0.2)
@@ -434,6 +480,8 @@ class VirtualKeyLight(VideoEffect):
     body normal field derived from the person matte; shading comes from a
     warm/cool key + fill preset or a user-supplied HDRI (spherical harmonics).
     """
+    open_detail = "face-aware relighting"
+    nvidia_none = "NVIDIA publishes no runtime model for this effect"
 
     effect_id = "virtual_key_light"
     WORK_W = 320
@@ -538,6 +586,8 @@ class VirtualKeyLight(VideoEffect):
 # ------------------------------------------------------- virtual background
 class Background(VideoEffect):
     """Blur / replace / remove using the shared person matte."""
+    open_detail = "segmentation matte and compositing"
+    nvidia_none = None
 
     def __init__(self, effect_id: str):
         self.effect_id = effect_id
@@ -634,23 +684,38 @@ class Background(VideoEffect):
         inv = 1.0 - a
         fg = frame
         maxine = getattr(ctx.hub, "maxine", None)
+        err = None
         if self.effect_id == "background_blur" and maxine is not None:
             try:   # NVIDIA's BackgroundBlur composites the frame itself
-                return maxine.blur(frame, m, self.strength)
+                out = maxine.blur(frame, m, self.strength)
+                self.used(engines.NVIDIA, "GreenScreen matte, BackgroundBlur")
+                return out
             except Exception as e:  # noqa: BLE001
                 log.warning("NVIDIA BackgroundBlur failed (%s); using OpenBroadcast's blur", e)
+                err = e
         if maxine is not None and self.effect_id != "background_blur":
             # NVIDIA's own compositing (NVCVImage) with NVIDIA's matte; no light wrap
             try:
                 if self.effect_id == "background_replace":
                     b = self._background(w, h)
                     if b is not None:
-                        return maxine.composite(frame, m, b)
-                    return maxine.blur(frame, m, self.strength)
+                        out = maxine.composite(frame, m, b)
+                        self.used(engines.NVIDIA, "GreenScreen matte, NvCVImage_Composite")
+                        return out
+                    out = maxine.blur(frame, m, self.strength)
+                    self.used(engines.NVIDIA, "GreenScreen matte, BackgroundBlur (no image chosen)")
+                    return out
                 ctx.alpha = m
-                return maxine.remove(frame, m, self.fill)
+                out = maxine.remove(frame, m, self.fill)
+                self.used(engines.NVIDIA, "GreenScreen matte, NvCVImage_CompositeOverConstant")
+                return out
             except Exception as e:  # noqa: BLE001
                 log.warning("NVIDIA compositing failed (%s); using OpenBroadcast's", e)
+                err = e
+        matte = ("NVIDIA GreenScreen matte, " if ctx.hub.maxine is not None else
+                 f"{ctx.hub.segmenter_backend} matte, ")
+        self.used(engines.OPEN, matte + "OpenBroadcast compositing",
+                  self.why_not_nvidia(ctx.hub, err))
         if self.effect_id == "background_blur":
             bg = np.clip(self._blur(frame, m), 0, 255).astype(np.uint8)
         elif self.effect_id == "background_replace":
@@ -682,6 +747,8 @@ class Background(VideoEffect):
 
 # ------------------------------------------------------------------ vignette
 class Vignette(VideoEffect):
+    open_detail = "vignette shader"
+    nvidia_none = "NVIDIA publishes no runtime model for this effect"
     effect_id = "vignette"
 
     def __init__(self):
@@ -807,6 +874,8 @@ class SuperResolution(VideoEffect):
     compression artefacts and sharpens without the 'waxy' look of pure GAN
     output). Performance, or when the GPU can't keep up live: Lanczos/cubic +
     contrast-adaptive sharpening."""
+    open_detail = "OpenBroadcast upscaler"
+    nvidia_none = "NVIDIA's SuperRes runs in the hardware test but is not connected to this effect yet"
 
     effect_id = "video_super_resolution"
     AI_WEIGHT = 0.45

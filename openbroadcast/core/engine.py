@@ -234,11 +234,18 @@ class Engine:
         """NVIDIA's video models when the user chose them (Settings), else OpenBroadcast's."""
         if self.video is None:
             return
-        from ..nvidia import ar_engine, video_engine
+        from ..nvidia import load_ar_engine, load_video_engine
         s = self.state.settings()
         engine = s.get("video_engine", "openbroadcast")
-        self.video.runner.hub.set_maxine(video_engine(engine, s.get("nvidia_vfx_dir") or None))
-        self.video.runner.hub.set_maxine_ar(ar_engine(engine, s.get("nvidia_ar_dir") or None))
+        hub = self.video.runner.hub
+        vfx, why_vfx = load_video_engine(engine, s.get("nvidia_vfx_dir") or None)
+        ar, why_ar = load_ar_engine(engine, s.get("nvidia_ar_dir") or None)
+        hub.nvidia_requested = engine == "nvidia"
+        hub.maxine_unavailable, hub.maxine_ar_unavailable = why_vfx, why_ar
+        hub.set_maxine(vfx)
+        hub.set_maxine_ar(ar)
+        for eff in self.video.runner._effects.values():
+            eff.last_engine = None      # report the new engine from the next frame on
 
     def cameras(self, refresh: bool = False) -> list:
         from ..video.camera import list_cameras

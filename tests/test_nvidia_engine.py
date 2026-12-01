@@ -105,12 +105,16 @@ def test_chain_selects_the_engine_and_falls_back(runtime, monkeypatch):
     monkeypatch.delenv("OPENBROADCAST_NVIDIA_AFX", raising=False)
     nr = effects.create_effect("noise_removal", False, "nvidia", None)
     assert getattr(nr, "backend", "") != "nvidia-maxine"
+    assert "no NVIDIA Audio Effects folder" in nr.nvidia_fallback
+    assert "no model" in sv.nvidia_fallback
     chain = effects.AudioChain("microphone", allow_download=False, engine="nvidia", nvidia_dir=str(runtime))
     chain.update({"noise_removal": {"strength": 1.0}})
-    assert chain.backend_info() == {"noise_removal": "nvidia-maxine"}
+    assert chain.backend_info() == {"noise_removal": {"engine": "nvidia-maxine", "detail": "denoiser_48k",
+                                                      "fallback": None}}
     chain.reload(engine="openbroadcast")
     chain.update({"noise_removal": {"strength": 1.0}})
-    assert chain.backend_info()["noise_removal"] != "nvidia-maxine"
+    info = chain.backend_info()["noise_removal"]
+    assert info["engine"] == "openbroadcast" and info["fallback"] is None   # chosen, not a fallback
 
 
 def test_errors_name_the_status(runtime):
@@ -543,3 +547,95 @@ def test_audio_stack_runs_both_routes_together(runtime, tmp_path):
                        cwd=Path(__file__).resolve().parents[1])
     out = json.loads(r.stdout.strip().splitlines()[-1])
     assert r.returncode == 0 and out["status"] == "ok" and out["hops"] == 10, r.stdout + r.stderr
+
+
+def test_a_failing_nvidia_effect_is_replaced_and_says_why(monkeypatch):
+    """NVIDIA's runtime failing mid-stream: OpenBroadcast's model takes over that effect, the route
+    keeps producing audio, and the effect reports the fallback with its reason."""
+    import numpy as np
+    from openbroadcast.audio import effects
+
+    class _Broken:
+        backend = "nvidia-maxine"
+        effect_id = "noise_removal"
+        model_name = "denoiser_48k"
+        latency = 0
+        closed = False
+
+        def configure(self, params):
+            self.params = dict(params)
+
+        def process(self, x):
+            raise RuntimeError("cudaErrorLaunchFailure")
+
+        def reset(self):
+            pass
+
+        def close(self):
+            _Broken.closed = True
+
+    monkeypatch.setattr(effects, "_open_effect", lambda eid, dl: _Open(eid))
+    chain = effects.AudioChain("microphone", allow_download=False)
+    broken = _Broken()
+    broken.configure({"strength": 0.5})
+    chain._effects["noise_removal"] = broken
+    chain._active = [broken]
+    x = np.ones(480, np.float32)
+    assert np.array_equal(chain.process(x), x)
+    info = chain.backend_info()["noise_removal"]
+    assert info["engine"] == "openbroadcast"
+    assert "NVIDIA call failed" in info["fallback"] and "cudaErrorLaunchFailure" in info["fallback"]
+    assert _Broken.closed and not any(isinstance(e, _Broken) for e in chain._active)
+
+
+def test_video_effects_report_the_engine_of_their_last_frame():
+    import numpy as np
+    from openbroadcast.core import engines
+    from openbroadcast.video import effects as fx
+    from openbroadcast.video.vision import VisionHub
+
+    hub = VisionHub()
+    frame = np.zeros((48, 64, 3), np.uint8)
+    dn = fx.create_effect("video_noise_removal")
+    dn.configure({"strength": 0.5})
+    # OpenBroadcast's engine chosen: no fallback to report
+    assert dn.engine_info(hub) == engines.info(engines.OPEN, dn.open_detail)
+    # NVIDIA's chosen but not loadable: OpenBroadcast's runs, and says why
+    hub.nvidia_requested, hub.maxine_unavailable = True, "no NVIDIA Video Effects folder is set"
+    dn.process(frame, hub.context(frame))
+    assert dn.engine_info(hub)["engine"] == engines.OPEN
+    assert dn.engine_info(hub)["fallback"] == "no NVIDIA Video Effects folder is set"
+
+    class _Maxine:
+        fail = False
+
+        def denoise(self, f, s):
+            if self.fail:
+                raise RuntimeError("NVCV_ERR_CUDA")
+            return f
+
+        def close(self):
+            pass
+
+    m = _Maxine()
+    hub.set_maxine(m)
+    dn.process(frame, hub.context(frame))
+    assert dn.engine_info(hub) == engines.info(engines.NVIDIA, "Denoising")
+    m.fail = True
+    dn.process(frame, hub.context(frame))
+    info = dn.engine_info(hub)
+    assert info["engine"] == engines.OPEN and "NVCV_ERR_CUDA" in info["fallback"]
+    # an effect NVIDIA has no runtime model for never claims NVIDIA, and says so when it is chosen
+    kl = fx.create_effect("virtual_key_light")
+    assert kl.engine_info(hub)["engine"] == engines.OPEN
+    assert "no runtime model" in kl.engine_info(hub)["fallback"]
+    sr = fx.create_effect("video_super_resolution")
+    assert "not connected" in sr.engine_info(hub)["fallback"]
+
+
+def test_engine_text_never_calls_a_fallback_nvidia():
+    from openbroadcast.core import engines
+    text, kind = engines.describe(engines.info(engines.OPEN, "DeepFilterNet3", "no folder set"))
+    assert kind == "fallback" and "NVIDIA Maxine" not in text and "no folder set" in text
+    text, kind = engines.describe(engines.info(engines.NVIDIA, "denoiser_48k"))
+    assert kind == "nvidia" and "NVIDIA Maxine" in text

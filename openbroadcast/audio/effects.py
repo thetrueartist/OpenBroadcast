@@ -213,17 +213,28 @@ def create_effect(effect_id: str, allow_download: bool = True, engine: str = "op
     """`engine` "nvidia" uses NVIDIA's original model (openbroadcast/nvidia) when the runtime is
     configured and has one for this effect; otherwise, and on any failure, OpenBroadcast's own.
     The returned effect's `backend` names the engine that actually runs."""
+    reason = None
     if engine == "nvidia":
         from ..nvidia import afx_runtime_dir
+        from ..nvidia.afx import EFFECTS as NV_EFFECTS
         runtime = afx_runtime_dir(nvidia_dir)
-        if runtime is None:
-            log.warning("%s: NVIDIA engine selected but no Audio Effects runtime is configured", effect_id)
+        if effect_id not in NV_EFFECTS:
+            reason = "NVIDIA publishes no model for this effect"
+        elif runtime is None:
+            reason = "no NVIDIA Audio Effects folder is set (Settings > AI processing)"
         else:
             try:
                 from ..nvidia.afx import MaxineAudioEffect
                 return MaxineAudioEffect(effect_id, runtime)
             except Exception as e:  # noqa: BLE001
-                log.warning("%s: NVIDIA engine unavailable (%s); using OpenBroadcast's", effect_id, e)
+                reason = f"{type(e).__name__}: {e}"
+        log.warning("%s: NVIDIA engine not used (%s); using OpenBroadcast's", effect_id, reason)
+    eff = _open_effect(effect_id, allow_download)
+    eff.nvidia_fallback = reason
+    return eff
+
+
+def _open_effect(effect_id: str, allow_download: bool) -> AudioEffect:
     if effect_id in ("noise_removal", "speaker_noise_removal"):
         return NoiseRemoval(effect_id, allow_download)
     if effect_id in ("room_echo_removal", "speaker_echo_removal"):
@@ -290,18 +301,22 @@ class AudioChain:
         return sum(e.latency for e in self._active)
 
     def backend_info(self) -> dict:
+        """{effect id: engine info (openbroadcast.core.engines)} for every effect built so far."""
+        from ..core import engines
+        names = {"deepfilternet3": "DeepFilterNet3", "spectral": "spectral denoiser",
+                 "neural": "neural echo removal", "dsp": "DSP echo removal"}
         info = {}
         for eid, e in self._effects.items():
-            if getattr(e, "backend", "") == "nvidia-maxine":
-                info[eid] = "nvidia-maxine"
-            elif isinstance(e, NoiseRemoval):
-                info[eid] = e.backend
-            elif isinstance(e, StudioVoice):
-                info[eid] = f"{e._nr.backend}+{e._dr.backend}+dsp"
-            elif isinstance(e, RoomEchoRemoval):
-                info[eid] = e.backend
+            if getattr(e, "backend", "") == engines.NVIDIA:
+                info[eid] = engines.info(engines.NVIDIA, getattr(e, "model_name", ""))
+                continue
+            if hasattr(e, "_nr") and hasattr(e, "_dr"):   # studio voice: its two stages
+                detail = (f"{names.get(e._nr.backend, e._nr.backend)} + "
+                          f"{names.get(e._dr.backend, e._dr.backend)} + voice shaping")
             else:
-                info[eid] = "dsp"
+                b = getattr(e, "backend", "dsp")
+                detail = names.get(b, b)
+            info[eid] = engines.info(engines.OPEN, detail, getattr(e, "nvidia_fallback", None))
         return info
 
     def process(self, x: np.ndarray) -> np.ndarray:
@@ -311,8 +326,31 @@ class AudioChain:
             return x
         y = x
         for e in chain:
-            y = e.process(y)
+            try:
+                y = e.process(y)
+            except Exception as err:  # noqa: BLE001
+                if getattr(e, "backend", "") != "nvidia-maxine":
+                    raise
+                y = self._replace_failed(e, err).process(y)
         return y
+
+    def _replace_failed(self, failed, err: Exception) -> AudioEffect:
+        """NVIDIA's runtime failed mid-stream: OpenBroadcast's model takes over the effect, and
+        reports why, rather than the route going silent or the failure being hidden."""
+        reason = f"NVIDIA call failed: {type(err).__name__}: {err}"
+        log.warning("%s: %s; switching to OpenBroadcast's", failed.effect_id, reason)
+        eff = _open_effect(failed.effect_id, self.allow_download)
+        eff.nvidia_fallback = reason
+        eff.configure(getattr(failed, "params", None) or {})
+        eff.reset()
+        with self._lock:
+            self._effects[failed.effect_id] = eff
+            self._active = [eff if a is failed else a for a in self._active]
+        try:
+            failed.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return eff
 
 
 def process_offline(audio: np.ndarray, enabled: dict[str, dict], section: str = catalog.MICROPHONE,

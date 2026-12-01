@@ -277,6 +277,7 @@ class VisionContext:
                 except Exception as e:  # noqa: BLE001
                     log.warning("NVIDIA GreenScreen failed (%s); using OpenBroadcast's segmentation", e)
                     self.hub.set_maxine(None)
+                    self.hub.maxine_unavailable = f"NVIDIA GreenScreen failed: {type(e).__name__}: {e}"
             low = self.hub.segment(self.frame, mode)
             self._mask = refine_mask(self.frame, low) if low is not None else None
         return self._mask
@@ -313,6 +314,10 @@ class VisionHub:
         self.maxine = None
         #: NVIDIA's AR features (openbroadcast.nvidia.ar.MaxineAR): face boxes and eye contact
         self.maxine_ar = None
+        #: whether the user chose NVIDIA's engine, and why each runtime is not loaded if so
+        self.nvidia_requested = False
+        self.maxine_unavailable: Optional[str] = None
+        self.maxine_ar_unavailable: Optional[str] = None
         self._retired: list = []
 
     def set_maxine(self, maxine) -> None:

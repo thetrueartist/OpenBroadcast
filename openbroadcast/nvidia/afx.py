@@ -1,4 +1,4 @@
-"""NVIDIA Audio Effects (NvAFX) through its public C API, with ctypes.
+r"""NVIDIA Audio Effects (NvAFX) through its public C API, with ctypes.
 
 The declarations follow NVIDIA's MIT-licensed ``nvAudioEffects.h`` (Maxine AFX SDK), and the call
 sequence follows its ``effects_demo`` sample: create the effect, set the model path, load, query
@@ -161,6 +161,7 @@ class MaxineAudioEffect:
             raise KeyError(f"{effect_id}: no public NVIDIA model")
         self.effect_id = effect_id
         nv_effect, stem = EFFECTS[effect_id]
+        self.model_name = stem
         model = Path(runtime_dir) / "models" / f"{stem}.trtpkg"
         if not model.is_file():
             raise FileNotFoundError(model)
@@ -174,6 +175,7 @@ class MaxineAudioEffect:
         log.info("%s: NVIDIA %s, %d samples per frame", effect_id, stem, self.fx.frame)
 
     def configure(self, params: dict) -> None:
+        self.params = dict(params)
         self.fx.set_intensity(float(params.get("strength", 1.0)))
 
     def process(self, x: np.ndarray) -> np.ndarray:

@@ -265,6 +265,11 @@ class EffectCard(QFrame):
         if spec.guidance:
             g = label(spec.guidance, "Faint", wrap=True)
             lay.addWidget(g)
+        # which engine produced the effect's output (set while it runs; see set_engine)
+        self.engine_label = label("", "EngineOpen", wrap=True)
+        self.engine_label.hide()
+        lay.addWidget(self.engine_label)
+        self._engine_key = None
         self.params_box = QWidget()
         pl = QVBoxLayout(self.params_box)
         pl.setContentsMargins(0, 4, 0, 0)
@@ -284,6 +289,24 @@ class EffectCard(QFrame):
         lay.addWidget(self.params_box)
         self.params_box.setVisible(bool(values.get("enabled")) or not show_toggle)
         self._refresh_active()
+
+    def set_engine(self, info: Optional[dict]) -> None:
+        """Show which engine runs this effect: NVIDIA's original model, OpenBroadcast's, or
+        OpenBroadcast's because NVIDIA's could not run (with the reason)."""
+        from ..core import engines
+        key = None if not info else (info.get("engine"), info.get("detail"), info.get("fallback"))
+        if key == self._engine_key:
+            return
+        self._engine_key = key
+        if not info:
+            self.engine_label.hide()
+            return
+        text, kind = engines.describe(info)
+        self.engine_label.setObjectName({"nvidia": "EngineNvidia", "fallback": "EngineFallback"}.get(kind, "EngineOpen"))
+        self.engine_label.setText(text)
+        self.engine_label.style().unpolish(self.engine_label)
+        self.engine_label.style().polish(self.engine_label)
+        self.engine_label.show()
 
     def _refresh_active(self):
         self.setProperty("active", "true" if self.switch.isChecked() else "false")

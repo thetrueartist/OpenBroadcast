@@ -1,0 +1,35 @@
+"""Which engine produced each effect's output, for the interface and the status API.
+
+Every audio and video effect reports a dict:
+
+    {"engine": "nvidia-maxine" | "openbroadcast", "detail": str, "fallback": str | None}
+
+"nvidia-maxine" only when NVIDIA's own runtime processed the effect's most recent block or frame.
+When NVIDIA's engine was chosen but OpenBroadcast's ran instead (no runtime configured, the runtime
+failed to load, or a call failed), "fallback" says why, so a result from an open model is never
+presented as NVIDIA's.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+NVIDIA = "nvidia-maxine"
+OPEN = "openbroadcast"
+
+
+def info(engine: str, detail: str = "", fallback: Optional[str] = None) -> dict:
+    return {"engine": engine, "detail": detail, "fallback": fallback or None}
+
+
+def describe(i: Optional[dict]) -> tuple[str, str]:
+    """(text, kind) for the interface; kind is "nvidia", "fallback" or "open"."""
+    from ..i18n import tr
+    if not i:
+        return "", "open"
+    detail = i.get("detail") or ""
+    if i.get("engine") == NVIDIA:
+        return tr("Engine: NVIDIA Maxine, original model ({detail})", detail=detail), "nvidia"
+    if i.get("fallback"):
+        return (tr("Engine: OpenBroadcast ({detail}). NVIDIA's model was chosen but is not running: {reason}",
+                   detail=detail, reason=i["fallback"]), "fallback")
+    return tr("Engine: OpenBroadcast ({detail})", detail=detail), "open"

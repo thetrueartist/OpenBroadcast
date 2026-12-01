@@ -572,5 +572,26 @@ class LivePage(QWidget):
                 self._vsr_warned = True
                 e.notify(tr("No higher resolution available: the camera already matches or exceeds the selected "
                             "Video super resolution output."), "info", "VSR_PASSTHROUGH")
+        self._show_engines()
         from ..core import inference
         self.status_chip.setText(tr("AI backend: {backend}", backend=inference.describe_backend()))
+
+    def _show_engines(self):
+        """Each enabled effect's card says which engine processed it (NVIDIA's original model or
+        OpenBroadcast's, and why OpenBroadcast's if NVIDIA's was chosen)."""
+        e = self.engine
+        found: dict = {}
+        for route in (e.mic_route, e.speaker_route):
+            if route is not None:
+                try:
+                    active = set(route.chain.active_ids)
+                    found.update({k: v for k, v in route.chain.backend_info().items() if k in active})
+                except Exception:  # noqa: BLE001
+                    pass
+        if e.video is not None:
+            try:
+                found.update(e.video.runner.engine_info())
+            except Exception:  # noqa: BLE001
+                pass
+        for eid, card in list(self.cards.items()) + list(getattr(self, "vb_cards", {}).items()):
+            card.set_engine(found.get(eid))

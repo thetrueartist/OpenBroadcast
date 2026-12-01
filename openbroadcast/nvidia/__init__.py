@@ -9,6 +9,7 @@ this repository.
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Optional
@@ -36,23 +37,27 @@ def vfx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-def video_engine(setting_engine: str, setting_dir: Optional[str]):
-    """NVIDIA's video models if chosen and loadable, else None (OpenBroadcast's own run)."""
+def load_video_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
+    """(NVIDIA's video models, None) if chosen and loadable; (None, why not) if chosen but not
+    loadable; (None, None) if OpenBroadcast's engine is chosen."""
     if setting_engine != "nvidia":
-        return None
+        return None, None
     runtime = vfx_runtime_dir(setting_dir)
     if runtime is None:
-        import logging
-        logging.getLogger("openbroadcast.nvidia").warning(
-            "NVIDIA video engine selected but no Video Effects runtime is configured")
-        return None
+        why = "no NVIDIA Video Effects folder is set (Settings > AI processing)"
+        logging.getLogger("openbroadcast.nvidia").warning("NVIDIA video engine: %s", why)
+        return None, why
     try:
         from .vfx import MaxineVideo
-        return MaxineVideo(runtime)
+        return MaxineVideo(runtime), None
     except Exception as e:  # noqa: BLE001
-        import logging
         logging.getLogger("openbroadcast.nvidia").warning("NVIDIA video engine unavailable (%s)", e)
-        return None
+        return None, f"NVIDIA Video Effects did not load: {type(e).__name__}: {e}"
+
+
+def video_engine(setting_engine: str, setting_dir: Optional[str]):
+    """NVIDIA's video models if chosen and loadable, else None (OpenBroadcast's own run)."""
+    return load_video_engine(setting_engine, setting_dir)[0]
 
 
 def ar_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
@@ -63,17 +68,21 @@ def ar_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-def ar_engine(setting_engine: str, setting_dir: Optional[str]):
-    """NVIDIA's AR features (auto frame, eye contact) with the NVIDIA video engine, else None."""
+def load_ar_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
+    """As load_video_engine, for NVIDIA's AR features (auto frame, eye contact)."""
     if setting_engine != "nvidia":
-        return None
+        return None, None
     runtime = ar_runtime_dir(setting_dir)
     if runtime is None:
-        return None
+        return None, "no NVIDIA AR folder is set (Settings > AI processing)"
     try:
         from .ar import MaxineAR
-        return MaxineAR(runtime)
+        return MaxineAR(runtime), None
     except Exception as e:  # noqa: BLE001
-        import logging
         logging.getLogger("openbroadcast.nvidia").warning("NVIDIA AR engine unavailable (%s)", e)
-        return None
+        return None, f"NVIDIA AR did not load: {type(e).__name__}: {e}"
+
+
+def ar_engine(setting_engine: str, setting_dir: Optional[str]):
+    """NVIDIA's AR features (auto frame, eye contact) with the NVIDIA video engine, else None."""
+    return load_ar_engine(setting_engine, setting_dir)[0]

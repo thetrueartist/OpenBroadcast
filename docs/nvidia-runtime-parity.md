@@ -88,21 +88,26 @@ set to "NVIDIA Maxine (original models)", with the folder of NVIDIA's Audio Effe
 (`openbroadcast/nvidia/afx.py`, which drives NvAFX through its public C API the way NVIDIA's
 `effects_demo` sample does). Microphone and speaker noise removal and room echo removal then run
 NVIDIA's `denoiser_48k` and `dereverb_48k`; Studio Voice has no public model and stays on
-OpenBroadcast's. The engine status (`engines` in each audio route's status, also over the agent
-API) names which engine runs each effect, and a failure to load NVIDIA's falls back to
-OpenBroadcast's with a warning, never silently. The binding is tested against a stand-in library
-implementing NvAFX's API (`tests/test_nvidia_engine.py`), not yet against NVIDIA's runtime on a GPU.
+OpenBroadcast's. Every effect's card on the Live page says which engine processed it ("Engine:
+NVIDIA Maxine, original model (denoiser_48k)" or "Engine: OpenBroadcast (...)"), and so does the
+`engines` entry of each route's status (also over the agent API), as `{engine, detail, fallback}`
+(`openbroadcast/core/engines.py`). When NVIDIA's engine is chosen but OpenBroadcast's runs (no
+folder set, the runtime does not load, no public model, or a call fails mid-stream, after which
+OpenBroadcast's model takes over that effect), `fallback` gives the reason and the card shows it in
+the warning colour; an open model's output is never labelled NVIDIA's. The binding is tested against
+a stand-in library implementing NvAFX's API (`tests/test_nvidia_engine.py`), not yet against NVIDIA's
+runtime on a GPU.
 
 Video works the same way ("Video effects engine", `openbroadcast/nvidia/vfx.py`): NVIDIA's
 GreenScreen supplies the person matte for background removal, replacement and blur, BackgroundBlur
 produces the blurred background, NVCVImage's GPU compositing puts the person over the replacement
 picture or removal colour (without OpenBroadcast's light wrap), and Denoising replaces video noise
 removal. The camera effects with no public NVIDIA model (virtual key light, low-light enhancement,
-frame generation) stay OpenBroadcast's; the camera status reports
-`engine: nvidia-maxine` while NVIDIA's models are in use. With an AR runtime folder as well
+frame generation) and video super resolution, whose NVIDIA model runs in the hardware test but is
+not connected to the app yet, stay OpenBroadcast's. The camera status's `engines` gives, per enabled
+effect, the engine that processed its last frame, in the same form as audio. With an AR runtime folder as well
 (`openbroadcast/nvidia/ar.py`), auto frame follows NVIDIA's FaceBoxDetection boxes (the framing and
-smoothing stay OpenBroadcast's) and eye contact is NVIDIA's GazeRedirection output frame; the camera
-status reports `arEngine`. Like the others, the AR binding is tested against a stand-in library
+smoothing stay OpenBroadcast's) and eye contact is NVIDIA's GazeRedirection output frame. Like the others, the AR binding is tested against a stand-in library
 here, and part C of the hardware test runs it on the same photo as the AR harness (face boxes and the
 gaze-redirected frame) and compares the results.
 

@@ -54,6 +54,12 @@ class EffectRunner:
     def enabled_ids(self) -> list[str]:
         return [e for e in catalog.CAMERA_PIPELINE_ORDER if e in self._enabled]
 
+    def engine_info(self) -> dict:
+        """{effect id: engine info (openbroadcast.core.engines)} for the enabled effects."""
+        with self._lock:
+            effs = {e: self._effects[e] for e in self._enabled if e in self._effects}
+        return {eid: eff.engine_info(self.hub) for eid, eff in effs.items()}
+
     def output_size(self, w: int, h: int) -> tuple[int, int]:
         if "video_super_resolution" in self._enabled:
             sr = self._effects.get("video_super_resolution")
@@ -263,8 +269,8 @@ class VideoPipeline:
                 "effects": self.runner.enabled_ids + (["video_frame_generation"] if self.framegen else []),
                 "effectMs": {k: round(v, 1) for k, v in self.runner.timings.items()},
                 "segmenter": self.runner.hub.segmenter_backend,
-                # "nvidia-maxine" when NVIDIA's video models run the matte, blur and denoising
-                "engine": "nvidia-maxine" if self.runner.hub.maxine is not None else "openbroadcast",
-                "arEngine": "nvidia-maxine" if self.runner.hub.maxine_ar is not None else "openbroadcast",
+                "matte": self.runner.hub.matte_backend,
+                # per effect: the engine that processed its last frame (openbroadcast.core.engines)
+                "engines": self.runner.engine_info(),
                 "virtualCamera": self.vcam.device_name,
                 "virtualCameraError": self.vcam.error, "error": self.capture.error}
