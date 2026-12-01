@@ -169,3 +169,44 @@ def test_app_launcher_points_the_app_at_the_test_folders(tmp_path):
     finally:
         for k in ("OPENBROADCAST_NVIDIA_AFX", "OPENBROADCAST_NVIDIA_VFX"):
             os.environ.pop(k, None)
+
+
+def test_harness_download_is_checked_against_its_published_hash(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    work = tmp_path / "src"
+    work.mkdir()
+    for n in ("vfx_harness.exe", "ar_harness.exe"):
+        (work / n).write_bytes(n.encode())
+    sums = "".join(f"{hashlib.sha256((work / n).read_bytes()).hexdigest()}  {n}\n"
+                   for n in ("vfx_harness.exe", "ar_harness.exe"))
+    archive = tmp_path / video_matrix.HARNESS_ASSET
+    with zipfile.ZipFile(archive, "w") as z:
+        for n in ("vfx_harness.exe", "ar_harness.exe"):
+            z.write(work / n, n)
+        z.writestr("SHA256SUMS", sums)
+    good = hashlib.sha256(archive.read_bytes()).hexdigest()
+    published = {"hash": good}
+    release = [{"assets": [{"name": video_matrix.HARNESS_ASSET, "browser_download_url": "https://example.invalid/h.zip"},
+                           {"name": video_matrix.HARNESS_ASSET + ".sha256", "browser_download_url": "https://example.invalid/h.zip.sha256"}]}]
+
+    def urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else req
+        body = json.dumps(release).encode() if "api.github.com" in url else \
+            f"{published['hash']}  {video_matrix.HARNESS_ASSET}\n".encode()
+        return io.BytesIO(body)
+
+    def fetch(url, dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(archive.read_bytes())
+        return dest
+
+    monkeypatch.setattr(video_matrix, "_compiler", lambda: None)
+    monkeypatch.setattr(video_matrix.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(video_matrix, "fetch", fetch)
+    found = video_matrix.harnesses(tmp_path / "ok", "")
+    assert found["vfx"].read_bytes() == b"vfx_harness.exe"
+    published["hash"] = "0" * 64
+    with pytest.raises(SystemExit, match="does not match the published"):
+        video_matrix.harnesses(tmp_path / "bad", "")
+    assert not (tmp_path / "bad" / "harness" / video_matrix.HARNESS_ASSET).exists()

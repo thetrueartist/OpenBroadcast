@@ -25,12 +25,17 @@ jobs:
           cd out
           sha256sum vfx_harness.exe ar_harness.exe > SHA256SUMS
           zip ../maxine-harness-win64.zip vfx_harness.exe ar_harness.exe SHA256SUMS
+          cd .. && sha256sum maxine-harness-win64.zip > maxine-harness-win64.zip.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: maxine-harness-win64
-          path: maxine-harness-win64.zip
+          path: |
+            maxine-harness-win64.zip
+            maxine-harness-win64.zip.sha256
       - name: Release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          files: maxine-harness-win64.zip
+          files: |
+            maxine-harness-win64.zip
+            maxine-harness-win64.zip.sha256

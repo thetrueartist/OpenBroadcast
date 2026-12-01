@@ -178,14 +178,29 @@ def harnesses(root: Path, harness_dir: str) -> dict[str, Path]:
     api = f"https://api.github.com/repos/{slug}/releases?per_page=30"
     with urllib.request.urlopen(urllib.request.Request(api, headers=UA), timeout=60) as r:
         releases = json.load(r)
-    asset = next((a for rel in releases for a in rel.get("assets", []) if a["name"] == HARNESS_ASSET), None)
+    rel = next((rel for rel in releases if any(a["name"] == HARNESS_ASSET for a in rel.get("assets", []))), None)
+    assets = {a["name"]: a for a in (rel or {}).get("assets", [])}
+    asset = assets.get(HARNESS_ASSET)
     if asset is None:
         sys.exit(f"no release of {slug} has {HARNESS_ASSET}. Install MinGW-w64 (gcc) and re-run, or pass "
                  "--harness-dir with vfx_harness.exe and ar_harness.exe built by "
                  "compat/maxine_harness/build.sh")
     z = fetch(asset["browser_download_url"], build / HARNESS_ASSET)
+    side = assets.get(HARNESS_ASSET + ".sha256")
+    if side is not None:   # releases from this version on publish the archive's hash beside it
+        with urllib.request.urlopen(urllib.request.Request(side["browser_download_url"], headers=UA),
+                                    timeout=60) as r:
+            want = r.read().decode().split()[0].lower()
+        if sha256(z) != want:
+            z.unlink()
+            sys.exit(f"{HARNESS_ASSET}: SHA-256 does not match the published {want}; deleted, re-run to retry")
     with zipfile.ZipFile(z) as zf:
         zf.extractall(build)
+        sums = zf.read("SHA256SUMS").decode() if "SHA256SUMS" in zf.namelist() else ""
+    for line in sums.splitlines():   # the archive's own list: the extracted files are the built ones
+        h, name = line.split()[:2]
+        if sha256(build / name.lstrip("*")) != h.lower():
+            sys.exit(f"{name} does not match the SHA256SUMS in {HARNESS_ASSET}")
     return found
 
 
