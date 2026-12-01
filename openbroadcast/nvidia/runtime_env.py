@@ -103,7 +103,7 @@ class Readiness:
 def readiness(settings: dict) -> Readiness:
     from . import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
     vendor = gpu_vendor()
-    r = Readiness(vendor, "direct" if vendor == "nvidia" or sys.platform != "win32" else "zluda")
+    r = Readiness(vendor, "zluda" if vendor == "amd" and sys.platform == "win32" else "direct")
     if not any((afx_runtime_dir(settings.get("nvidia_afx_dir") or None),
                 vfx_runtime_dir(settings.get("nvidia_vfx_dir") or None),
                 ar_runtime_dir(settings.get("nvidia_ar_dir") or None))):
@@ -128,8 +128,13 @@ def launch_spec(settings: dict) -> LaunchSpec:
     if not getattr(sys, "frozen", False):
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH", "")]))
     vendor = gpu_vendor()
-    if sys.platform != "win32" or vendor == "nvidia":
+    if sys.platform != "win32" or vendor != "amd":
+        # NVIDIA GPUs run the runtimes directly; ZLUDA is for AMD GPUs only
         return LaunchSpec(cmd, env, str(root), via="direct")
+    zluda = zluda_dir() / "zluda.exe"
+    if not zluda.is_file():
+        from .worker.client import WorkerError
+        raise WorkerError(f"the bundled ZLUDA is missing ({zluda}); reinstall OpenBroadcast")
     logs = logs_dir()
     cache = translation_cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
@@ -148,4 +153,4 @@ def launch_spec(settings: dict) -> LaunchSpec:
     if hip is not None:
         env["HIP_PATH"] = str(hip)
         env["PATH"] = os.pathsep.join([str(hip / "bin"), os.environ.get("PATH", "")])
-    return LaunchSpec([str(zluda_dir() / "zluda.exe"), "--", *cmd], env, str(root), via="zluda")
+    return LaunchSpec([str(zluda), "--", *cmd], env, str(root), via="zluda")

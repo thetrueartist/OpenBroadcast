@@ -167,6 +167,7 @@ def test_engine_routes_nvidia_effects_through_the_worker(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
     monkeypatch.setenv("OPENBROADCAST_WORKER_FAKE", "1")
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")   # direct launch: this test is about routing
     afx_dir = tmp_path / "afx"
     (afx_dir / "models").mkdir(parents=True)
     st = StateStore(tmp_path / "s.json", autosave=False)
@@ -193,3 +194,44 @@ def test_engine_routes_nvidia_effects_through_the_worker(tmp_path, monkeypatch):
         assert e.nvidia.state == "off" and nvidia.audio_factory() is None
     finally:
         e.stop()
+
+
+def test_amd_without_the_bundled_zluda_says_so(monkeypatch, tmp_path):
+    """On an AMD GPU the worker runs under the bundled ZLUDA; if that is missing the reason is
+    named instead of a bare file-not-found."""
+    import sys as _sys
+    from openbroadcast.nvidia import runtime_env
+    monkeypatch.setattr(_sys, "platform", "win32")
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "amd")
+    monkeypatch.setenv("OPENBROADCAST_COMPAT_DIR", str(tmp_path / "nothing"))
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    with pytest.raises(WorkerError, match="bundled ZLUDA is missing"):
+        runtime_env.launch_spec({})
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "intel")
+    assert runtime_env.launch_spec({}).via == "direct"
+
+
+def test_amd_launch_configures_zluda_and_the_translator(monkeypatch, tmp_path):
+    """The worker's environment on an AMD GPU: ZLUDA as launcher, the bundled translator as its
+    load-time hook, its cache and log in the user's folders, and the HIP runtime on PATH. None of
+    these is set by the user."""
+    import sys as _sys
+    from openbroadcast.nvidia import runtime_env
+    compat = tmp_path / "compat"
+    (compat / "zluda").mkdir(parents=True)
+    (compat / "zluda" / "zluda.exe").write_bytes(b"")
+    hip = tmp_path / "hip"
+    (hip / "bin").mkdir(parents=True)
+    nvd = tmp_path / "nvdisasm.exe"
+    nvd.write_bytes(b"")
+    monkeypatch.setattr(_sys, "platform", "win32")
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "amd")
+    monkeypatch.setenv("OPENBROADCAST_COMPAT_DIR", str(compat))
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    spec = runtime_env.launch_spec({"hip_dir": str(hip), "nvdisasm_path": str(nvd)})
+    assert spec.via == "zluda" and spec.command[:2] == [str(compat / "zluda" / "zluda.exe"), "--"]
+    e = spec.env
+    assert e["ZLUDA_SASS_PYTHON"].endswith("sasslift.exe") and e["ZLUDA_SASS_TRANSLATOR"] == "translate"
+    assert e["ZLUDA_CC"] == "8.6" and e["SASSLIFT_NVDISASM"] == str(nvd) and e["HIP_PATH"] == str(hip)
+    assert e["SASSLIFT_CACHE_DIR"].startswith(str(tmp_path / "home"))
+    assert e["PATH"].split(runtime_env.os.pathsep)[0] == str(hip / "bin")
