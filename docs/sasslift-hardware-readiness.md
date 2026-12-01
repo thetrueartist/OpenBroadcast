@@ -318,14 +318,15 @@ Roughly in order of how likely they are to cause failures:
 
 ## Known limitations
 
-* ptxas's correctly-rounded `div.rn.f32`, `rcp.rn.f32` and `sqrt.rn.f32` constructs are replaced by
-  the exact PTX instructions (docs/compat-research.md, 5e). Other `MUFU` estimates refined with directed
-  rounding are refused, as are `FCHK` outside such a division and the flush-to-zero variants.
-* Tensor cores, texture and surface memory and `cp.async` are not implemented. Kernels using them are
-  refused by name.
-* `HSETP2`, `F2IP`, `S2UR`, `WARPSYNC` and `YIELD` have handlers that no test reaches, because ptxas
-  emits other instructions for the source that would normally produce them.
-* 12 uniform-datapath opcodes are only covered through the vector instruction that shares their
+* ptxas's correctly-rounded `div.rn`, `rcp.rn` and `sqrt.rn` constructs (f32, with and without
+  `-ftz`, and f64 division) are replaced by the exact PTX instructions. Other `MUFU` estimates
+  refined with directed rounding are refused, as is `FCHK` outside such a division.
+* Texture and surface instructions (`TEX`, `TLD`, `TLD4`, `SULD`, `SUST`), `DMMA`/`BMMA`, `MATCH`
+  and indirect branches (`BRX`, `JMX`, `JMP`) are not translated; kernels using them are refused by
+  name. The full list is in [sasslift-coverage.md](sasslift-coverage.md).
+* `HSETP2`, `R2P`, `S2UR`, `YIELD` and `LEPC` have handlers that no test kernel reaches, because
+  ptxas emits other instructions for the sources tried (`LEPC` is covered by synthetic SASS).
+* 11 uniform-datapath opcodes are only covered through the vector instruction that shares their
   handler. ptxas decides when to use uniform registers and did not do so for any test kernel.
 
 ## If it fails
