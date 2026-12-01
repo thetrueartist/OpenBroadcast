@@ -2173,3 +2173,16 @@ def test_r2ur_copies_a_uniform_value():
     got = _run_warp_sass(["S2R R0, SR_TID.X", "S2R R7, SR_CTAID.X", "IADD3 R7, R7, 0x29, RZ",
                           "R2UR UR4, R7", "IMAD R5, R0, 0x2, RZ", "IADD3 R5, R5, UR4, RZ"] + _STORE_R5)
     assert got == [2 * t + 41 for t in range(32)]
+
+
+def test_parameter_block_with_a_leading_gap_is_accepted_and_reported():
+    import translate_module as tm
+    layout = toolchain.ParamLayout(cbank_base=0x160, total_size=32 + 64,
+                                   params=[toolchain.Param(ordinal=0, offset=32, size=64)])
+    ptx = ".visible .entry k(\n.param .align 4 .b8 k_param_0[64]\n)\n{\n}"
+    assert tm.param_layout_problem(ptx, "k", layout) == ""
+    assert tm.leading_gap(layout) == 32
+    shifted = toolchain.ParamLayout(cbank_base=0x160, total_size=40, params=[
+        toolchain.Param(ordinal=0, offset=0, size=8), toolchain.Param(ordinal=1, offset=16, size=8)])
+    ptx2 = ".visible .entry k(\n.param .align 8 .b8 k_param_0[8],\n.param .align 8 .b8 k_param_1[8]\n)\n{\n}"
+    assert "differs" in tm.param_layout_problem(ptx2, "k", shifted)

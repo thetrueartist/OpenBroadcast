@@ -112,6 +112,12 @@ agree. And `.STRONG.GPU`/`.STRONG.SYS` loads and stores (`ld.relaxed`, the load 
 volatile accesses) were lifted as weak accesses, which on AMD may be served from a cache that other
 blocks' writes do not reach; they are now `ld/st.relaxed.<scope>`, and `CCTL.IVALL` a GPU fence.
 
+A later fuzz campaign found one more lifter defect, in recognising ptxas's correctly-rounded
+reciprocal: in `c ? __frcp_rn(a) : __frcp_rn(-b)` the second construct was matched to the first
+branch's `MUFU` estimate, because it looked for the estimate in straight-line order, and the
+negation folded into `MUFU.RCP R0, -R5` was dropped. Estimates must now be on the path to the call,
+and the routine's input is followed through ptxas's exact negated copy (`FADD Rd, -Rs, -RZ`).
+
 ### Signed integers
 
 Signed overflow is undefined in C++, and nvcc relies on that. For example, it compiles `abs(a * a)`

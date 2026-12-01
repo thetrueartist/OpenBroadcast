@@ -693,7 +693,7 @@
    "rcp.rn.f32: ptxas slow path replaced by the exact PTX instruction",
    "sqrt.rn.f32: ptxas slow path replaced by the exact PTX instruction"
   ],
-  "lifted_lines": 672,
+  "lifted_lines": 674,
   "reassembles": true,
   "instruction_selection_reproduced": false,
   "instruction_selection_detail": "BRA: 34->36, BSSY: 11->13, BSYNC: 11->13, CALL.REL.NOINC: 8->10, IADD3: 15->18, IMAD: 3->2, IMAD.IADD: 1->3, IMAD.MOV: 3->2",

@@ -143,16 +143,16 @@ OpenBroadcast does not use any of it. Findings and method are in [docs/compat-re
 ### SASS to PTX lifter (`compat/sasslift/`)
 
 A translator from compiled NVIDIA GPU code (Ampere SASS) to PTX, which ZLUDA can then compile for AMD GPUs.
-It is developed and tested only against CUDA kernels written for this project and compiled with NVIDIA's
-public toolchain. It contains no NVIDIA model weights, extracted kernels or decryption code, and it has not
-been run on NVIDIA's shipped engines.
+It is validated against CUDA kernels written for this project and compiled with NVIDIA's public toolchain.
+At load time it translates the modules NVIDIA's runtimes hand the driver, in memory; nothing derived from
+them is stored. It contains no NVIDIA model weights, extracted kernels or decryption code.
 
 Status, all measured without a GPU:
 
-* 31 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
-  run in this project's PTX interpreter) and matches an independent NumPy model. 9 also reproduce ptxas's
+* 48 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
+  run in this project's PTX interpreter) and matches an independent NumPy model. 14 also reproduce ptxas's
   instruction selection when the lifted PTX is reassembled.
-* All 76 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
+* All 78 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
   ZLUDA compiled 53 of the earlier 54; the exception, `warp_sync_clock`, uses `%clock64`, which upstream does
   not define.
 * Differential fuzzing: about 12,800 generated kernels over int, uint, float, half and double. The most recent
@@ -164,6 +164,10 @@ Status, all measured without a GPU:
 * NVIDIA's denoiser engine: all 37 of its SASS-only kernels now lift, assemble with `ptxas` and compile to
   gfx1201 code objects (details in [docs/compat-research.md](docs/compat-research.md), section 5c). None has
   executed on a GPU.
+* NVIDIA's Video Effects 0.7.6 and AR 0.8.7 runtimes run under the mock driver for every effect and
+  feature. For background removal (all four modes), background blur and video noise removal, every SASS
+  kernel they use translates and every GPU module they load compiles for gfx1201. Feature by feature status:
+  [docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md).
 * ZLUDA patch 0002 calls the translator at load time for modules that carry no PTX, so NVIDIA's own runtime
   and model can be tried unchanged on an AMD GPU. `python compat\amd_validation.py --dir C:\maxine` runs
   the whole hardware test on Windows and writes a report scored against fixed criteria.
@@ -173,6 +177,7 @@ None of it has been run on real hardware yet.
 
 | | |
 |---|---|
+| [docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md) | Broadcast features on AMD with NVIDIA's own runtimes: matrix and evidence |
 | [docs/sasslift-coverage.md](docs/sasslift-coverage.md) | instruction coverage matrix, generated from the source |
 | [docs/sasslift-performance.md](docs/sasslift-performance.md) | translation cost and generated code size |
 | [docs/sasslift-hardware-readiness.md](docs/sasslift-hardware-readiness.md) | how to run the hardware test, and what is still unknown |

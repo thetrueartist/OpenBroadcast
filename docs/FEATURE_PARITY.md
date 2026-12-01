@@ -5,6 +5,10 @@ bundled agent skill were inspected to list the features, effect ids, parameters,
 No NVIDIA code, models or assets are used: the original runs NVIDIA Maxine (TensorRT/CUDA) models that only
 work on GeForce RTX hardware, so every effect here is a fresh implementation built on open models and DSP.
 
+This is **not** parity with NVIDIA's own inference. Running NVIDIA's original runtimes and models on an AMD
+GPU is a separate effort, tracked in [nvidia-runtime-parity.md](nvidia-runtime-parity.md); nothing in this
+table counts towards it.
+
 | NVIDIA Broadcast 2.3 | OpenBroadcast | Implementation |
 |---|---|---|
 | Microphone noise removal (strength) | `noise_removal` | DeepFilterNet3, streaming ONNX, 48 kHz, 10 ms hop; strength = attenuation limit. Spectral MMSE-LSA fallback without models |

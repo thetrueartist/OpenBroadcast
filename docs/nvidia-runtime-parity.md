@@ -1,0 +1,139 @@
+# NVIDIA Broadcast parity on AMD: NVIDIA's own runtimes
+
+This document tracks how much of NVIDIA Broadcast can run on an AMD GPU (target: RX 9070 XT,
+gfx1201) **using NVIDIA's original runtimes and models**, through ZLUDA and this project's
+load-time SASS translator.
+
+It is separate from [FEATURE_PARITY.md](FEATURE_PARITY.md), which describes OpenBroadcast's own
+replacement implementations (open models and DSP). Those do not count here: nothing in this
+document is satisfied by a replacement model, and no row is marked done because something looks
+similar.
+
+## Evidence levels
+
+| level | meaning |
+|---|---|
+| **S** static | read from the binaries: exports, sections, symbols, strings |
+| **M** mock | NVIDIA's unmodified runtime ran against this project's mock CUDA driver under Wine. NVIDIA's loader, model decryption, TensorRT deserialisation and the processing loop ran for real; GPU kernels did **not** run, so outputs are meaningless |
+| **C** compiles | every GPU module the run loaded (PTX as shipped, or SASS translated by this project) compiled to a gfx1201 code object with ZLUDA's compiler |
+| **V** validated | an instruction or construct gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model on this project's own CUDA kernels (in an interpreter, not on a GPU) |
+| **H** hardware | ran on an AMD GPU with correct output. **Nothing has reached this level yet**: no GPU has been available. |
+
+Offline compilation, mock runs and interpreter validation are not evidence that anything runs on
+AMD hardware. Parity is not claimed for any feature until it reaches **H** and its output is
+compared numerically with NVIDIA's own (see "Hardware validation" below).
+
+## Which runtimes
+
+NVIDIA Broadcast 2.3 does not ship its AI runtimes or models: its installer fetches them per GPU
+through the driver's NGX over-the-air service, which only NVIDIA's driver provides and which has no
+public interface [S]. The closest runtimes that are publicly downloadable from NVIDIA's Broadcast
+download page are the Maxine SDK redistributables, used here unmodified:
+
+| runtime | version | build | contents [S] |
+|---|---|---|---|
+| Audio Effects (AFX) | 1.6.1.2 | Ampere | denoiser, dereverb, dereverb_denoiser (16 and 48 kHz), superres 8→16 and 16→48 kHz |
+| Video Effects (VFX) | 0.7.6 | Ampere | GreenScreen (4 modes), BackgroundBlur, Denoising, SuperRes, ArtifactReduction, Upscale, Transfer |
+| Augmented Reality (AR) | 0.8.7 | Ampere | FaceBoxDetection, LandmarkDetection, Face3DReconstruction, BodyDetection, BodyPoseEstimation, GazeRedirection, FaceExpressions |
+
+Ampere builds are used because their prebuilt TensorRT engines carry sm_86 code, the architecture
+the translator handles. These versions are not necessarily the ones Broadcast 2.3 receives, so
+even full support for them is parity with NVIDIA's public runtimes, not with Broadcast 2.3's
+exact binaries.
+
+## Feature matrix
+
+"GPU code" counts what the mock run loaded: modules compiled for gfx1201 out of modules loaded,
+and SASS-only kernels translated out of those the run used.
+
+| Broadcast feature | NVIDIA component (public) | mock run [M] | GPU code [C] | hardware [H] | open issues |
+|---|---|---|---|---|---|
+| Microphone noise removal | AFX denoiser_48k | whole file processed | 50/50 modules; 37/37 kernels | not tested | needs part B on hardware |
+| Speaker noise removal | AFX denoiser_48k on the speaker route | as above | as above | not tested | routing is the application's job (see below) |
+| Room echo removal | AFX dereverb_48k | whole file processed | 48/48; 38/38 | not tested | |
+| Noise and echo removal | AFX dereverb_denoiser_48k | whole file processed | 44/44; 31/31 | not tested | |
+| Studio Voice | none public | - | - | - | **not available**: no Studio Voice model in any public AFX package |
+| Audio super resolution (not a Broadcast feature) | AFX superres_16kto48k | stops in initialisation (NULL call after the driver's integrity check) | 25/25 of what loaded; 8/18 kernels | not tested | 10 kernels: 6 inline `FMUL.RZ` refinements, 3 `FCHK` without a slow path, 1 other; the crash needs a backtrace |
+| Background removal | VFX GreenScreen, modes 0-3 | runs | mode 0 52/52, 14/14; mode 1 67/67, 22/22; mode 2 53/53, 14/14; mode 3 65/65, 20/20 | not tested | |
+| Background replacement | GreenScreen + compositing (NvCVImage) | segmentation runs | as above | not tested | compositing path not exercised by the harness |
+| Background blur | VFX BackgroundBlur (+ GreenScreen mask) | runs | 4/4 (PTX only) | not tested | |
+| Video noise removal | VFX Denoising | runs | strength 0: 23/23, 9/9; strength 1: 24/24, 10/10 | not tested | |
+| Video super resolution | VFX SuperRes / Upscale | runs | _pending_ | not tested | Broadcast 2.3's "RTX Video Super Resolution" may use a different (NGX) model |
+| Video artifact reduction | VFX ArtifactReduction | runs | _pending_ | not tested | not a separate Broadcast toggle |
+| Auto frame | AR FaceBoxDetection (+ BodyDetection) | runs | _pending_ | not tested | the framing logic is the application's |
+| Eye contact | AR GazeRedirection (with LandmarkDetection) | runs | _pending_ | not tested | |
+| Face expressions / body pose (AR features, not Broadcast toggles) | AR FaceExpressions, BodyPoseEstimation | runs | _pending_ | not tested | |
+| Virtual key light | none public | - | - | - | **not available**: no relighting effect in the public VFX/AR runtimes |
+| Low-light enhancement | none public | - | - | - | **not available** |
+| Vignette | Broadcast's own shader code | - | the core's own kernels ship PTX (sm_52) [S] | - | the core itself cannot be run (below) |
+| Video frame generation | NGX, not public | - | - | - | **not available** |
+
+## The original Broadcast application
+
+The application itself cannot be used on an AMD GPU, and this project does not try to make it:
+
+- its installer's critical check requires an NVIDIA GPU (PCI vendor 10DE) and driver 572.61 or
+  newer [S]; getting past it would mean modifying NVIDIA's installer or application;
+- its runtimes and models arrive through the driver's NGX OTA service, which only NVIDIA's driver
+  implements, through an interface with no public signature [S];
+- its core decodes and encodes video with NVDEC/NVENC and uses private driver export tables [S].
+
+Application-level features (virtual devices, effect stacking, strength controls, device and
+resolution selection, A/V sync, settings persistence, the agent API) are therefore provided by a
+separate frontend. OpenBroadcast's frontend matches the original's documented behaviour
+([FEATURE_PARITY.md](FEATURE_PARITY.md)); its effects run on open models. Driving NVIDIA's
+runtimes from it is possible in principle through their public C APIs (NvAFX, NvVFX, NvAR), which
+is how both the original core and this project's harnesses use them; that backend is not written
+yet, and when it is, the UI must label which engine produced each effect.
+
+## Translator coverage
+
+Instruction-level coverage is in [sasslift-coverage.md](sasslift-coverage.md) (84 Ampere opcodes
+validated, with every other opcode listed with its status and reason) and the hardware-readiness
+summary in [sasslift-hardware-readiness.md](sasslift-hardware-readiness.md). Constructs validated
+on this project's own kernels for the video runtimes:
+
+- tensor cores: `HMMA.16816.F16/.F32`, `IMMA.16832.S8.S8`, `LDSM` x1/x2/x4/.MT88;
+- asynchronous copies: `LDGSTS` (including `.ZFILL` and the source-valid predicate), `LDGDEPBAR`,
+  `DEPBAR`;
+- calls into other sections with relocated return addresses (`CALL.ABS`, `-rdc` code), local
+  `LEPC` calls, stack-spilled return addresses;
+- module data: `__constant__` (bank 3) and `__device__` variables (relocated addresses in bank 4),
+  defined in the translated module under their original names;
+- register-indexed parameter reads (`LDC c[0x0][Rn]`, including sub-word forms), bank 2 constants;
+- `IDP`, `BMSK`, `F2IP`/`I2IP`, `F2I` to sub-word types, `FMUL.D2`/`.D4`/`.D8`, `FMNMX.NAN`,
+  `.STRONG` memory ordering, `CCTL`, `R2P`/`P2R.B1`, `BRA.CONV`/`.DIV`, `R2UR`.
+
+Some forms have only synthetic-SASS tests because no available ptxas (11.8, 12.6, 12.9) emits them
+from source: `R2P`, `LEPC`, `BRA.CONV`/`.DIV`, `R2UR`, register-indexed sub-word `LDC`. The
+coverage matrix lists them as untested with that reason.
+
+## Known constraints
+
+- **Licensing.** NVIDIA's runtimes and models are NVIDIA's software under NVIDIA's licence, which
+  limits use to NVIDIA GPUs. This project does not redistribute them; the test scripts download
+  them from NVIDIA's public page, or take them from the user, into a folder outside the
+  repository. Whether to run them on an AMD GPU is the user's decision.
+- **No decryption.** Model packages are decrypted only by NVIDIA's own loader, unmodified. This
+  project never decrypts, extracts or reverse-engineers model contents.
+- **Implementation-defined arithmetic.** Tensor-core accumulation order and precision, and the
+  single rounding inferred for `FMUL.D2`, are not specified by NVIDIA; results on AMD may differ
+  from an NVIDIA GPU in the last bits. Only a comparison with NVIDIA's own output on the same input
+  can show how far.
+- **Assumed launch style.** Kernels whose parameters start at a non-zero offset (TensorRT's xmma
+  kernels) are correct for `kernelParams` launches, which is all that NVIDIA's runtimes were seen
+  to use; a packed `extra` launch of such a kernel would be wrong.
+
+## Hardware validation
+
+One command on the Windows machine with the RX 9070 XT:
+
+```
+python compat\amd_validation.py --dir C:\maxine --input C:\path\to\a\photo-of-you.jpg
+```
+
+It builds the patched ZLUDA, runs the translator corpus on the GPU (part A), NVIDIA's audio
+denoiser end to end (part B), and every Video Effects and AR configuration (part C), then writes
+`report.md` and `amd_validation.zip`. For numerical comparison of the video outputs, run
+`python compat\video_matrix.py --dir C:\maxine\video-ref --native` once on any NVIDIA RTX 30/40
+machine with the same photo, and pass that folder with `--video-reference`.

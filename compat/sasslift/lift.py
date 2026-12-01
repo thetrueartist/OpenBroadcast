@@ -160,6 +160,9 @@ class ExactCall:
     #: written over its result at the join.
     mufu: int | None = None
     mufu_src: int | None = None   # the register the MUFU reads, which holds x at that point
+    #: the MUFU's source operand itself, with any negation or absolute value: ptxas folds
+    #: `__frcp_rn(-b)` into MUFU.RCP R0, -R5, so x is -R5, not R5
+    mufu_operand: object = None
     join_label: str = ""
     join_reg: int | None = None
 
@@ -202,6 +205,13 @@ def _fast_path_join(kernel: Kernel, call: int, ec: ExactCall, label: str) -> Non
     def feeds_block(n: int) -> bool:
         if n in block:
             return True
+        # An estimate computed before the call must be on the path to it: an unconditional
+        # branch, exit or return in between means it belongs to another path (the other side
+        # of an `a ? __frcp_rn(x) : __frcp_rn(y)`).
+        for m in range(n + 1, path_end):
+            ins = kernel.instrs[m]
+            if ins.op in ("BRA", "EXIT", "RET") and (ins.pred is None or ins.pred.is_true):
+                return False
         dst = _reg_def_use(kernel.instrs[n])[0]
         if any(_reg_def_use(kernel.instrs[m])[0] == dst for m in range(n + 1, path_end)):
             return False
@@ -216,21 +226,33 @@ def _fast_path_join(kernel: Kernel, call: int, ec: ExactCall, label: str) -> Non
     # The caller may copy the operand into the routine's input register just before the call
     # (`IMAD.MOV R2, RZ, RZ, R8; ... CALL`) while the fast path reads the original, so the
     # input's name is followed back through those copies.
-    names = {ec.inputs[0]}
+    # Each name records whether it holds the input or its negation (`__frcp_rn(-b)` reaches
+    # the slow path as FADD R2, -R5, -RZ while the fast path reads MUFU.RCP R0, -R5).
+    names = {ec.inputs[0]: False}
     for n in range(call - 1, max(call - 8, -1), -1):
-        src = _copy_source(kernel.instrs[n])
-        if src is not None and _reg_def_use(kernel.instrs[n])[0] in names:
-            names.add(src)
+        dst = _reg_def_use(kernel.instrs[n])[0]
+        if dst not in names:
+            continue
+        src, flip = _copy_source(kernel.instrs[n]), False
+        if src is None:
+            src, flip = _negated_copy_source(kernel.instrs[n]), True
+        if src is not None and src not in names:
+            names[src] = names[dst] != flip
+
+    def reads_input(n: int) -> bool:
+        """The MUFU's operand, with its own negation, is exactly the routine's input."""
+        op = next((o for o in kernel.instrs[n].operands[1:] if isinstance(o, Reg)), None)
+        return (op is not None and op.num in names and not op.absolute
+                and op.neg == names[op.num])
+
     cands = [n for n in range(max(0, call - 48), block.stop) if kernel.instrs[n].op == "MUFU"
-             and kernel.instrs[n].mod(want)
-             and [o.num for o in kernel.instrs[n].operands[1:] if isinstance(o, Reg)][:1]
-             and [o.num for o in kernel.instrs[n].operands[1:] if isinstance(o, Reg)][0] in names
-             and feeds_block(n)]
+             and kernel.instrs[n].mod(want) and reads_input(n) and feeds_block(n)]
     if len(cands) != 1:
         raise LiftError(f"{label}: expected one MUFU.{want} on R{ec.inputs[0]} feeding the fast "
                         f"path, found {len(cands)}")
     ec.mufu = cands[0]
     ec.mufu_src = [o.num for o in kernel.instrs[ec.mufu].operands[1:] if isinstance(o, Reg)][0]
+    ec.mufu_operand = next(o for o in kernel.instrs[ec.mufu].operands[1:] if isinstance(o, Reg))
 
 
 #: Instructions whose outputs are predicates only: every register operand is a source.
@@ -317,6 +339,18 @@ def _copy_source(instr) -> int | None:
         consts = [o for o in instr.operands[1:] if not isinstance(o, Reg)]
         if len(srcs) == 1 and not consts:
             return srcs[0]
+    return None
+
+
+def _negated_copy_source(instr) -> int | None:
+    """The register an exact negated copy reads: FADD Rd, -Rs, -RZ, which is how ptxas forms
+    `-x` (adding -0 keeps the sign of a zero: -(+0) + -0 = -0, -(-0) + -0 = +0)."""
+    if instr.op != "FADD" or instr.mods or (instr.pred is not None and not instr.pred.is_true):
+        return None
+    ops = instr.operands
+    if (len(ops) == 3 and isinstance(ops[1], Reg) and ops[1].neg and not ops[1].absolute
+            and not ops[1].sel and isinstance(ops[2], Reg) and ops[2].is_zero and ops[2].neg):
+        return ops[1].num
     return None
 
 
@@ -772,7 +806,7 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 # x as the fast path's MUFU sees it, which may be in a different register from
                 # the one the slow-path call is given
                 ec = save_at[idx]
-                b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.mufu_src))};")
+                b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_f32(ec.mufu_operand)};")
             if instr.op == "NOP":
                 continue
             if (instr.op in ("MOV", "IMAD.MOV") and len(instr.operands) == 2

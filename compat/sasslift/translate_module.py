@@ -162,7 +162,21 @@ def param_layout_problem(ptx: str, kernel: str, layout) -> str:
         got.append((off, size))
         off += size
     want = [(q.offset, q.size) for q in layout.sorted_params()]   # offsets within the block
-    return "" if got == want else f"parameter layout {got} differs from the cubin's {want}"
+    if got == want:
+        return ""
+    # A block that starts with a gap (TensorRT's xmma kernels put their one parameter at offset
+    # 32) differs only for launches with a packed `extra` buffer; a kernelParams array, which
+    # every launch recorded from NVIDIA's runtimes uses, is marshalled per parameter.
+    gap = want[0][0] if want else 0
+    if gap and [(o - gap, sz) for o, sz in want] == got:
+        return ""
+    return f"parameter layout {got} differs from the cubin's {want}"
+
+
+def leading_gap(layout) -> int:
+    """Bytes before a kernel's first parameter in its cubin layout (0 for ordinary kernels)."""
+    params = layout.sorted_params() if layout is not None else []
+    return params[0].offset if params else 0
 
 
 _HEADER_PREFIXES = ("//", ".version", ".target", ".address_size")
@@ -289,8 +303,11 @@ def translate(image: bytes, nvdisasm: Path | None = None,
             problem = param_layout_problem(r.ptx, name, layouts.get(name))
             if problem:
                 r.error = problem
-        tr.kernels.append(KernelReport(name, r.ok and not r.error, r.error, len(k.instrs),
-                                       r.device_specific))
+        notes = list(r.device_specific)
+        if r.ok and not r.error and leading_gap(layouts.get(name)):
+            notes.append(f"parameters start at offset {leading_gap(layouts.get(name))} of the block: "
+                         "correct for kernelParams launches, not for a packed `extra` buffer")
+        tr.kernels.append(KernelReport(name, r.ok and not r.error, r.error, len(k.instrs), notes))
         if r.ok and not r.error:
             lifted.append(r)
     if not tr.kernels:
