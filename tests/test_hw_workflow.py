@@ -1,0 +1,150 @@
+"""Offline checks of the hardware-test workflow: ZLUDA selection, GPU counter parsing, resuming,
+partial video re-runs and the results archive. No GPU, no network, no NVIDIA files."""
+from __future__ import annotations
+
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "compat"))
+
+import amd_validation  # noqa: E402
+import build_zluda_windows  # noqa: E402
+import gpu_monitor  # noqa: E402
+import video_matrix  # noqa: E402
+import zluda_fetch  # noqa: E402
+
+
+def _fake_zluda(folder: Path, stamp: str | None) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in ("zluda.exe", "nvcuda.dll"):
+        (folder / n).write_bytes(b"MZ")
+    if stamp is not None:
+        (folder / "_build.txt").write_text(stamp, encoding="utf-8")
+    return folder
+
+
+def test_build_stamp_names_the_commit_and_every_patch():
+    stamp = build_zluda_windows.build_stamp()
+    assert stamp.startswith(f"ZLUDA {build_zluda_windows.ZLUDA_COMMIT}")
+    for p in sorted(build_zluda_windows.PATCH_DIR.glob("0*.patch")):
+        assert p.name in stamp
+    assert "bc/zluda_ptx_impl.bc" in stamp
+
+
+def test_a_given_folder_is_used_only_if_built_from_these_patches(tmp_path):
+    good = _fake_zluda(tmp_path / "good", build_zluda_windows.build_stamp())
+    folder, how = zluda_fetch.locate(tmp_path, zluda=str(good), allow_build=False, allow_download=False)
+    assert folder == good and "given" in how
+    stale = _fake_zluda(tmp_path / "stale", "ZLUDA something else\n")
+    with pytest.raises(zluda_fetch.ZludaError, match="other patches"):
+        zluda_fetch.locate(tmp_path, zluda=str(stale), allow_build=False, allow_download=False)
+    folder, how = zluda_fetch.locate(tmp_path, zluda=str(stale), allow_build=False, allow_download=False,
+                                     accept_mismatch=True)
+    assert folder == stale and "not verified" in how
+    with pytest.raises(zluda_fetch.ZludaError, match="lacks"):
+        zluda_fetch.locate(tmp_path, zluda=str(tmp_path), allow_build=False, allow_download=False)
+
+
+def test_an_earlier_matching_build_is_reused_without_downloading(tmp_path):
+    _fake_zluda(tmp_path / "zluda-build" / "zluda", build_zluda_windows.build_stamp())
+    folder, how = zluda_fetch.locate(tmp_path, allow_build=False, allow_download=False)
+    assert folder == tmp_path / "zluda-build" / "zluda" and how == "earlier local build"
+    (folder / "_build.txt").write_text("old\n", encoding="utf-8")
+    with pytest.raises(zluda_fetch.ZludaError, match="building was turned off"):
+        zluda_fetch.locate(tmp_path, allow_build=False, allow_download=False)
+
+
+def test_the_ci_artifact_zip_that_wraps_the_release_asset_unpacks(tmp_path):
+    src = _fake_zluda(tmp_path / "src", build_zluda_windows.build_stamp())
+    asset = tmp_path / zluda_fetch.ASSET
+    with zipfile.ZipFile(asset, "w") as z:
+        for f in src.iterdir():
+            z.write(f, f.name)
+    artifact = tmp_path / "artifact.zip"
+    with zipfile.ZipFile(artifact, "w") as z:
+        z.write(asset, zluda_fetch.ASSET)
+        z.writestr(zluda_fetch.ASSET + ".sha256", "x  " + zluda_fetch.ASSET)
+    for given in (asset, artifact):
+        folder, _how = zluda_fetch.locate(tmp_path / "work", zluda_zip=str(given), allow_build=False,
+                                          allow_download=False)
+        assert (folder / "nvcuda.dll").is_file()
+
+
+def test_gpu_counter_summary(tmp_path):
+    csv = tmp_path / "s.csv"
+    csv.write_text(
+        '"(PDH-CSV 4.0)","\\\\PC\\GPU Adapter Memory(luid_0x0_0x1_phys_0)\\Dedicated Usage",'
+        '"\\\\PC\\GPU Engine(pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D)\\Utilization Percentage",'
+        '"\\\\PC\\GPU Engine(pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_3D)\\Utilization Percentage",'
+        '"\\\\PC\\GPU Engine(pid_2_luid_0x0_0x1_phys_0_eng_1_engtype_Compute_0)\\Utilization Percentage"\n'
+        '"t1","1048576","30","20","5"\n"t2","3145728"," ","40","80"\n', encoding="utf-8")
+    s = gpu_monitor.summarise(csv)
+    assert s["samples"] == 2
+    assert s["peak_dedicated_vram_mib"] == {"0x0_0x1": 3.0}
+    assert s["engine_utilisation_percent"]["3D"] == {"mean": 45.0, "peak": 50.0}
+    assert s["engine_utilisation_percent"]["Compute_0"] == {"mean": 42.5, "peak": 80.0}
+
+
+def test_a_partial_video_rerun_keeps_the_other_results():
+    names = [name for _k, name, _e, _a in video_matrix.CONFIGS]
+    prev = {"runs": [{"name": names[0], "ok": False}, {"name": names[1], "ok": True}],
+            "app_engine": [{"name": "app"}], "stacks": [{"name": "stack"}]}
+    new = {"runs": [{"name": names[0], "ok": True}], "app_engine": [], "stacks": []}
+    merged = video_matrix.merge(prev, new, {names[0]})
+    assert [(r["name"], r["ok"]) for r in merged["runs"]] == [(names[0], True), (names[1], True)]
+    assert merged["app_engine"] == prev["app_engine"] and merged["stacks"] == prev["stacks"]
+    merged = video_matrix.merge(prev, {"runs": [], "app_engine": [{"name": "new"}]}, {"app"})
+    assert merged["app_engine"] == [{"name": "new"}] and len(merged["runs"]) == 2
+
+
+def test_archive_leaves_out_images_and_binaries_and_redacts_the_user(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERNAME", "zelda")
+    monkeypatch.setenv("COMPUTERNAME", "DESKTOP-Q1")
+    home = str(Path.home())
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "a.log").write_text(f"{home}/x zelda DESKTOP-Q1 zeldas\n", encoding="utf-8")
+    (tmp_path / "part_c").mkdir()
+    (tmp_path / "part_c" / "face.ppm").write_bytes(b"P6")
+    (tmp_path / "part_c" / "engine.dll").write_bytes(b"MZ")
+    (tmp_path / "maxine").mkdir()
+    (tmp_path / "maxine" / "secret.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "report.md").write_text("# r\n", encoding="utf-8")
+    with zipfile.ZipFile(amd_validation.write_archive(tmp_path)) as z:
+        names = set(z.namelist())
+        log = z.read("logs/a.log").decode()
+    assert names == {"report.md", "logs/a.log"}
+    assert "zelda " not in log and "DESKTOP-Q1" not in log and home not in log
+    assert "zeldas" in log          # whole words only
+
+
+def test_finished_parts_are_skipped_when_run_again(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, log, timeout=None):
+        calls.append(Path(str(cmd[1])).name)
+        work = tmp_path / "part_a_work" / "results"
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "results.json").write_text(json.dumps({"simulated": True, "kernels": [{"status": "ok"}]}))
+        return 0
+
+    monkeypatch.setattr(amd_validation, "run", fake_run)
+    monkeypatch.setattr(amd_validation, "translator_selftest", lambda cache: {"ok": True, "status": "translated"})
+    argv = ["amd_validation.py", "--simulate", "--dir", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert amd_validation.main() == 0
+    assert calls == ["windows_hw_test.py"]
+    assert amd_validation.main() == 0
+    assert calls == ["windows_hw_test.py"]                 # resumed: part A not repeated
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "earlier run" in report and "--rerun a" in report
+    monkeypatch.setattr(sys, "argv", argv + ["--rerun", "a"])
+    assert amd_validation.main() == 0
+    assert calls == ["windows_hw_test.py"] * 2
+    # a hardware run never reuses a simulated result
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["simulate"] is True and state["stages"]["part_a"]["done"]

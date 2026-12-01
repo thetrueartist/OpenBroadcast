@@ -362,6 +362,25 @@ STACK_BACKGROUNDS = ("blur", "replace")
 AR_APP_CHECKS = [("facebox", "FaceBoxDetection", "json"), ("gaze", "GazeRedirection", "ppm")]
 
 
+def merge(previous: dict, new: dict, only: set) -> dict:
+    """A partial re-run (--only) replaces the entries it re-ran and keeps the rest of the earlier
+    full run, so one failed configuration can be retried without repeating the others."""
+    out = dict(previous)
+    order = [name for _k, name, _e, _a in CONFIGS]
+    runs = {r["name"]: r for r in previous.get("runs", [])}
+    runs.update({r["name"]: r for r in new.get("runs", [])})
+    out["runs"] = sorted(runs.values(),
+                         key=lambda r: order.index(r["name"]) if r["name"] in order else len(order))
+    for key, group in (("app_engine", "app"), ("stacks", "stacks")):
+        if group in only:
+            out[key] = new.get(key, [])
+    for key in ("translator", "comparison", "input", "input_sha256", "installers"):
+        if new.get(key) is not None:
+            out[key] = new[key]
+    out["rerun"] = sorted(set(previous.get("rerun", [])) | only)
+    return out
+
+
 def report(record: dict) -> str:
     lines = ["# Video Effects and AR: NVIDIA's runtimes " + ("natively" if record["native"] else "through ZLUDA"), ""]
     if record.get("input") is None:
@@ -418,7 +437,9 @@ def main() -> int:
     ap.add_argument("--input", default="", help="a photo with a face (PPM, PNG or JPEG)")
     ap.add_argument("--reference", default="", help="--dir of a --native run to compare against")
     ap.add_argument("--sasslift-cache", default="", help="where the translator keeps the pinned nvdisasm")
-    ap.add_argument("--only", default="", help="comma-separated configuration names")
+    ap.add_argument("--only", default="",
+                    help="comma-separated configuration names, and/or `app` (OpenBroadcast's binding "
+                         "checks) or `stacks`; merged into the earlier results")
     ap.add_argument("--timeout", type=float, default=900)
     a = ap.parse_args()
     if not a.native and not a.zluda:
@@ -431,12 +452,12 @@ def main() -> int:
     exes = harnesses(root, a.harness_dir)
     picture = input_ppm(a.input, root / "input.ppm")
     env = {} if a.native else translator_env(root, a.sasslift_cache)
-    if not a.native:
+    only = set(filter(None, a.only.split(",")))
+    if not a.native and not only:   # a partial re-run appends to the log of the full run
         Path(env["ZLUDA_SASS_TRANSLATOR_LOG"]).unlink(missing_ok=True)
     prefix = [] if a.native else [str(Path(a.zluda) / "zluda.exe"), "--"]
     outputs = root / "outputs"
     outputs.mkdir(exist_ok=True)
-    only = set(filter(None, a.only.split(",")))
     record = {"native": a.native, "installers": installers, "input": str(picture) if picture else None,
               "input_sha256": sha256(picture) if picture else None, "runs": []}
     for kind, name, effect, args in CONFIGS:
@@ -452,7 +473,7 @@ def main() -> int:
     # OpenBroadcast's own binding (openbroadcast/nvidia/vfx.py) on the same runtime and photo: its
     # outputs should equal the harness's, since both drive the same effect the same way
     record["app_engine"] = []
-    if picture and not only:
+    if picture and (not only or "app" in only):
         for config, effect, args in APP_CHECKS:
             ext = "pgm" if effect == "GreenScreen" else "ppm"
             ref = APP_REFERENCE.get(effect, "output")
@@ -478,7 +499,7 @@ def main() -> int:
     # NVIDIA's effects stacked as Broadcast stacks them, all loaded in one process: every stage on
     # every frame, then each stage replayed alone on its recorded inputs (openbroadcast/nvidia/stack.py)
     record["stacks"] = []
-    if picture and not only:
+    if picture and (not only or "stacks" in only):
         for background in STACK_BACKGROUNDS:
             name = f"stack_camera_{background}"
             cmd = prefix + [sys.executable, "-m", "openbroadcast.nvidia.stack", "camera", "--vfx", str(rts["vfx"]),
@@ -495,6 +516,8 @@ def main() -> int:
         record["translator"] = translator_summary(Path(env["ZLUDA_SASS_TRANSLATOR_LOG"]))
     if a.reference:
         record["comparison"] = compare(root, Path(a.reference).resolve())
+    if only and (root / "video_results.json").exists():
+        record = merge(json.loads((root / "video_results.json").read_text(encoding="utf-8")), record, only)
     (root / "video_results.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
     (root / "video_report.md").write_text(report(record), encoding="utf-8")
     ok = sum(r["ok"] for r in record["runs"])

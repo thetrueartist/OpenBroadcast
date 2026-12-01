@@ -5,7 +5,9 @@
 It runs, in order, and records everything under --dir:
 
   1. environment: Python, NumPy, SciPy, 7-Zip, the GPU and driver, HIP_PATH and the HIP SDK
-  2. ZLUDA built at the pinned commit with this project's patches 0001 and 0002 (or --zluda)
+  2. the patched ZLUDA: --zluda/--zluda-zip, an earlier build under --dir, the build attached to
+     this project's newest GitHub release (checked by SHA-256 and against this checkout's patch
+     hashes), or else a local build (compat/zluda_fetch.py)
   3. a self-test of the load-time translator (pinned nvdisasm + a cubin written for this project)
   4. part A, the translator on the GPU: the corpus (90 kernels and 4 rewritten variants) through
      ZLUDA, compared with expected outputs (compat/sasslift/windows_hw_test.py)
@@ -23,7 +25,13 @@ It runs, in order, and records everything under --dir:
      --input with a photo of yourself so the face features have a face to find, and
      --video-reference with the result folder of `video_matrix.py --native` from an NVIDIA GPU
      to compare outputs numerically
-  7. report.md, scored against the success criteria, and amd_validation.zip to send back
+  7. report.md, scored against the success criteria, in three separate sections (translator alone,
+     NVIDIA's runtimes, OpenBroadcast driving them), with GPU memory and engine utilisation sampled
+     during each part, and amd_validation.zip to send back
+
+The run is resumable: finished parts are recorded in <dir>\\state.json and skipped when the same
+command is run again. --rerun a,b,c repeats parts; --video-only <names> repeats single video
+configurations and merges them into the earlier results.
 
 NVIDIA's runtime installers are downloaded from NVIDIA's public Broadcast download page, or taken
 from --nvidia-files if you already have them. They are NVIDIA's files under NVIDIA's licence,
@@ -217,36 +225,155 @@ def criteria(part_b: Path) -> list[tuple[str, str, str]]:
     return rows
 
 
+#: criteria rows about OpenBroadcast itself rather than NVIDIA's runtime
+APP_ROWS = ("OpenBroadcast's NVIDIA engine runs the model", "Microphone and speaker effects together")
+
+STAGES = ("part_a", "part_b", "part_c")
+STAGE_TITLES = {"part_a": "part A: translator corpus", "part_b": "part B: NVIDIA's audio runtime",
+                "part_c": "part C: NVIDIA's video and AR runtimes"}
+
+
+def _gpu_lines(usage: dict | None) -> list[str]:
+    if not usage:
+        return []
+    if usage.get("error"):
+        return [f"GPU usage: not sampled ({usage['error']})."]
+    mem = ", ".join(f"{v} MiB" for v in usage.get("peak_dedicated_vram_mib", {}).values()) or "-"
+    eng = ", ".join(f"{t} mean {v['mean']}% / peak {v['peak']}%"
+                    for t, v in usage.get("engine_utilisation_percent", {}).items()) or "-"
+    return [f"GPU usage while this ran ({usage.get('samples')} samples, whole GPU): peak dedicated "
+            f"VRAM {mem}; busiest engine of each type: {eng}."]
+
+
 def write_report(root: Path, record: dict) -> Path:
+    stages = record.get("stages", {})
     lines = ["# AMD validation report", "", f"Generated {record['finished']}", ""]
     if record.get("simulate"):
         lines += ["**SIMULATED RUN: no GPU was used. Nothing here is hardware evidence.**", ""]
+    lines += ["Three things are tested separately: (1) the SASS translator alone, on kernels written for "
+              "this project; (2) NVIDIA's original runtimes and models through ZLUDA; (3) OpenBroadcast "
+              "driving those runtimes. A pass in (1) says nothing about (2) or (3).", ""]
     lines += ["## Environment", "", "```", json.dumps(record["environment"], indent=1), "```", ""]
-    lines += ["## Steps", "", "| step | result |", "|---|---|"]
+    lines += ["## Steps", "", "| step | result | when |", "|---|---|---|"]
     for name, result in record["steps"]:
-        lines.append(f"| {name} | {result} |")
+        lines.append(f"| {name} | {result} | this run |")
+    for key in STAGES:
+        st = stages.get(key)
+        if st and st.get("skipped_now"):
+            lines.append(f"| {STAGE_TITLES[key]} | {st['result']} | earlier run, {st.get('finished', '?')} "
+                         f"(re-run with --rerun {key.replace('part_', '')}) |")
+    # 1. translation
+    lines += ["", "## 1. Standalone translation", ""]
+    st = _load(root / "translator_selftest.json")
+    if st:
+        lines.append(f"Load-time translator self-test: {'ok' if st.get('ok') else 'FAILED'} "
+                     f"({st.get('status', st.get('reason'))}).")
     part_a = root / "part_a" / "results.json"
     if part_a.exists():
         r = _load(part_a)
         kernels = r.get("kernels", [])
         good = sum(1 for k in kernels if k.get("status") in ("ok", "ok_within_tolerance"))
-        lines += ["", "## Part A: the translator on the GPU", "",
-                  f"{good} of {len(kernels)} corpus kernels produced the expected results"
-                  + (" (SIMULATED)" if r.get("simulated") else "") + ". Details: part_a/report.md."]
-    if record.get("criteria"):
-        lines += ["", "## Part B: NVIDIA's original denoiser on AMD", "",
+        lines += ["", f"{good} of {len(kernels)} corpus kernels produced the expected results"
+                  + (" (SIMULATED)" if r.get("simulated") else "") + ". Per-kernel accuracy, launch "
+                  "latency and throughput: part_a/report.md."]
+    lines += _gpu_lines((stages.get("part_a") or {}).get("gpu"))
+    # 2. NVIDIA runtimes
+    crit = record.get("criteria") or []
+    nv_rows = [c for c in crit if c[0] not in APP_ROWS]
+    app_rows = [c for c in crit if c[0] in APP_ROWS]
+    lines += ["", "## 2. NVIDIA's original runtimes through ZLUDA", ""]
+    if nv_rows:
+        lines += ["### Audio Effects (denoiser and the other 48 kHz effects)", "",
                   "| criterion | result | evidence |", "|---|---|---|"]
-        for c, res, ev in record["criteria"]:
-            lines.append(f"| {c} | {res} | {ev} |")
+        lines += [f"| {c} | {res} | {ev} |" for c, res, ev in nv_rows]
         lines += ["", "Correctness here is judged against a clean reference recording, since there is no "
                   "NVIDIA GPU to produce NVIDIA's own output for comparison. Details: part_b/summary.md."]
-    part_c = root / "part_c" / "video_report.md"
-    if part_c.exists():
-        lines += ["", "## Part C: NVIDIA's Video Effects and AR runtimes on AMD", "",
-                  part_c.read_text(encoding="utf-8").split("\n", 2)[-1]]
+        lines += _gpu_lines((stages.get("part_b") or {}).get("gpu"))
+    vres = _load(root / "part_c" / "video_results.json")
+    if not nv_rows and not vres:
+        lines.append("Not reached" + (" (simulated run)." if record.get("simulate") else "."))
+    if vres:
+        runs = vres.get("runs", [])
+        lines += ["", "### Video Effects and AR", "",
+                  f"{sum(1 for r in runs if r.get('ok'))} of {len(runs)} configurations completed "
+                  "(per configuration, with ms per frame: part_c/video_report.md)."]
+        if vres.get("comparison"):
+            lines.append("Compared numerically with an NVIDIA GPU's run of the same configurations: see "
+                         "the comparison table in part_c/video_report.md.")
+        else:
+            lines.append("No NVIDIA reference run was given (--video-reference), so outputs were checked "
+                         "for sanity only, not against NVIDIA's results.")
+        lines += _gpu_lines((stages.get("part_c") or {}).get("gpu"))
+    # 3. app integration
+    lines += ["", "## 3. OpenBroadcast driving NVIDIA's runtimes", ""]
+    if app_rows:
+        lines += ["| check | result | evidence |", "|---|---|---|"]
+        lines += [f"| {c} | {res} | {ev} |" for c, res, ev in app_rows]
+    if vres:
+        app = vres.get("app_engine", [])
+        stacks = vres.get("stacks", [])
+        lines += ["", f"Video: {sum(1 for r in app if r.get('status') == 'ok')} of {len(app)} binding checks "
+                  "ran and were compared with NVIDIA's harness output; "
+                  f"{sum(1 for r in stacks if r.get('status') == 'ok')} of {len(stacks)} camera stacks ran "
+                  "(details and ms per frame: part_c/video_report.md)."]
+    if not app_rows and not vres:
+        lines.append("Not reached.")
+    lines += ["", "## Re-running one part", "",
+              "Finished parts are kept; running the same command again resumes. To repeat a part: "
+              "`--rerun a`, `--rerun b`, `--rerun c` (or several, comma-separated). To repeat only some "
+              "video configurations: `--video-only <name>[,<name>]` (names in part_c/video_report.md; "
+              "`app` and `stacks` re-run the OpenBroadcast checks)."]
     path = root / "report.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def _private_patterns() -> list:
+    """Patterns that identify the user or machine, replaced in the archive: the home folder
+    (however its separators are written) anywhere, and the user, computer and domain names as
+    whole words only, so ordinary words that happen to contain them are left alone."""
+    import re
+    pats = []
+    home = str(Path.home())
+    if len(home) > 3:
+        for form in {home, home.replace("\\", "/"), home.replace("\\", "\\\\")}:
+            pats.append(re.compile(re.escape(form), re.I))
+    for var in ("USERNAME", "USER", "COMPUTERNAME", "USERDOMAIN"):
+        v = os.environ.get(var, "")
+        if len(v) >= 3:
+            pats.append(re.compile(r"(?<![\w-])" + re.escape(v) + r"(?![\w-])", re.I))
+    return pats
+
+
+def write_archive(root: Path) -> Path:
+    """results archive: reports, JSON, logs and processed audio of the public test clips. No
+    binaries, models, images (the --input photo and video outputs), and with the user's home folder,
+    user name and computer name replaced in every text file."""
+    zpath = root / "amd_validation.zip"
+    text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
+    keep = text | {".wav"}
+    private = _private_patterns()
+    tops = ("report.md", "amd_validation.json", "translator_selftest.json", "state.json", "gpu",
+            "logs", "part_a", "part_b", "part_c")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(root.rglob("*")):
+            rel = f.relative_to(root)
+            if not (f.is_file() and f.suffix.lower() in keep and f.stat().st_size < 50 << 20
+                    and rel.parts[0] in tops):
+                continue
+            if f.suffix.lower() in text:
+                data = f.read_text(encoding="utf-8", errors="replace")
+                for p in private:
+                    data = p.sub("<redacted>", data)
+                z.writestr(str(rel), data)
+            else:
+                z.write(f, rel)
+    return zpath
+
+
+def _load_state(path: Path) -> dict:
+    st = _load(path)
+    return st if isinstance(st, dict) else {}
 
 
 def main() -> int:
@@ -254,11 +381,21 @@ def main() -> int:
     ap.add_argument("--dir", default="C:\\maxine" if os.name == "nt" else "./amd-validation",
                     help="work directory, outside this repository")
     ap.add_argument("--zluda", default="", help="an already built patched ZLUDA folder")
+    ap.add_argument("--zluda-zip", default="",
+                    help="the patched-ZLUDA zip from a release or a CI run, instead of downloading it")
+    ap.add_argument("--build-zluda", action="store_true",
+                    help="build ZLUDA locally instead of downloading the release build")
+    ap.add_argument("--accept-zluda-mismatch", action="store_true",
+                    help="use a ZLUDA build made from other patches than this checkout's")
     ap.add_argument("--nvidia-files", default="", help="folder with NVIDIA's AFX 1.6.1.2 installers")
     ap.add_argument("--simulate", action="store_true", help="no GPU: rehearse steps 1, 3 and 4")
     ap.add_argument("--skip-part-a", action="store_true")
     ap.add_argument("--skip-part-b", action="store_true")
     ap.add_argument("--skip-part-c", action="store_true")
+    ap.add_argument("--rerun", default="", help="parts to repeat although finished: a, b, c (comma-separated)")
+    ap.add_argument("--fresh", action="store_true", help="repeat every part")
+    ap.add_argument("--video-only", default="",
+                    help="part C: repeat only these configurations (and/or `app`, `stacks`)")
     ap.add_argument("--input", default="", help="part C: a photo with your face (PPM, PNG or JPEG)")
     ap.add_argument("--video-reference", default="",
                     help="part C: result folder of `video_matrix.py --native` from an NVIDIA GPU")
@@ -267,7 +404,46 @@ def main() -> int:
     root = Path(a.dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     logs = root / "logs"
-    record: dict = {"simulate": a.simulate, "steps": []}
+    state_path = root / "state.json"
+    state = {} if a.fresh else _load_state(state_path)
+    if state.get("simulate") != a.simulate:   # never mix simulated and hardware results
+        state = {}
+    state["simulate"] = a.simulate
+    state.setdefault("stages", {})
+    rerun = {f"part_{x.strip().lower().removeprefix('part_')}" for x in a.rerun.split(",") if x.strip()}
+    if a.video_only:
+        rerun.add("part_c")
+    record: dict = {"simulate": a.simulate, "steps": [], "stages": state["stages"]}
+
+    def finish(rc: int) -> int:
+        record["finished"] = dt.datetime.now().isoformat(timespec="seconds")
+        state_path.write_text(json.dumps(state, indent=1, default=str), encoding="utf-8")
+        report = write_report(root, record)
+        (root / "amd_validation.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
+        zpath = write_archive(root)
+        print(f"\nreport: {report}\nsend back: {zpath}")
+        return rc
+
+    def wanted(key: str, skip: bool) -> bool:
+        if skip:
+            return False
+        prev = state["stages"].get(key)
+        if prev and prev.get("done") and key not in rerun:
+            prev["skipped_now"] = True
+            print(f"   {STAGE_TITLES[key]}: finished in an earlier run ({prev.get('finished')}); "
+                  f"--rerun {key.removeprefix('part_')} repeats it")
+            return False
+        return True
+
+    def sampled(key: str, fn):
+        """Run one stage with GPU counters sampled, and record when it finished."""
+        from gpu_monitor import GpuSampler
+        with GpuSampler(root / "gpu" / f"{key}.csv") as sampler:
+            result, done = fn()
+        state["stages"][key] = {"done": done, "result": result, "finished":
+                                dt.datetime.now().isoformat(timespec="seconds"),
+                                "gpu": sampler.summary() if not a.simulate else None}
+        record["steps"].append((STAGE_TITLES[key] + (" (simulated)" if a.simulate else ""), result))
 
     print("1. environment")
     env = environment()
@@ -277,21 +453,25 @@ def main() -> int:
     if problems:
         for p in problems:
             print("   " + p)
-        record["finished"] = dt.datetime.now().isoformat(timespec="seconds")
-        print(f"\nfix the above and re-run. report: {write_report(root, record)}")
-        return 1
+        print("\nfix the above and re-run.")
+        return finish(1)
 
-    zluda = Path(a.zluda) if a.zluda else None
-    if not a.simulate and zluda is None:
+    zluda = None
+    if not a.simulate:
         print("2. ZLUDA with this project's patches")
-        rc = run([sys.executable, HERE / "build_zluda_windows.py", "--dir", root / "zluda-build"],
-                 logs / "build_zluda.log")
-        zluda = root / "zluda-build" / "zluda"
-        record["steps"].append(("build patched ZLUDA", "ok" if rc == 0 else f"failed (exit {rc})"))
-        if rc != 0:
-            record["finished"] = dt.datetime.now().isoformat(timespec="seconds")
-            print(f"\nthe ZLUDA build failed; see {logs / 'build_zluda.log'}. report: {write_report(root, record)}")
-            return 1
+        from zluda_fetch import ZludaError, locate
+        try:
+            zluda, how = locate(root, a.zluda, a.zluda_zip, allow_download=not a.build_zluda,
+                                accept_mismatch=a.accept_zluda_mismatch, build_log=logs / "build_zluda.log",
+                                log=lambda m: print(m, flush=True))
+        except ZludaError as e:
+            record["steps"].append(("patched ZLUDA", f"not available: {e}"))
+            print(f"   {e}")
+            return finish(1)
+        record["zluda"] = {"folder": str(zluda), "how": how, "build": (zluda / "_build.txt").read_text(
+            encoding="utf-8", errors="replace") if (zluda / "_build.txt").exists() else None}
+        record["steps"].append(("patched ZLUDA", f"ok: {how}"))
+        print(f"   {zluda} ({how})")
 
     print("3. translator self-test")
     try:
@@ -302,48 +482,63 @@ def main() -> int:
     record["steps"].append(("translator self-test", "ok" if st["ok"] else f"failed: {st.get('reason')}"))
     print(f"   {'ok' if st['ok'] else 'FAILED'} {st}")
 
-    if not a.skip_part_a:
+    if wanted("part_a", a.skip_part_a):
         print("4. part A: the translator corpus on the GPU" + (" (SIMULATED)" if a.simulate else ""))
-        cmd = [sys.executable, SASSLIFT / "windows_hw_test.py", "--dir", root / "part_a_work"]
-        cmd += ["--simulate"] if a.simulate else ["--zluda", zluda, "--skip-build"]
-        rc = run(cmd, logs / "part_a.log")
-        work = root / "part_a_work"
-        res = next(iter(sorted(work.rglob("results.json"))), None) if work.exists() else None
-        if res:
+
+        def part_a():
+            cmd = [sys.executable, SASSLIFT / "windows_hw_test.py", "--dir", root / "part_a_work"]
+            cmd += ["--simulate"] if a.simulate else ["--zluda", zluda, "--skip-build"]
+            rc = run(cmd, logs / "part_a.log")
+            work = root / "part_a_work"
+            res = next(iter(sorted(work.rglob("results.json"))), None) if work.exists() else None
+            if not res:
+                return f"no results (exit {rc})", False
             dest = root / "part_a"
             if dest.exists():
                 shutil.rmtree(dest)
             shutil.copytree(res.parent, dest)
-        record["steps"].append(("part A: translator corpus" + (" (simulated)" if a.simulate else ""),
-                                "completed" if res else f"no results (exit {rc})"))
+            kernels = _load(dest / "results.json").get("kernels", [])
+            good = sum(1 for k in kernels if k.get("status") in ("ok", "ok_within_tolerance"))
+            return f"{good}/{len(kernels)} kernels as expected", True
+        sampled("part_a", part_a)
 
-    if not a.simulate and not a.skip_part_b:
-        print("5. part B: NVIDIA's denoiser through ZLUDA with load-time translation")
-        cmd = [sys.executable, HERE / "setup_amd_test.py", "--dir", root / "maxine", "--run",
-               "--patched-zluda", zluda]
-        if a.nvidia_files:
-            cmd += ["--nvidia-files", a.nvidia_files]
-        rc = run(cmd, logs / "part_b.log")
-        src = root / "maxine" / "results-patched"
-        dest = root / "part_b"
-        if src.exists():
+    if not a.simulate and wanted("part_b", a.skip_part_b):
+        print("5. part B: NVIDIA's audio runtime through ZLUDA with load-time translation")
+
+        def part_b():
+            cmd = [sys.executable, HERE / "setup_amd_test.py", "--dir", root / "maxine", "--run",
+                   "--patched-zluda", zluda]
+            if a.nvidia_files:
+                cmd += ["--nvidia-files", a.nvidia_files]
+            rc = run(cmd, logs / "part_b.log")
+            src = root / "maxine" / "results-patched"
+            if not src.exists():
+                return f"no results (exit {rc})", False
+            dest = root / "part_b"
             if dest.exists():
                 shutil.rmtree(dest)
-            shutil.copytree(src, dest, ignore=shutil.ignore_patterns("trace_raw", "*.dll", "*.trtpkg"))
-            record["criteria"] = criteria(dest)
-        record["steps"].append(("part B: NVIDIA's denoiser", "completed" if src.exists() else f"no results (exit {rc})"))
+            shutil.copytree(src, dest, ignore=shutil.ignore_patterns("trace_raw", "*.dll", "*.trtpkg", "*.exe"))
+            rows = criteria(dest)
+            state["criteria"] = rows
+            return f"{sum(1 for r in rows if r[1].startswith('pass'))}/{len(rows)} criteria passed", True
+        sampled("part_b", part_b)
+    record["criteria"] = state.get("criteria")
 
-    if not a.simulate and not a.skip_part_c:
+    if not a.simulate and wanted("part_c", a.skip_part_c):
         print("6. part C: NVIDIA's Video Effects and AR runtimes through ZLUDA")
-        cmd = [sys.executable, HERE / "video_matrix.py", "--dir", root / "video", "--zluda", zluda,
-               "--sasslift-cache", root / "sasslift-cache"]
-        for flag, value in (("--input", a.input), ("--reference", a.video_reference),
-                            ("--harness-dir", a.harness_dir), ("--nvidia-files", a.nvidia_files)):
-            if value:
-                cmd += [flag, value]
-        rc = run(cmd, logs / "part_c.log")
-        res = root / "video" / "video_results.json"
-        if res.exists():
+
+        def part_c():
+            cmd = [sys.executable, HERE / "video_matrix.py", "--dir", root / "video", "--zluda", zluda,
+                   "--sasslift-cache", root / "sasslift-cache"]
+            for flag, value in (("--input", a.input), ("--reference", a.video_reference),
+                                ("--harness-dir", a.harness_dir), ("--nvidia-files", a.nvidia_files),
+                                ("--only", a.video_only)):
+                if value:
+                    cmd += [flag, value]
+            rc = run(cmd, logs / ("part_c_rerun.log" if a.video_only else "part_c.log"))
+            res = root / "video" / "video_results.json"
+            if not res.exists():
+                return f"no results (exit {rc})", False
             dest = root / "part_c"
             dest.mkdir(exist_ok=True)
             for f in ("video_results.json", "video_report.md", "sass_translator.jsonl"):
@@ -353,29 +548,12 @@ def main() -> int:
                 shutil.copytree(root / "video" / "logs", dest / "logs", dirs_exist_ok=True)
             vres = _load(res)
             runs, stacks = vres.get("runs", []), vres.get("stacks", [])
-            record["part_c"] = {"completed": sum(1 for r in runs if r.get("ok")), "total": len(runs),
-                                "stacks_ok": sum(1 for r in stacks if r.get("status") == "ok"),
-                                "stacks": len(stacks)}
-        pc = record.get("part_c", {})
-        record["steps"].append(("part C: NVIDIA's video and AR runtimes",
-                                f"{pc['completed']}/{pc['total']} configurations completed; "
-                                f"{pc['stacks_ok']}/{pc['stacks']} effect stacks ran and matched each effect alone"
-                                if res.exists() else f"no results (exit {rc})"))
+            return (f"{sum(1 for r in runs if r.get('ok'))}/{len(runs)} configurations completed; "
+                    f"{sum(1 for r in stacks if r.get('status') == 'ok')}/{len(stacks)} effect stacks ran "
+                    "and matched each effect alone"), True
+        sampled("part_c", part_c)
 
-    record["finished"] = dt.datetime.now().isoformat(timespec="seconds")
-    report = write_report(root, record)
-    (root / "amd_validation.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
-    zpath = root / "amd_validation.zip"
-    keep = {".md", ".json", ".jsonl", ".txt", ".log", ".csv", ".wav"}
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(root.rglob("*")):
-            rel = f.relative_to(root)
-            if (f.is_file() and f.suffix.lower() in keep and f.stat().st_size < 50 << 20
-                    and rel.parts[0] in ("report.md", "amd_validation.json", "translator_selftest.json",
-                                         "logs", "part_a", "part_b", "part_c")):
-                z.write(f, rel)
-    print(f"\nreport: {report}\nsend back: {zpath}")
-    return 0
+    return finish(0)
 
 
 if __name__ == "__main__":
