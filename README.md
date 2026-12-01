@@ -127,14 +127,12 @@ cd OpenBroadcast
 ```
 
 ```bash
-python -m pip install -r requirements.txt
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows.ps1 -Photo C:\path\to\a\photo-of-you.jpg
 ```
 
-```bash
-python compat\amd_validation.py --dir C:\maxine --input C:\path\to\a\photo-of-you.jpg
-```
-
-The last command is the whole hardware test. It takes the patched ZLUDA built by CI from this
+The last command checks the prerequisites (and says how to fix any that are missing), installs the
+Python packages into a `.venv` folder inside the clone (nothing system-wide, no administrator
+rights), and runs the whole hardware test, `compat\amd_validation.py --dir C:\maxine`. It takes the patched ZLUDA built by CI from this
 project's newest release (checked by SHA-256 and against your checkout's patch hashes), or builds it
 if there is none (then Rust, CMake, Git LFS and the Visual Studio C++ tools are needed). It then
 tests, separately:
@@ -149,15 +147,16 @@ tests, separately:
 GPU memory and engine load are sampled during each part. It writes `C:\maxine\report.md` and
 `C:\maxine\amd_validation.zip` to send back: reports, logs and the processed public audio clips, with
 your user name and home folder redacted, and no binaries, models or images. It is resumable: run the
-same command again and finished parts are skipped; `--rerun a`, `--rerun b` or `--rerun c` repeats a
-part, and `--video-only <name>` repeats single video configurations. `--simulate` rehearses it
-without a GPU. More options and what to do if it fails:
+same command again and finished parts are skipped; `-Rerun a`, `-Rerun b` or `-Rerun c` repeats a
+part, and adding `--video-only <name>` repeats single video configurations. `-Simulate` rehearses it
+without a GPU (CI does this on a fresh Windows machine for every commit). More options and what to
+do if it fails:
 [docs/sasslift-hardware-readiness.md](docs/sasslift-hardware-readiness.md).
 
 To use the app on NVIDIA's models afterwards:
 
 ```bash
-python compat\run_app_with_zluda.py --dir C:\maxine
+.venv\Scripts\python compat\run_app_with_zluda.py --dir C:\maxine
 ```
 
 and choose *NVIDIA Maxine (original models)* as the audio and video engine in Settings › AI

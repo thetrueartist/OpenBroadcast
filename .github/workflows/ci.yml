@@ -25,3 +25,36 @@ jobs:
         run: python -m pytest -q
       - name: Self-test
         run: python -m openbroadcast --selftest
+
+  windows-install:
+    # the README's hardware-test installation on a fresh Windows machine, under Windows PowerShell
+    # 5.1: bootstrap into .venv, a simulated run (no GPU), then a second run that must resume
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bootstrap and simulated hardware test
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "maxine"
+          powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows.ps1 -Simulate -Dir $dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content (Join-Path $dir "report.md")
+          if (-not (Select-String -Path (Join-Path $dir "report.md") -Pattern "94 of 94 corpus kernels")) { throw "the simulated corpus did not pass" }
+          powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows.ps1 -Simulate -Dir $dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path (Join-Path $dir "report.md") -Pattern "earlier run")) { throw "the second run did not resume" }
+          if (-not (Test-Path (Join-Path $dir "amd_validation.zip"))) { throw "no results archive" }
+      - name: Missing prerequisites are reported, not crashed on
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          $env:HIP_PATH = ""
+          powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows.ps1 -Dir (Join-Path $env:RUNNER_TEMP "m2") > out.txt 2>&1
+          $rc = $LASTEXITCODE
+          Get-Content out.txt
+          if ($rc -eq 0) { throw "expected a failure without HIP_PATH" }
+          if (-not (Select-String -Path out.txt -Pattern "HIP_PATH is not set")) { throw "no HIP_PATH hint" }
+          exit 0
