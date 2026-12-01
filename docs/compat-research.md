@@ -41,7 +41,8 @@ not show that anything will run.
 | 2c | Reference run on NVIDIA hardware with NVIDIA's own sample app | ready to run; no NVIDIA GPU available |
 | 2d | Same run on AMD through ZLUDA, with tracing, to find the exact failure | ready: `compat/setup_amd_test.py` + `compat/run_matrix.py` on an RX 9070 XT |
 | 2e | NVIDIA's unmodified stack against a mock CUDA driver under Wine (no GPU) | done, section 5a: effect creation, GPU check, model load and the whole processing loop reached; three blockers in ZLUDA found, two fixed, the third is the engine's SASS-only kernels |
-| 4 | Standalone SASS-to-PTX lifter (independent capability, not applied to any NVIDIA engine) | done, section 5b: 27/27 self-authored kernels bit-exact against NVIDIA's own PTX, 53/54 corpus kernels compiling to `gfx1201` with upstream ZLUDA (the 54th needs `%clock64`, which this project's patch adds) |
+| 4 | Standalone SASS-to-PTX lifter | done, section 5b: 30/30 self-authored kernels bit-exact against NVIDIA's own PTX; 57/57 corpus kernels compile to `gfx1201` with this project's ZLUDA patch |
+| 5 | Lifting the denoiser engine's SASS-only kernels | section 5c: all 37 lift, assemble and compile to `gfx1201` code objects. Not executed |
 | 3 | Per-dependency compatibility map from ZLUDA's source (commit `eb89ae3`, Nov 2026) and NVIDIA's binaries | done, section 5 |
 
 ## 1. Broadcast 2.3.0 installer (phase 1)
@@ -352,10 +353,10 @@ Current results, with no GPU involved:
 
 | | |
 |---|---:|
-| hand-written kernels whose lifted PTX gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model | 27 / 27 |
-| corpus kernels that compile to `gfx1201` (RDNA4) code objects with upstream ZLUDA | 53 / 54 |
-| the same with this project's ZLUDA patch | 54 / 54 |
-| Ampere opcodes validated | 68 |
+| hand-written kernels whose lifted PTX gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model | 30 / 30 |
+| corpus kernels that compile to `gfx1201` (RDNA4) code objects with upstream ZLUDA | 53 / 54 (before the corpus grew to 57) |
+| the same with this project's ZLUDA patch | 57 / 57 |
+| Ampere opcodes validated | 70 |
 
 The 54th kernel, `warp_sync_clock`, uses `%clock64`, which upstream ZLUDA does not define. The code
 objects are real (ELF machine `0xe0`, OS/ABI `0x40` AMDHSA, target `amdgcn-amd-amdhsa-unknown-gfx1201`),
@@ -378,6 +379,42 @@ Coverage, limitations and the hardware test are documented separately:
 * [sasslift-performance.md](sasslift-performance.md): translation cost and generated code size.
 * [sasslift-hardware-readiness.md](sasslift-hardware-readiness.md): how to run the corpus on an AMD
   GPU, and what is still unknown.
+
+### 5c. Lifting the denoiser engine's SASS-only kernels [V for compilation; not executed]
+
+The blocker from section 5a is 36 Myelin kernels (37 cubins) that exist only as sm_86 SASS. The
+lifter was run over the cubins NVIDIA's loader handed the mock driver (section 5a), in memory. Only
+the aggregate figures below were kept; no translated code was written to the repository or shared.
+
+| | |
+|---|---|
+| cubins / kernels | 37 / 37, one kernel each |
+| SASS instructions | 4,864, in 57 opcode-and-modifier forms |
+| constant banks read | bank 0 only (parameters and the stack pointer) |
+| module data | each cubin has one unused global (`inf`) whose address sits in `.nv.constant4` through a relocation; no instruction reads bank 4 |
+| first run of the lifter | 13 of 37 lifted |
+| after the work below | 37 of 37 lift; 37 of 37 assemble with NVIDIA's `ptxas` for sm_86; 37 of 37 compile with this project's ZLUDA `zoc` to `gfx1201` code objects (4.2 s in total) |
+| device-specific results | 22 kernels use `MUFU.EX2` and `MUFU.RCP` (the exponential and reciprocal in sigmoid and tanh), whose approximations differ between GPUs; the other 15 are exact arithmetic and data movement |
+
+Three lifter features were missing. Each was implemented and then validated on a kernel written for
+this project, bit-identical to NVIDIA's own PTX for the same source and to a NumPy model:
+
+1. Packed f16x2 immediates (22 kernels). `nvdisasm` prints one as two values, high lane first:
+   `HFMA2 R3, R3, R4, 0.125, -1.5` adds -1.5 to the low lane. Kernel `half2_imm`; swapping the
+   lanes in the lifter makes all 256 outputs wrong, so the order is established, not assumed.
+2. Dynamic shared memory (10 kernels). Their `.nv.shared` sections are empty: the size comes from
+   the launch (`extern __shared__`). The lift declares a module-scope `.extern .shared` array.
+   Kernel `dynamic_shared`.
+3. `P2R Rd, PR, RZ, mask` (1 kernel, 6 instructions). ptxas uses it to park a predicate in a
+   register when more than seven are live, and reads it back with `ISETP.NE Rd, RZ`; every reader in
+   the engine's kernel is of that form. Kernel `p2r_spill` validates that the result is non-zero
+   exactly when the predicate is set. Which bit is set is not independently checked, since nothing
+   seen here reads individual bits. `R2P` remains refused.
+
+What this does and does not show. It shows that every instruction in the engine's SASS-only kernels
+has a translation whose semantics were established on this project's own kernels, and that ZLUDA
+compiles the result for the RX 9070 XT's ISA. It does not show that the kernels compute the right
+values on AMD: that needs the GPU run in section 7.
 
 ### ZLUDA's parser on NVIDIA's real PTX (measured)
 
@@ -503,8 +540,12 @@ A technical document, not legal advice. Each step is assessed on its own.
   case s50B addresses (decompilation by a lawful user to obtain information
   needed for interoperability), with its limits: only to the extent necessary,
   and the information not used for other purposes or given to others. It needs
-  no decryption by us. Because it is decompilation of NVIDIA code, this project
-  has not done it.
+  no decryption by us. At the user's direction it has now been done in memory over
+  the cubins NVIDIA's loader handed the mock driver (section 5c), to find which
+  instructions the translation needs. Only aggregate figures were kept; the
+  translated code was neither stored in the repository nor shared. In normal use
+  the same translation happens inside the driver at load time, on the machine of
+  the user who installed NVIDIA's runtime.
 - Converting the engine into another format would require decryption by us, so it
   sits on the wrong side of that line regardless of technical feasibility. It is also a
   separate act from interoperability decompilation (s50B covers obtaining

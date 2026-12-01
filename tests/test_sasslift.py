@@ -1684,3 +1684,78 @@ def test_portable_fma_rounds_once_and_never_raises():
         assert bits(exact_fma(x, y, z)) == bits(want), (x, y, z)
         compared += 1
     assert compared > 10000
+
+
+# -- forms first seen in NVIDIA's denoiser engine (validated on this project's own kernels) ----
+
+def test_packed_half_immediate_is_one_operand_high_lane_first():
+    """nvdisasm prints an f16x2 immediate as two values, high lane first (half2_imm proves it)."""
+    import math
+    import sassir
+    i = sassir.parse_instruction("        /*0130*/                   HFMA2 R3, R3, R4, 0.125, -1.5 ;")
+    assert len(i.operands) == 4 and i.operands[3] == sassir.HalfPair(0.125, -1.5)
+    z = sassir.parse_instruction("        /*0150*/                   HADD2 R0, R0, -0, 7 ;")
+    assert math.copysign(1.0, z.operands[2].hi) == -1.0 and z.operands[2].lo == 7.0
+    s = sassir.parse_instruction("        /*0190*/                   HSET2.BF.GT.AND R5, R4, 2.5, 0, PT ;")
+    assert s.operands[2] == sassir.HalfPair(2.5, 0.0) and isinstance(s.operands[3], sassir.Pred)
+    # Other instructions keep their immediates as they were.
+    n = sassir.parse_instruction("        /*0010*/                   IADD3 R0, R1, 0x1, RZ ;")
+    assert isinstance(n.operands[2], sassir.Imm)
+
+
+def test_packed_half_immediate_is_emitted_as_its_bits():
+    import lift
+    import sassir
+    sass = """
+\t.section\t.text.k,"ax",@progbits
+\t.sectioninfo\t@"SHI_REGISTERS=8"
+        /*0000*/                   HMUL2 R0, R2, -2, 0.5 ;
+        /*0010*/                   EXIT ;
+"""
+    from toolchain import ParamLayout
+    res = lift.lift_kernel(sassir.parse_sass(sass)[0], ParamLayout())
+    assert res.ok, res.error
+    assert "0xc0003800" in res.ptx          # low lane 0.5 = 0x3800, high lane -2.0 = 0xc000
+
+
+def test_p2r_packs_predicates_and_refuses_unestablished_bits():
+    import lift
+    import sassir
+    def lift_one(line):
+        sass = ("\n\t.section\t.text.k,\"ax\",@progbits\n\t.sectioninfo\t@\"SHI_REGISTERS=8\"\n"
+                f"        /*0000*/                   {line} ;\n"
+                "        /*0010*/                   EXIT ;\n")
+        from toolchain import ParamLayout
+        return lift.lift_kernel(sassir.parse_sass(sass)[0], ParamLayout())
+    ok = lift_one("P2R R5, PR, RZ, 0x41")
+    assert ok.ok, ok.error
+    assert "selp.b32" in ok.ptx and "0x40" in ok.ptx
+    assert "above P6" in lift_one("P2R R5, PR, RZ, 0x80").error
+    assert "R2P" in lift_one("R2P PR, R5, 0x7f").error
+
+
+def test_interpreter_sizes_extern_shared_from_the_launch():
+    """`.extern .shared` is the launch's dynamic shared memory, declared at module scope."""
+    ptx = """
+.version 7.0
+.target sm_86
+.address_size 64
+.extern .shared .align 16 .b8 dyn[];
+.visible .entry k(.param .u64 k_param_0)
+{
+	.reg .b32 %r<4>;
+	.reg .b64 %rd<4>;
+	ld.param.u64 %rd1, [k_param_0];
+	mov.u64 %rd2, dyn;
+	st.shared.u32 [%rd2+60], 7;
+	ld.shared.u32 %r1, [%rd2+60];
+	st.u32 [%rd1], %r1;
+	ret;
+}
+"""
+    mem = ptxinterp.Memory()
+    out = mem.alloc(4)
+    params = {"k_param_0": out.to_bytes(8, "little")}
+    ptxinterp.run_kernel(ptx, params, mem, (1, 1, 1), (1, 1, 1), dynamic_shared=64)
+    assert int.from_bytes(mem.read(out, 4), "little") == 7
+    assert "dyn" in ptxinterp.parse_ptx(ptx).extern_shared

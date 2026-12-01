@@ -114,6 +114,7 @@ def export_one(tc: Toolchain, spec: testkernels.KernelSpec, arch: str, out: Path
                  for s in spec.scalars()],
         grid=list(grid), block=[spec.block, 1, 1],
         shared_bytes=shared_size(cubin, spec.name),
+        dynamic_shared_bytes=spec.dynamic_shared,
         sass_instructions=len(kern.instrs),
         opcodes=sorted(kern.opcode_histogram()),
         notes=res.notes,

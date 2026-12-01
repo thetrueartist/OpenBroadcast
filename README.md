@@ -149,15 +149,18 @@ been run on NVIDIA's shipped engines.
 
 Status, all measured without a GPU:
 
-* 27 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
+* 30 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
   run in this project's PTX interpreter) and matches an independent NumPy model. 9 also reproduce ptxas's
   instruction selection when the lifted PTX is reassembled.
-* 53 of 54 corpus kernels compile to gfx1201 (RDNA4) code objects with upstream ZLUDA. The exception,
-  `warp_sync_clock`, uses `%clock64`, which upstream ZLUDA does not define. With this repository's ZLUDA patch
-  all 54 compile.
+* All 57 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
+  ZLUDA compiled 53 of the earlier 54; the exception, `warp_sync_clock`, uses `%clock64`, which upstream does
+  not define.
 * Differential fuzzing: about 10,000 generated kernels over int, uint, float, half and double. The most recent
   run of 2,500 found no mismatches.
-* 68 Ampere opcodes validated. Every other opcode is listed in the coverage matrix with its status and reason.
+* 70 Ampere opcodes validated. Every other opcode is listed in the coverage matrix with its status and reason.
+* NVIDIA's denoiser engine: all 37 of its SASS-only kernels now lift, assemble with `ptxas` and compile to
+  gfx1201 code objects (details in [docs/compat-research.md](docs/compat-research.md), section 5c). None has
+  executed on a GPU.
 * Instructions that cannot be translated correctly are rejected with an error naming the instruction.
 
 None of it has been run on real hardware yet.

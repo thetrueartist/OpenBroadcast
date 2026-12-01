@@ -100,7 +100,7 @@ def run_ptx(spec, ptx: str, inputs):
     mem, addrs, params = build_memory(spec, inputs)
     grid = ((spec.n + spec.block - 1) // spec.block, 1, 1)
     runner = ptxinterp.run_kernel_warp if spec.extra.get("warp") else ptxinterp.run_kernel
-    runner(ptx, params, mem, grid, (spec.block, 1, 1))
+    runner(ptx, params, mem, grid, (spec.block, 1, 1), dynamic_shared=spec.dynamic_shared)
     return read_outputs(spec, mem, addrs, inputs)
 
 

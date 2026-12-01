@@ -109,6 +109,18 @@ class Imm:
 
 
 @dataclass(frozen=True)
+class HalfPair:
+    """A packed f16x2 immediate. nvdisasm prints it as two values, the high half first:
+    `HFMA2 R3, R3, R4, 0.125, -1.5` adds -1.5 to the low lane and 0.125 to the high one.
+    Established by differential test (half2_imm), not assumed."""
+    hi: float
+    lo: float
+
+    def __str__(self) -> str:
+        return f"{self.hi!r}, {self.lo!r}"
+
+
+@dataclass(frozen=True)
 class SReg:
     """A special register read by S2R, e.g. SR_TID.X."""
     name: str
@@ -156,7 +168,7 @@ class Barrier:
         return f"B{self.num}"
 
 
-Operand = Reg | UReg | Pred | Const | Imm | SReg | Mem | Label | Barrier | PredFile
+Operand = Reg | UReg | Pred | Const | Imm | HalfPair | SReg | Mem | Label | Barrier | PredFile
 
 
 @dataclass
@@ -331,6 +343,39 @@ def _parse_mem(tok: str) -> Mem:
     return Mem(base, offset, ureg)
 
 
+#: Instructions whose immediate is a packed f16x2 pair, printed as two operands.
+PACKED_HALF_OPS = {"HADD2", "HMUL2", "HFMA2", "HSET2", "HSETP2", "HMNMX2"}
+_HALFVAL = re.compile(r"^[-+]?(?:\d+(?:\.\d*)?(?:[eE][-+]?\d+)?|INF|QNAN)$", re.I)
+
+
+def _half_value(tok: str) -> float:
+    """One printed lane of a packed immediate, as a value. Keeps the sign of -0."""
+    up = tok.upper().lstrip("+-")
+    neg = tok.startswith("-")
+    if up == "INF":
+        return float("-inf") if neg else float("inf")
+    if up == "QNAN":
+        return float("nan")
+    return float(tok)
+
+
+def _merge_half_pairs(tokens: list[str]) -> list:
+    """Parse operands, joining two adjacent decimal immediates into one HalfPair. A hex
+    immediate is left alone, so the handler refuses it rather than guess whether it is bits."""
+    out: list = []
+    i = 0
+    while i < len(tokens):
+        a = tokens[i].strip()
+        b = tokens[i + 1].strip() if i + 1 < len(tokens) else ""
+        if _HALFVAL.match(a) and _HALFVAL.match(b):
+            out.append(HalfPair(_half_value(a), _half_value(b)))
+            i += 2
+            continue
+        out.append(parse_operand(tokens[i]))
+        i += 1
+    return out
+
+
 def parse_instruction(line: str) -> Instr | None:
     m = _INSN.match(line)
     if not m:
@@ -345,7 +390,12 @@ def parse_instruction(line: str) -> Instr | None:
     head, _, rest = body.partition(" ")
     parts = head.split(".")
     op, mods = parts[0], tuple(parts[1:])
-    operands = tuple(parse_operand(t) for t in _split_operands(rest)) if rest.strip() else ()
+    if not rest.strip():
+        operands = ()
+    elif op in PACKED_HALF_OPS:
+        operands = tuple(_merge_half_pairs(_split_operands(rest)))
+    else:
+        operands = tuple(parse_operand(t) for t in _split_operands(rest))
     return Instr(int(addr_hex, 16), op, mods, operands, pred, body)
 
 

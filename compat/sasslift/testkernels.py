@@ -61,6 +61,7 @@ class KernelSpec:
     notes: str = ""
     expect_refusal: bool = False
     tolerance: float = 0.0  # allowed relative difference against the model (0 = bit-exact)
+    dynamic_shared: int = 0  # bytes of extern __shared__ memory passed at launch
     extra: dict = field(default_factory=dict)
 
     def buffers(self) -> list[Buf]:
@@ -391,6 +392,138 @@ def _half2_arith_model(x, y):
     r = (a.astype(np.float64) + bb.astype(np.float64)).astype(np.float16)
     r = (r.astype(np.float64) * a.astype(np.float64)).astype(np.float16)
     return _fma16(a, bb, r)
+
+
+spec(KernelSpec(
+    name="half2_imm",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void half2_imm(const __half2 *x, __half2 *out, __half2 *flags, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __half2 v = x[i];
+    __half2 a = __hmul2(v, __floats2half2_rn(0.5f, -2.0f));
+    __half2 b = __hadd2(a, __floats2half2_rn(1.0f, -0.75f));
+    __half2 c = __hfma2(b, __floats2half2_rn(0.25f, 3.0f), __floats2half2_rn(-1.5f, 0.125f));
+    __half2 d = __hmul2(c, __floats2half2_rn(65504.0f, 0.00006103515625f));
+    __half2 e = __hadd2(d, __floats2half2_rn(-0.0f, 7.0f));
+    __half2 f = __hmax2(e, __floats2half2_rn(-3.0f, 0.5f));
+    out[i] = f;
+    flags[i] = __hgt2(f, __floats2half2_rn(0.0f, 2.5f));
+}
+""",
+    params=[Buf("x", F16), Buf("out", F16, out=True), Buf("flags", F16, out=True),
+            Scalar("n", I32, 128)],
+    n=128,
+    exercises=("HADD2", "HMUL2", "HFMA2", "HMNMX2", "HSET2"),
+    oracle=lambda b, s, n: _half2_imm_model(b["x"]),
+    seed=31,
+    extra={"elements_per_thread": 2},
+))
+
+
+def _half2_imm_model(x):
+    """Each lane gets its own constant: lane 0 is the first argument of __floats2half2_rn."""
+    v = _h2(x).astype(np.float64)
+    pair = lambda lo, hi: np.array([lo, hi], dtype=np.float16).astype(np.float64)  # noqa: E731
+    h = lambda arr: arr.astype(np.float16).astype(np.float64)                     # noqa: E731
+    a = h(v * pair(0.5, -2.0))
+    b = h(a + pair(1.0, -0.75))
+    c = _fma16(b.astype(np.float16), np.broadcast_to(pair(0.25, 3.0).astype(np.float16), b.shape),
+               np.broadcast_to(pair(-1.5, 0.125).astype(np.float16), b.shape)).astype(np.float64)
+    d = h(c * pair(65504.0, 0.00006103515625))
+    e = h(d + pair(-0.0, 7.0))
+    f = np.maximum(e, pair(-3.0, 0.5))
+    flags = (f > pair(0.0, 2.5)).astype(np.float64)
+    return {"out": f.astype(np.float16).reshape(-1), "flags": flags.astype(np.float16).reshape(-1)}
+
+
+spec(KernelSpec(
+    name="dynamic_shared",
+    source=r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void dynamic_shared(const float *x, float *out, float *out2, int n) {
+    extern __shared__ unsigned char raw[];
+    float *s = (float *)raw;
+    __half *h = (__half *)(raw + blockDim.x * sizeof(float));
+    int t = threadIdx.x;
+    int i = blockIdx.x * blockDim.x + t;
+    s[t] = x[i];
+    h[t] = __float2half(x[i]);
+    __syncthreads();
+    out[i] = s[t] + 2.0f * s[(t + 1) % blockDim.x];
+    out2[i] = __half2float(h[(t + 3) % blockDim.x]);
+}
+""",
+    params=[Buf("x", F32), Buf("out", F32, out=True), Buf("out2", F32, out=True),
+            Scalar("n", I32, 256)],
+    n=256,
+    exercises=("STS", "LDS"),
+    oracle=lambda b, s, n: _dynamic_shared_model(b["x"], 64),
+    seed=32,
+    dynamic_shared=64 * 4 + 64 * 2,
+    extra={"warp": True},
+    notes="extern __shared__: no static size in the cubin, the launch supplies the bytes",
+))
+
+
+def _dynamic_shared_model(x, block):
+    xs = x.astype(np.float32).reshape(-1, block)
+    nxt = np.roll(xs, -1, axis=1)
+    out = (xs + np.float32(2.0) * nxt).astype(np.float32)
+    out2 = np.roll(xs, -3, axis=1).astype(np.float16).astype(np.float32)
+    return {"out": out.reshape(-1), "out2": out2.reshape(-1)}
+
+
+spec(KernelSpec(
+    name="p2r_spill",
+    source=r"""
+extern "C" __global__ void p2r_spill(const float *x, float *out, int n, int m) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    bool b0 = x[i] > 0.0f; bool b1 = x[i] > 1.0f; bool b2 = x[i] > 2.0f; bool b3 = x[i] > 3.0f; bool b4 = x[i] > 4.0f; bool b5 = x[i] > 5.0f; bool b6 = x[i] > 6.0f; bool b7 = x[i] > 7.0f; bool b8 = x[i] > 8.0f; bool b9 = x[i] > 9.0f;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (int j = 0; j < m; ++j) {
+        float v = x[(i + j) % n];
+        if (b0) acc0 += v * 1.0f; b0 = (acc0 > 0.5f) != b1;
+        if (b1) acc1 += v * 2.0f; b1 = (acc1 > 1.5f) != b2;
+        if (b2) acc2 += v * 3.0f; b2 = (acc2 > 2.5f) != b3;
+        if (b3) acc3 += v * 4.0f; b3 = (acc3 > 3.5f) != b4;
+        if (b4) acc0 += v * 5.0f; b4 = (acc0 > 4.5f) != b5;
+        if (b5) acc1 += v * 6.0f; b5 = (acc1 > 5.5f) != b6;
+        if (b6) acc2 += v * 7.0f; b6 = (acc2 > 6.5f) != b7;
+        if (b7) acc3 += v * 8.0f; b7 = (acc3 > 7.5f) != b8;
+        if (b8) acc0 += v * 9.0f; b8 = (acc0 > 8.5f) != b9;
+        if (b9) acc1 += v * 10.0f; b9 = (acc1 > 9.5f) != b0;
+    }
+    out[i] = acc0 + acc1 + acc2 + acc3;
+}
+""",
+    params=[Buf("x", F32), Buf("out", F32, out=True), Scalar("n", I32, 256), Scalar("m", I32, 12)],
+    n=256,
+    exercises=("P2R",),
+    oracle=lambda b, s, n: {"out": _p2r_spill_model(b["x"], int(s["n"]), int(s["m"]))},
+    seed=33,
+    notes="ten loop-carried booleans: ptxas parks predicates in registers with P2R",
+))
+
+
+def _p2r_spill_model(x, n, m, nb=10):
+    from exactmath import fma
+    f = np.float32
+    x = x.astype(np.float32)
+    out = np.zeros(n, dtype=np.float32)
+    for i in range(n):
+        b = [bool(x[i] > f(j)) for j in range(nb)]
+        acc = [f(0)] * 4
+        for jj in range(m):
+            v = x[(i + jj) % n]
+            for j in range(nb):
+                if b[j]:   # nvrtc fuses `acc += v * k` into one fma
+                    acc[j % 4] = f(fma(float(v), float(j + 1), float(acc[j % 4])))
+                b[j] = bool(acc[j % 4] > f(j + 0.5)) != b[(j + 1) % nb]
+        out[i] = f(f(f(acc[0] + acc[1]) + acc[2]) + acc[3])
+    return out
 
 
 spec(KernelSpec(

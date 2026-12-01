@@ -197,7 +197,7 @@ class RunResult:
 def run_ptx(cuda: Cuda, ptx: str, kernel: str, buffers: dict[str, np.ndarray],
             outputs: list[str], scalars: list[tuple[str, np.ndarray]],
             order: list[str], grid: tuple[int, int, int], block: tuple[int, int, int],
-            iterations: int = 1, warmup: int = 1) -> RunResult:
+            iterations: int = 1, warmup: int = 1, dynamic_shared: int = 0) -> RunResult:
     """Load a PTX module, run one kernel, and read the output buffers back.
 
     `order` names each parameter in the kernel's signature order; a name in `buffers` is passed
@@ -236,7 +236,7 @@ def run_ptx(cuda: Cuda, ptx: str, kernel: str, buffers: dict[str, np.ndarray],
             def launch() -> None:
                 cuda.check("cuLaunchKernel", cuda.lib.cuLaunchKernel(
                     func, grid[0], grid[1], grid[2], block[0], block[1], block[2],
-                    0, None, params, None))
+                    dynamic_shared, None, params, None))
 
             for _ in range(max(warmup, 0)):
                 launch()

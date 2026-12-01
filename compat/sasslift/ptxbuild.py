@@ -28,7 +28,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 
-from sassir import Const, Imm, Mem, Pred, Reg, SReg, UReg
+from sassir import Const, HalfPair, Imm, Mem, Pred, Reg, SReg, UReg
 from toolchain import ParamLayout
 
 # Constant bank 0 slots that are not kernel parameters. Offsets are stable across sm_7x/8x.
@@ -315,10 +315,13 @@ class PtxBuilder:
 
     def read_f16x2(self, op) -> str:
         """A packed f16x2 operand with its swizzle and per-lane negation applied."""
+        if isinstance(op, HalfPair):
+            # PTX's f16x2 instructions take registers only, so the pair goes through a move.
+            return self.materialize(f"{_f16_bits(op.lo) | (_f16_bits(op.hi) << 16):#010x}")
         if isinstance(op, Imm):
             raise LiftError(
-                "immediate operand of a packed-half instruction: nvdisasm's printing of a "
-                "packed f16x2 immediate has not been established, so it is not translated")
+                f"single immediate {op} in a packed-half instruction: only the two-value form "
+                "has been established, so this is not translated")
         plain = _strip_float_mods(op)
         if isinstance(plain, Reg):
             plain = Reg(plain.num, plain.size, False, False, plain.invert, "")
@@ -586,6 +589,18 @@ class PtxBuilder:
             self.emit(f"add.s64 {t}, {addr}, {mem.offset};")
             addr = t
         return addr
+
+
+def _f16_bits(value: float) -> int:
+    """The binary16 encoding of a printed half immediate. The printed value must be exact."""
+    import numpy as np
+    if value != value:
+        raise LiftError("NaN half immediate: nvdisasm prints QNAN without its payload, so the "
+                        "exact bits are unknown and it is not translated")
+    h = np.float16(value)
+    if float(h) != value:
+        raise LiftError(f"half immediate {value!r} is not exactly representable in f16")
+    return int(h.view(np.uint16))
 
 
 def _without_float_mods(op):

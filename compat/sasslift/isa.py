@@ -23,7 +23,7 @@ import struct
 from typing import Callable
 
 from ptxbuild import LiftError, PtxBuilder, f32_literal
-from sassir import RZ_NUM, Const, Imm, Instr, Label, Mem, Pred, Reg, SReg, UReg
+from sassir import RZ_NUM, Const, Imm, Instr, Label, Mem, Pred, PredFile, Reg, SReg, UReg
 
 Handler = Callable[[PtxBuilder, Instr], None]
 HANDLERS: dict[str, Handler] = {}
@@ -1775,12 +1775,45 @@ def _bra(b: PtxBuilder, i: Instr) -> None:
     b.emit(f"@{combined} bra {label};")
 
 
-@handler("P2R", "R2P", "P2UR", "R2UR")
+@handler("P2R")
+def _p2r(b: PtxBuilder, i: Instr) -> None:
+    """Pack predicates into a general register: `P2R Rd, PR, Ra, mask`.
+
+    Rd = (Ra & ~mask) | (PR & mask), where bit k of PR is Pk. ptxas uses it to park a
+    predicate when more are live than the seven registers hold, as `P2R Rd, PR, RZ, 0x2`,
+    and tests it later with `ISETP.NE ..., Rd, RZ`. Bit 7 (PT) and the byte-select forms
+    (.B1-.B3) have not been seen from ptxas and are refused.
+
+    What is validated (p2r_spill): the result is non-zero exactly when the predicate is set,
+    which is all an ISETP.NE reader depends on. Which bit is set follows the PR layout (bit k is
+    Pk) but is not independently checked: placing it at a different bit passes the same test,
+    because no ptxas output seen here reads individual bits back.
+    """
+    _check_mods(i, set())
+    ops = list(i.operands)
+    if len(ops) != 4 or not isinstance(ops[1], PredFile) or not isinstance(ops[3], Imm):
+        raise LiftError(f"P2R form not modelled: {i}")
+    dst, _, base, mask = ops
+    mask = int(mask.value) & 0xFFFFFFFF
+    if mask & ~0x7F:
+        raise LiftError(f"P2R mask {mask:#x} includes bits above P6, whose value is not established")
+    acc = b.tmp_b32()
+    b.emit(f"and.b32 {acc}, {b.read_b32(base)}, {~mask & 0xFFFFFFFF:#x};")
+    for k in range(7):
+        if mask >> k & 1:
+            bit = b.tmp_b32()
+            b.emit(f"selp.b32 {bit}, {1 << k:#x}, 0, {b.read_pred(Pred(k, False))};")
+            nxt = b.tmp_b32()
+            b.emit(f"or.b32 {nxt}, {acc}, {bit};")
+            acc = nxt
+    b.write_b32(dst, acc)
+
+
+@handler("R2P", "P2UR", "R2UR")
 def _predicate_file_move(b: PtxBuilder, i: Instr) -> None:
     raise LiftError(
-        f"{i.key}: moving the whole predicate register file to or from a general register has "
-        "no PTX equivalent, since PTX predicates are individual virtual registers with no "
-        "defined packed layout")
+        f"{i.key}: moving predicates out of a general register has not been seen from ptxas in "
+        "this project's kernels, so its semantics are not validated and it is not translated")
 
 
 @handler("JMP", "JMX", "BRX", "RTT", "CALL.ABS")

@@ -196,10 +196,9 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     b = PtxBuilder(kernel.name, layout)
     uses_shared = any(ins.op in ("LDS", "STS", "ATOMS", "LDSM") for ins in kernel.instrs)
     if uses_shared:
-        if shared_bytes <= 0:
-            res.error = ("kernel accesses shared memory but the cubin declares no "
-                         ".nv.shared section size")
-            return res
+        # With no static size in the cubin, the only shared memory the kernel can reach is the
+        # dynamic allocation its launch supplies (extern __shared__), which starts at offset 0
+        # of the shared window, exactly where a PTX `.extern .shared` array starts.
         b.shared_symbol = f"{kernel.name}_smem"
     if any(ins.op in ("LDL", "STL") for ins in kernel.instrs):
         if local_bytes <= 0:
@@ -317,8 +316,12 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     decls.append("\t.reg .pred %p<8>;")
     if b.used_upreds:
         decls.append(f"\t.reg .pred %upp<{max(b.used_upreds) + 2}>;")
-    if b.shared_symbol:
+    if b.shared_symbol and shared_bytes > 0:
         decls.append(f"\t.shared .align 16 .b8 {b.shared_symbol}[{shared_bytes}];")
+    module_decls: list[str] = []
+    if b.shared_symbol and shared_bytes <= 0:
+        # PTX allows `.extern` only at module scope.
+        module_decls.append(f".extern .shared .align 16 .b8 {b.shared_symbol}[];")
     if b.local_symbol:
         # Aligned to 16 to match what NVIDIA's own PTX declares for __local_depot, so a
         # `.128` store lifted from STL.128 keeps the alignment ptxas assumed.
@@ -333,8 +336,10 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
         decls.append(f"\t.reg .b16 %pb<{n_chunks}>;")
 
     lines = [f"// Lifted from {arch} SASS by compat/sasslift (no NVIDIA source was used).",
-             f".version {PTX_VERSION}", f".target {arch}", ".address_size 64", "",
-             f".visible .entry {kernel.name}("]
+             f".version {PTX_VERSION}", f".target {arch}", ".address_size 64", ""]
+    if module_decls:
+        lines += module_decls + [""]
+    lines.append(f".visible .entry {kernel.name}(")
     lines.append(",\n".join(param_decls))
     lines += [")", "{"]
     lines += decls + [""] + param_loads + [""] + b.body

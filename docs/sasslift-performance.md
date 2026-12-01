@@ -59,7 +59,7 @@ nothing, because the lifter does not emit dead instructions; it is kept as a che
 The lifted PTX uses one virtual register per SASS register plus temporaries, and register allocation
 happens in ZLUDA's backend. The lifter adds no loads, stores or barriers: every memory operation in the
 output corresponds to one in the input. `validate.py` reassembles the lifted PTX and compares opcode
-histograms with ptxas's output; 9 of 27 kernels match exactly, and the rest differ only in equivalent
+histograms with ptxas's output; 9 of 30 kernels match exactly, and the rest differ only in equivalent
 encodings such as `IMAD.MOV.U32` for a move.
 
 ## Not measured

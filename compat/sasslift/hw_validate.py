@@ -186,6 +186,7 @@ def run_single(corpus: Path, name: str, library: str, device: int, iterations: i
     cuda.make_context(device)
     try:
         extra = {"lockstep": bool(entry.get("warp_lockstep"))} if simulate else {}
+        extra["dynamic_shared"] = int(entry.get("dynamic_shared_bytes", 0))
         res = run_ptx(cuda, ptx, name, buffers, outputs, scalars,
                       entry["parameter_order"], tuple(entry["grid"]), tuple(entry["block"]),
                       iterations=iterations, warmup=1, **extra)

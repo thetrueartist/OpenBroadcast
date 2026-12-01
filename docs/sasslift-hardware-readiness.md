@@ -38,9 +38,9 @@ device and driver details, and any crash output.
 
 ## What it tests
 
-The corpus has 54 kernels: 27 written by hand to cover specific instruction semantics and 27 produced by
-the fuzzer. Together they use 129 distinct opcode-and-modifier forms across 2,384 SASS instructions. Four
-use shared memory and one uses local memory. Each kernel comes with its lifted PTX, NVIDIA's own PTX for
+The corpus has 57 kernels: 30 written by hand to cover specific instruction semantics and 27 produced by
+the fuzzer. Together they use 135 distinct opcode-and-modifier forms across 2,864 SASS instructions. Five
+use shared memory (one of them sized at launch) and one uses local memory. Each kernel comes with its lifted PTX, NVIDIA's own PTX for
 the same source, the input buffers and the expected outputs.
 
 The script also checks host-to-device and device-to-host copies at 4 KiB and 1 MiB, `cuMemsetD8`, and a
@@ -49,7 +49,8 @@ time for the first and second load of the same PTX, and device, driver and HIP v
 
 ## Expected results
 
-With this repository's patched ZLUDA: 54 of 54 correct. With upstream ZLUDA: 53 of 54. `warp_sync_clock`
+With this repository's patched ZLUDA: 57 of 57 correct. With upstream ZLUDA, probably 56 of 57 (the three
+newest kernels have not been compiled with upstream). `warp_sync_clock`
 uses `%clock64`, which upstream ZLUDA does not define, so that module fails to link with `UnknownSymbol`.
 That failure is expected.
 
@@ -69,9 +70,9 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 
 | claim | evidence |
 |---|---|
-| Lifted PTX computes what the SASS computes | 27 of 27 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| Lifted PTX computes what the SASS computes | 30 of 30 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
 | Holds on unusual inputs | About 10,000 fuzzed kernels over int, uint, float, half and double, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run of 2,500 found no mismatches. |
-| ZLUDA accepts the lifted PTX | 53 of 54 compile to gfx1201 with upstream ZLUDA; 54 of 54 with this repository's patch. |
+| ZLUDA accepts the lifted PTX | 57 of 57 compile to gfx1201 with this repository's patch. Upstream ZLUDA compiled 53 of the earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
 | Unsupported input is rejected | Unknown opcodes and modifiers are rejected by name; 11 kinds of malformed input are tested. |

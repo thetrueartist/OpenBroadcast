@@ -149,10 +149,10 @@ bits of 64-bit operands; `rcp`, `sqrt` and similar reading only 32 bits of doubl
 
 | | |
 |---|---:|
-| hand-written kernels whose lifted PTX matches NVIDIA's PTX and the NumPy model | 27 / 27 |
-| of those, reproducing ptxas's instruction selection on reassembly | 9 / 27 |
-| corpus kernels compiling to `gfx1201` (RDNA4) with upstream ZLUDA `eb89ae3` | 53 / 54 |
-| the same with this repository's ZLUDA patch | 54 / 54 |
+| hand-written kernels whose lifted PTX matches NVIDIA's PTX and the NumPy model | 30 / 30 |
+| of those, reproducing ptxas's instruction selection on reassembly | 9 / 30 |
+| corpus kernels compiling to `gfx1201` (RDNA4) with upstream ZLUDA `eb89ae3` | 53 / 54 (measured before the corpus grew to 57) |
+| the same with this repository's ZLUDA patch | 57 / 57 |
 
 The code objects are real: ELF machine `0xe0` (EM_AMDGPU), OS/ABI `0x40` (AMDHSA), target
 `amdgcn-amd-amdhsa-unknown-gfx1201`, one kernel descriptor each. None of them has been run on a GPU.

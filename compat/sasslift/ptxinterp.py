@@ -173,6 +173,8 @@ class Program:
     labels: dict[str, int] = field(default_factory=dict)
     widths: dict[str, int] = field(default_factory=dict)  # register prefix -> bit width
     shared: dict[str, int] = field(default_factory=dict)  # .shared variable -> size in bytes
+    #: `.extern .shared` arrays: dynamic shared memory, sized by the launch, not the module
+    extern_shared: set[str] = field(default_factory=set)
     #: .local variable -> size in bytes. PTX's local space is PER THREAD, so unlike a shared
     #: array each thread needs its own allocation; see Interpreter.run_thread.
     local: dict[str, int] = field(default_factory=dict)
@@ -190,7 +192,8 @@ _ENTRY = re.compile(r"\.(?:visible\s+)?\.?entry\s+([\w$]+)\s*\((.*?)\)\s*\{", re
 _PARAM = re.compile(r"\.param\s+(?:\.align\s+(\d+)\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
 _REGDECL = re.compile(r"\.reg\s+\.(\w+)\s+%([A-Za-z_$]+)<(\d+)>\s*$")
 _REGDECL_NAMED = re.compile(r"\.reg\s+\.(\w+)\s+([A-Za-z_$%][\w$%, ]*)$")
-_SHAREDDECL = re.compile(r"\.shared\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
+_SHAREDDECL = re.compile(
+    r"(?:\.extern\s+)?\.shared\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d*)\])?")
 _LOCALDECL = re.compile(r"\.local\s+(?:\.align\s+\d+\s+)?\.(\w+)\s+([\w$]+)(?:\[(\d+)\])?")
 TYPE_WIDTH = {"b8": 8, "s8": 8, "u8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 16,
               "b32": 32, "u32": 32, "s32": 32, "f32": 32, "b64": 64, "u64": 64, "s64": 64,
@@ -206,6 +209,15 @@ def parse_ptx(text: str) -> Program:
         _align, ty, name, arr = pm.groups()
         size = int(arr) if arr else TYPE_WIDTH.get(ty, 32) // 8
         prog.params.append(Param(name, size))
+    # Shared arrays may also be declared at module scope; `.extern .shared` can only be.
+    for stmt in re.split(r"[;\n]", re.sub(r"//.*", "", text[:m.start()])):
+        stmt = stmt.strip()
+        sm = _SHAREDDECL.match(stmt)
+        if sm:
+            ty, name, count = sm.groups()
+            prog.shared[name] = (int(count) if count else 1) * (TYPE_WIDTH.get(ty, 32) // 8)
+            if stmt.startswith(".extern"):
+                prog.extern_shared.add(name)
     body = text[m.end():]
     depth = 1
     out = []
@@ -254,6 +266,8 @@ def parse_ptx(text: str) -> Program:
                 ty, name, count = sm.groups()
                 unit = TYPE_WIDTH.get(ty, 32) // 8
                 prog.shared[name] = (int(count) if count else 1) * unit
+                if stmt.lstrip().startswith(".extern"):
+                    prog.extern_shared.add(name)
                 continue
             lm = _LOCALDECL.match(stmt)
             if lm:
@@ -1221,8 +1235,30 @@ class Group:
 Warp = Group  # the warp-width case, kept under its original name
 
 
+def _shared_sizes(prog: "Program", dynamic_shared: int) -> dict[str, int]:
+    """Bytes to allocate per shared array. An extern array is the launch's dynamic shared
+    memory. Like CUDA, every extern array names the same region, so they share one base."""
+    return {name: (dynamic_shared if name in prog.extern_shared else nbytes)
+            for name, nbytes in prog.shared.items()}
+
+
+def _alloc_shared(prog: "Program", mem: "Memory", dynamic_shared: int) -> dict[str, int]:
+    sizes = _shared_sizes(prog, dynamic_shared)
+    base: dict[str, int] = {}
+    dyn = None
+    for name, nbytes in sizes.items():
+        if name in prog.extern_shared:
+            if dyn is None:
+                dyn = mem.alloc(max(nbytes, 1))
+            base[name] = dyn
+        else:
+            base[name] = mem.alloc(max(nbytes, 1))
+    return base
+
+
 def run_kernel_warp(ptx: str, params: dict[str, bytes], mem: Memory,
-                    grid: tuple[int, int, int], block: tuple[int, int, int]) -> None:
+                    grid: tuple[int, int, int], block: tuple[int, int, int],
+                    dynamic_shared: int = 0) -> None:
     """Execute the grid in lockstep groups. Each block runs as one group, so shared memory and
     barriers behave, and the block size must be a multiple of the warp width."""
     prog = parse_ptx(ptx)
@@ -1232,9 +1268,7 @@ def run_kernel_warp(ptx: str, params: dict[str, bytes], mem: Memory,
     for bz in range(grid[2]):
         for by in range(grid[1]):
             for bx in range(grid[0]):
-                shared_base = {}
-                for name, nbytes in prog.shared.items():
-                    shared_base[name] = mem.alloc(max(nbytes, 1))
+                shared_base = _alloc_shared(prog, mem, dynamic_shared)
                 group = Group(prog, mem, params, size, shared_base)
                 flat = [(tx, ty, tz) for tz in range(block[2]) for ty in range(block[1])
                         for tx in range(block[0])]
@@ -1246,7 +1280,7 @@ run_kernel_block = run_kernel_warp
 
 
 def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int, int, int],
-               block: tuple[int, int, int]) -> None:
+               block: tuple[int, int, int], dynamic_shared: int = 0) -> None:
     """Execute every thread of the grid, one at a time, over a shared memory image.
 
     Shared arrays are allocated per block, as in lockstep mode, so kernels that use shared
@@ -1260,8 +1294,7 @@ def run_kernel(ptx: str, params: dict[str, bytes], mem: Memory, grid: tuple[int,
     for bz in range(grid[2]):
         for by in range(grid[1]):
             for bx in range(grid[0]):
-                shared_base = {name: mem.alloc(max(nbytes, 1))
-                               for name, nbytes in prog.shared.items()}
+                shared_base = _alloc_shared(prog, mem, dynamic_shared)
                 interp = Interpreter(prog, mem, params, shared_base)
                 for tz in range(block[2]):
                     for tyi in range(block[1]):

@@ -57,7 +57,8 @@ class SimulatedCuda:
 def run_ptx(cuda: SimulatedCuda, ptx: str, kernel: str, buffers: dict[str, np.ndarray],
             outputs: list[str], scalars: list, order: list[str],
             grid: tuple[int, int, int], block: tuple[int, int, int],
-            iterations: int = 1, warmup: int = 1, lockstep: bool = False) -> RunResult:
+            iterations: int = 1, warmup: int = 1, lockstep: bool = False,
+            dynamic_shared: int = 0) -> RunResult:
     res = RunResult()
     try:
         t0 = time.perf_counter()
@@ -91,7 +92,7 @@ def run_ptx(cuda: SimulatedCuda, ptx: str, kernel: str, buffers: dict[str, np.nd
         runner = (ptxinterp.run_kernel_block if lockstep and
                   (block[0] * block[1] * block[2]) % 32 == 0 else ptxinterp.run_kernel)
         t0 = time.perf_counter()
-        runner(ptx, params, mem, grid, block)
+        runner(ptx, params, mem, grid, block, dynamic_shared=dynamic_shared)
         res.launch_seconds = time.perf_counter() - t0
         res.launches = 1
         for name in outputs:
