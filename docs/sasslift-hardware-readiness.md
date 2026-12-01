@@ -38,8 +38,8 @@ device and driver details, and any crash output.
 
 ## What it tests
 
-The corpus has 88 kernels: 58 written by hand to cover specific instruction semantics and 30 produced by
-the fuzzer. Together they use 244 distinct opcode-and-modifier forms across 7,072 SASS instructions. Nine
+The corpus has 90 kernels: 60 written by hand to cover specific instruction semantics and 30 produced by
+the fuzzer. Together they use 253 distinct opcode-and-modifier forms across 7,376 SASS instructions. Nine
 use shared memory (one of them sized at launch) and thirteen run as whole warps (tensor cores, shuffles,
 matrix loads). Each kernel comes with its lifted PTX, NVIDIA's own PTX for the same source, the input
 buffers and the expected outputs.
@@ -55,7 +55,7 @@ time for the first and second load of the same PTX, and device, driver and HIP v
 
 ## Expected results
 
-With this repository's patched ZLUDA: 92 of 92 correct (88 kernels and 4 rewritten variants). Upstream
+With this repository's patched ZLUDA: 94 of 94 correct (90 kernels and 4 rewritten variants). Upstream
 ZLUDA has not been tried on this corpus; it lacks `%clock64` (`warp_sync_clock`) and several `mma`
 forms, so some failures there are expected. A `--simulate` run of the script passed 87 of 87 on the
 previous 83-kernel corpus.
@@ -76,10 +76,10 @@ Launch times from a `--simulate` run measure the interpreter, not a GPU.
 
 | claim | evidence |
 |---|---|
-| Lifted PTX computes what the SASS computes | 58 of 58 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
+| Lifted PTX computes what the SASS computes | 60 of 60 hand-written kernels give bit-identical results to NVIDIA's PTX for the same source, and match a NumPy model where one exists. Both are run in this project's interpreter. |
 | The `wmma`/`red` rewrite matches ptxas | Every f16 `wmma` form and the `red` forms NVIDIA's runtimes use give bit-identical results to ptxas's sm_86 SASS for the same kernels (lifted), and the matrix products match NumPy. Mutations of the fragment layout are detected. |
-| Holds on unusual inputs | About 19,800 fuzzed kernels over int, uint, float, half and double, and since this round about 4,600 in the `conv` family (conversions and approximate intrinsics), with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest runs on the current translator, 500 `conv` kernels and 400 over the other types, found no mismatches. |
-| ZLUDA accepts the lifted PTX | 88 of 88 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
+| Holds on unusual inputs | About 23,000 fuzzed kernels over int, uint, float, half and double, about 4,800 of them in the `conv` family (conversions and approximate intrinsics) and about 2,100 doubles since double division and min/max are translated, with NaN, infinities, subnormals, signed zeros, INT_MIN and overflow boundaries in the inputs. The latest run on the current translator, 400 kernels over every family with unwritten registers poisoned, found no mismatches. |
+| ZLUDA accepts the lifted PTX | 90 of 90 compile to gfx1201 with this repository's patch, and so do the 4 rewritten variants. Upstream ZLUDA compiled 53 of an earlier 54 (all but `warp_sync_clock`); it has not been rebuilt here since. |
 | Lifted PTX runs correctly on AMD hardware | Not tested yet. |
 | Translation is deterministic | Repeated lifts give byte-identical PTX. |
 | Unsupported input is rejected | Unknown opcodes and modifiers are rejected by name; 11 kinds of malformed input are tested. |
@@ -235,13 +235,61 @@ signedness modifiers. Trees that are undefined for every input (about 3% of sign
 
 ### Refusals
 
-About a third of fuzzed kernels are refused, all of them float or double. Most contain the
-correctly-rounded divide, square root or reciprocal sequence described below. The next most common
-cause is `DSETP.MIN`/`DSETP.MAX` (double min/max), whose second predicate output could not be matched
-to NVIDIA's `min.f64` and is therefore refused. Double division (`MUFU.RCP64H` and
-`__cuda_sm20_div_rn_f64_full`) is not translated yet; none of NVIDIA's kernels used in the mock runs
-divides in double.
+Refusals are now rare: about 2% of `conv` kernels and under 1% of double kernels, down from about a
+third of all float and double kernels. Most of the rest are shapes of the correctly-rounded divide,
+square root or reciprocal sequence that the recognition does not pin down (a result read in another
+block, a fast path that does not fall into its join), and are refused rather than guessed.
 
+### A register pair zeroed by half
+
+The double-precision fuzzing found the most consequential defect so far, and it was not about
+doubles. `CS2R Rn, SRZ` zeroes the register pair Rn, Rn+1: nvdisasm prints the 64-bit form with no
+suffix and the 32-bit one as `CS2R.32`. The lifter treated the plain form as 32-bit, so Rn+1 kept
+whatever it held. ptxas uses CS2R to clear pairs (a double zero, two accumulators), and in the
+modules of NVIDIA's runtimes it appears 161,497 times. Following control flow from each one in the
+305 kernels the mock runs used, 84 of them (27%) read Rn+1 on some path before writing it: GreenScreen,
+video Denoising, SuperRes, all the AR features and audio super-resolution. In the lifted PTX those
+reads were of a register never written, which the AMD compiler treats as undefined, so these kernels
+could have computed wrong results on the GPU.
+
+Nothing had shown it because the interpreter started every register at zero, so the stale register
+read as the zero it should have been. Two changes keep this class of defect from hiding again:
+
+* The interpreter now fills a register read before any write with a pattern derived from its name
+  (`SASSLIFT_POISON=0` restores zero). NVIDIA's PTX never reads one, so a lifted kernel that does now
+  disagrees with it. All 60 hand-written kernels, the 41 saved regressions and 400 fuzzed kernels
+  agree under it.
+* `regcheck.py` checks lifted PTX statically: a SASS register read where it is not written on every
+  path (predicate-aware, following predicate copies and what a guarded branch implies). On the
+  hand-written kernels it reports nothing with the fixed lifter, and on the corpus built before the
+  fix it reports the stale clock word in `warp_sync_clock`. Over NVIDIA's used kernels it still
+  flags 29. The ones examined are reads ptxas itself makes: a warp reduction on rows that are out of
+  range, whose result is discarded, or a path that cannot run. So the check is a diagnostic there,
+  not a gate.
+
+### Double precision
+
+Double kernels used to be refused 69% of the time (344 of 500 in one sample), for two reasons:
+
+* `DSETP.MIN`/`DSETP.MAX` (`fmin`/`fmax` on doubles): the second predicate output had been read as
+  the usual complement of the first, and no reading of the first then matched NVIDIA's `min.f64`.
+  ptxas's code around it shows what it is: `FSEL`/`SEL` pick the high and low words with the first
+  output, and a `LOP3` under the second sets the quiet-NaN bit. So the first output selects the first
+  operand (b is NaN, or a orders first, or the two are equal and a has the sign that wins:
+  min(-0, +0) is -0), and the second means both operands are NaN. `f64_min_max` checks every pairing
+  of NaN, infinities, signed zeros, subnormals and extremes against a NumPy model.
+* Double division (`MUFU.RCP64H`, DFMA refinement and `__cuda_sm20_div_rn_f64_full`) was not
+  translated. ptxas computes the fast path first and then branches around the call when the operands
+  are in range. The exact `div.rn.f64` is now written into the result pair just before that branch,
+  so both paths reach the join with it. Its operands are read from the fast path's Newton step
+  (`rem = DFMA -b, q, a`), not from the routine's registers, because ptxas specialises the routine
+  for a constant operand and moves signs between factors (`-a / b`, `a / -b`, `a / fabs(b)`).
+  `MUFU.RCP64H` itself is lifted as `rcp.approx.ftz.f64` of the high word, which ZLUDA compiles.
+  `f64_division` runs both paths over the whole exponent range, under a select and as a reciprocal.
+
+After both changes, 600 double kernels gave 571 translated and 29 refused, with no mismatches. That
+run was made before the last of the fixes; a sample on the final code refused 1 in 200, and that case
+is now translated too.
 ## Open questions
 
 Roughly in order of how likely they are to cause failures:

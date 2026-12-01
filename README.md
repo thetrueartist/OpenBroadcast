@@ -149,16 +149,21 @@ them is stored. It contains no NVIDIA model weights, extracted kernels or decryp
 
 Status, all measured without a GPU:
 
-* 58 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
+* 60 test kernels: the lifted PTX gives bit-identical outputs to NVIDIA's own PTX for the same source (both
   run in this project's PTX interpreter) and matches an independent NumPy model. 14 also reproduce ptxas's
   instruction selection when the lifted PTX is reassembled.
-* All 88 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
+* All 90 corpus kernels compile to gfx1201 (RDNA4) code objects with this repository's ZLUDA patch. Upstream
   ZLUDA compiled 53 of the earlier 54; the exception, `warp_sync_clock`, uses `%clock64`, which upstream does
   not define.
-* Differential fuzzing: about 19,800 generated kernels over int, uint, float, half and double, about
-  4,600 of them in the `conv` family (f16 directed rounding, 64-bit conversions, `__saturatef`,
-  `__fdividef` and the MUFU intrinsics), which found four wrong translations and four interpreter
-  defects. The latest runs, 500 `conv` kernels and 400 over the other types, found no mismatches.
+* Differential fuzzing: about 23,000 generated kernels over int, uint, float, half and double, about
+  4,800 of them in the `conv` family (f16 directed rounding, 64-bit conversions, `__saturatef`,
+  `__fdividef` and the MUFU intrinsics). Since double division and `fmin`/`fmax` on doubles are
+  translated, under 1% of double kernels are refused, down from 69%. The latest run, 400 kernels over
+  every family with unwritten registers poisoned, found no mismatches.
+* A lifter defect that affected NVIDIA's kernels widely is fixed: `CS2R Rn, SRZ` zeroes a register pair
+  but was lifted as zeroing one register, and 84 of the 305 kernels NVIDIA's runtimes use read the
+  stale half. The interpreter now poisons unwritten registers so such reads cannot pass validation, and
+  `compat/sasslift/regcheck.py` finds them statically.
 * 87 Ampere opcodes validated. Every other opcode is listed in the coverage matrix with its status and reason.
 * ptxas's correctly-rounded divide, reciprocal and square root are translated to the exact PTX instructions
   instead of being refused, so their results no longer depend on the GPU's approximation unit.

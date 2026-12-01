@@ -2461,3 +2461,95 @@ def test_conversion_fuzz_findings_stay_fixed(expr):
     spec.source = fuzz.kernel_source("k", "conv", expr)
     rec = validate.validate_one(tc, spec, "sm_86", verbose=False, quick=True)
     assert rec["status"] == "ok", (expr, rec["status"], rec.get("detail", "")[:200])
+
+
+@pytest.mark.parametrize("expr", [
+    "a / b",
+    "-a / b",
+    "1.0 / b",
+    "((a < b) ? (a / b) : (c))",                   # the routine's result pair read a word at a time
+    "(a / b) + (c / a)",                           # operands copied into the routine's inputs
+    "((a / b) < c) ? (b / a) : (c / (a + b))",     # another division's MUFU in the other branch
+    "(a / (b / c))",
+    "a / -b",                                      # the residual's -b factor appears as +b
+    "a / fabs(b)",                                 # ... or as -|b|
+    "(-0.125) / b",                                # a routine specialised for a constant dividend
+    "(b / b)",                                     # one register pair for both operands
+    "(fmin(-1.0, c) / fabs(3.25))",                # a constant divisor
+    "fma(((-a) / ((3.25) + (0.5))), (fma(c, a, c) * c), b)",  # result not read right after the call
+    "fmin(a, b)",                                  # DSETP.MIN: its second output means "both NaN"
+    "fmax(a * 0.0, -b * 0.0)",                     # max(-0, +0) is +0
+])
+def test_double_division_is_lifted_exactly(expr):
+    """ptxas's div.rn.f64 (MUFU.RCP64H, DFMA, __cuda_sm20_div_rn_f64_full) in the shapes it takes."""
+    import numpy as np
+    import fuzz
+    import validate
+    tc = _toolchain_or_skip()
+    rng = np.random.default_rng(12)
+    inputs = fuzz.make_pool_inputs(rng, "double", 128, 0.5)
+    spec = fuzz.spec_for("k", "double", fuzz.Node("var", "a"), inputs, 128, None)
+    spec.source = fuzz.kernel_source("k", "double", expr)
+    rec = validate.validate_one(tc, spec, "sm_86", verbose=False, quick=True)
+    assert rec["status"] == "ok", (expr, rec["status"], rec.get("detail", "")[:200])
+
+
+def test_regcheck_finds_reads_of_unwritten_registers():
+    """regcheck reports a SASS register (%rN) read where it is not written on every path; a
+    write under a predicate counts for reads under the same predicate, and a guarded branch
+    tells each side which way the predicate went."""
+    import regcheck
+    ptx = """
+.visible .entry k(.param .u64 k_param_0) {
+	.reg .b32 %r<12>;
+	.reg .pred %p<3>;
+	mov.b32 %r6, 0;
+	add.s32 %r8, %r7, 1;
+	@%p1 mov.b32 %r2, 5;
+	add.s32 %r3, %r2, %r6;
+	@%p1 add.s32 %r10, %r2, 1;
+	@!%p1 mov.b32 %r11, 7;
+	@!%p1 bra L1;
+	mov.b32 %r4, 1;
+	bra L2;
+L1:
+	add.s32 %r9, %r11, 1;
+	mov.b32 %r4, 2;
+L2:
+	add.s32 %r5, %r4, %r4;
+	mov.b64 {%r0, %r1}, 0;
+	add.s32 %r9, %r1, %r0;
+	ret;
+}
+"""
+    found = {(r, s) for _k, r, s in regcheck.unassigned_reads(ptx)}
+    assert found == {(7, "add.s32 %r8, %r7, 1"), (2, "add.s32 %r3, %r2, %r6")}
+
+
+def test_interpreter_poisons_unwritten_registers():
+    """By default a register read before any write is not zero, so a lifted kernel that reads
+    a register its SASS never wrote disagrees with NVIDIA's PTX."""
+    prog = ptxinterp.parse_ptx("""
+.visible .entry k(.param .u64 k_param_0) {
+	.reg .b32 %r<4>;
+	.reg .b64 %rd<2>;
+	ld.param.u64 %rd1, [k_param_0];
+	st.u32 [%rd1], %r3;
+	ret;
+}
+""")
+    mem = ptxinterp.Memory()
+    base = mem.alloc(4)
+    it = ptxinterp.Interpreter(prog, mem, {"k_param_0": base.to_bytes(8, "little")})
+    it.run_thread(ptxinterp.Thread((0, 0, 0), (0, 0, 0), (1, 1, 1), (1, 1, 1)))
+    assert ptxinterp.POISON and int.from_bytes(mem.read(base, 4), "little") != 0
+
+
+def test_plain_cs2r_writes_a_register_pair():
+    """nvdisasm prints the 64-bit CS2R without a suffix: `CS2R R6, SRZ` zeroes R6 and R7."""
+    import lift
+    b = _builder()
+    isa.lift_instruction(b, sassir.parse_instruction("   /*0000*/ CS2R R6, SRZ ;"))
+    assert any("{%r6, %r7}" in line.replace(" ", " ") for line in b.body), b.body
+    assert lift._dst_width(sassir.parse_instruction("   /*0000*/ CS2R R6, SRZ ;")) == 2
+    assert lift._dst_width(sassir.parse_instruction("   /*0000*/ CS2R.32 R6, SRZ ;")) == 1

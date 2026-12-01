@@ -155,6 +155,14 @@ on this project's own kernels for the video runtimes:
   followed by 64-bit address arithmetic; and `expf` after calls to ptxas's shuffle helper routines,
   which was wrongly refused as a MUFU refinement.
 
+One defect affected NVIDIA's kernels widely: `CS2R Rn, SRZ`, which zeroes a register pair, was lifted
+as zeroing Rn only. 84 of the 305 kernels the mock runs used read the stale Rn+1 on some path,
+across every video and AR feature and audio super-resolution, so before the fix they could have
+computed wrong results on the GPU. The interpreter had hidden it by starting every register at zero.
+It now poisons unwritten registers, and `regcheck.py` checks lifted PTX for reads of unwritten
+registers (details in [sasslift-hardware-readiness.md](sasslift-hardware-readiness.md)). Compiling
+for gfx1201 is unaffected: the counts above are unchanged.
+
 Some forms have only synthetic-SASS tests because no available ptxas (11.8, 12.6, 12.9) emits them
 from source: `R2P`, `LEPC`, `BRA.CONV`/`.DIV`, `R2UR`, register-indexed sub-word `LDC`, uniform-register
 local addressing. The coverage matrix lists them as untested with that reason.

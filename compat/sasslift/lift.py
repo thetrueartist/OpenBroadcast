@@ -164,6 +164,9 @@ EXACT_SLOWPATHS = [
     (re.compile(r"__cuda_sm3x_div_rn_ftz_f32_slowpath$"), "div.rn.ftz.f32", 2),
     (re.compile(r"__cuda_sm20_rcp_rn_ftz_f32_slowpath$"), "rcp.rn.ftz.f32", 1),
     (re.compile(r"__cuda_sm20_sqrt_rn_ftz_f32_slowpath$"), "sqrt.rn.ftz.f32", 1),
+    # double division: the fast path (MUFU.RCP64H and DFMA) runs first, then a range check skips
+    # the call or makes it; both reach the join with the routine's result register pair
+    (re.compile(r"__cuda_sm20_div_rn_f64_full$"), "div.rn.f64", 2),
 ]
 
 
@@ -188,6 +191,12 @@ class ExactCall:
     mufu_operand: object = None
     join_label: str = ""
     join_reg: int | None = None
+    #: For double division: the branch that skips the call when the fast path's result is
+    #: already right. The exact quotient is written just before it, so it reaches the join on
+    #: both paths; the operands are the routine's input pairs, unchanged up to the call.
+    guard: int | None = None
+    operand_at: int | None = None                       # the instruction reading both operands
+    operands: list = field(default_factory=list)        # dividend and divisor, as SASS operands
 
 
 #: MUFU variant feeding each fast path
@@ -305,6 +314,8 @@ def _dst_width(instr) -> int:
     if op in ("F2F", "I2F", "F2I"):
         dst_t = next((x for x in m if x in ("F64", "F32", "F16", "S64", "U64", "S32", "U32")), "")
         return 2 if dst_t in ("F64", "S64", "U64") else 1
+    if op == "CS2R":
+        return 1 if "32" in m else 2       # no suffix is the 64-bit form
     if op == "LDSM":
         return next((int(x) for x in m if x in ("2", "4")), 1)
     if op == "HMMA":
@@ -545,6 +556,15 @@ def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set
         lo = kernel.labels[label]
         later = [x for x in starts if x > lo]
         hi = later[0] if later else len(kernel.instrs)
+        if op == "div.rn.f64":
+            # the result pair comes from the fast path, which must leave it where the routine's
+            # result arrives: the caller may read other pairs after the call that the
+            # specialised routine leaves alone (an fmax operand loaded before it)
+            calls[idx] = _f64_division(kernel, idx, label, None)
+            body.update(range(lo, hi))
+            if calls[idx].mufu is not None:
+                body.add(calls[idx].mufu)
+            continue
         inputs = _routine_inputs(kernel, lo, hi)
         if not op.startswith("div") and len(inputs) != n_inputs:
             raise LiftError(f"{label}: expected {n_inputs} input register(s), found {inputs}")
@@ -558,11 +578,17 @@ def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set
         ret_addr = {r for i in kernel.instrs[lo:hi] if i.op == "RET"
                     for o in i.operands if isinstance(o, Reg) for r in (o.num, o.num + 1)}
         may = {d for i in kernel.instrs[lo:hi] for d in _reg_defs(i)} - ret_addr
-        outs = _reads_before_join(kernel, idx, may)
+        def one(regs: list[int]) -> list[int]:
+            # a double result is a register pair, which the caller may read a word at a time
+            pair = sorted(regs)
+            if op.endswith("f64") and len(pair) == 2 and pair[0] % 2 == 0 and pair[1] == pair[0] + 1:
+                return [pair[0]]
+            return regs
+        outs = one(_reads_before_join(kernel, idx, may))
         if len(outs) != 1:
-            outs = _reads_after(kernel, idx + 1, must)
+            outs = one(_reads_after(kernel, idx + 1, must))
         if len(outs) != 1:
-            outs = _reads_after(kernel, idx + 1, may)
+            outs = one(_reads_after(kernel, idx + 1, may))
         if len(outs) != 1:
             raise LiftError(f"{label}: cannot tell which register returns the result "
                             f"(the caller reads {outs} after the call)")
@@ -575,6 +601,130 @@ def recognise_exact_slowpaths(kernel: Kernel) -> tuple[dict[int, ExactCall], set
         calls[idx] = ec
         body.update(range(lo, hi))
     return calls, body
+
+
+def _walk_single(kernel: Kernel, single: dict, start: int, limit: int = 128):
+    """Instructions before `start`, following each one's only predecessor, so every one yielded
+    dominates it; stops at a join, a call or return, or after `limit` instructions."""
+    n, seen = single.get(start), set()
+    while n is not None and n not in seen and start - n <= limit:
+        seen.add(n)
+        if kernel.instrs[n].op in ("CALL", "RET"):
+            return
+        yield n
+        n = single.get(n)
+
+
+def _same_operand(x, y, ignore_sign: bool = False) -> bool:
+    """Two SASS operands that denote the same value (register with modifiers, or constant),
+    or with ignore_sign, the same value up to its sign."""
+    if isinstance(x, Reg) and isinstance(y, Reg):
+        return (x.num, x.absolute) == (y.num, y.absolute) and (ignore_sign or x.neg == y.neg)
+    if isinstance(x, sassir.Imm) and isinstance(y, sassir.Imm):
+        if x.is_float != y.is_float:
+            return False
+        return abs(x.value) == abs(y.value) if ignore_sign else x.value == y.value
+    return False
+
+
+def _f64_division(kernel: Kernel, call: int, label: str, out: int | None) -> ExactCall:
+    """The interface of a call to __cuda_sm20_div_rn_f64_full, or LiftError.
+
+    ptxas computes the fast path first and ends it with a Newton step on the quotient:
+
+        q   = DMUL a, r                 r: the refined reciprocal of b
+        rem = DFMA -b, q, a
+        res = DFMA r, rem, q            the result pair at the join
+
+    then `@P0 BRA P1, join` skips the call to the routine when the operands are in range, and
+    may copy the routine's result into res's pair before the join. The routine may be
+    specialised for a constant operand, so its register interface is not used: a and b are read
+    from the residual DFMA (registers, possibly negated, or constants) and saved just before it.
+    The exact quotient is written into the join pair before the branch, so both paths reach the
+    join with it, and the call computes it into the routine's result too."""
+    copies_after = []
+    j = call + 1
+    while j < len(kernel.instrs) and _copy_source(kernel.instrs[j]) is not None and len(copies_after) < 2:
+        copies_after.append(j)
+        j += 1
+    join_at = {c + 1 for c in [call] + copies_after}
+    guard = next((g for g in range(call - 1, max(call - 12, -1), -1)
+                  if kernel.instrs[g].op == "BRA"
+                  and any(isinstance(o, sassir.Label) and kernel.labels.get(o.name) in join_at
+                          for o in kernel.instrs[g].operands)), None)
+    if guard is None:
+        raise LiftError(f"{label}: no branch skipping the call to the join after it")
+    join = next(kernel.labels[o.name] for o in kernel.instrs[guard].operands
+                if isinstance(o, sassir.Label))
+    # walk back from the range check along single predecessors (so each instruction found
+    # dominates it) to the Newton step
+    single = _single_predecessors(kernel)
+    moved = ({_copy_source(kernel.instrs[c]): _reg_def_use(kernel.instrs[c])[0] for c in copies_after}
+             if copies_after and join > copies_after[0] else {})
+    if out is None:
+        # the fast path's final Newton step names the pair holding the result at the join;
+        # copies after the call, if any, name the pair the routine returns it in
+        last = next((n for n in _walk_single(kernel, single, guard)
+                     if kernel.instrs[n].op == "DFMA"), None)
+        if last is None:
+            raise LiftError(f"{label}: cannot tell which register returns the result")
+        fast = _reg_def_use(kernel.instrs[last])[0]
+        out = next((src for src, dst in moved.items() if dst == fast), fast)
+    join_reg = out
+    if moved.get(out) is not None:
+        join_reg = moved[out]
+        if moved.get(out + 1) != join_reg + 1:
+            raise LiftError(f"{label}: the result pair is copied in pieces")
+
+    def back(start: int):
+        return _walk_single(kernel, single, start)
+
+    def plain_dfma(n: int) -> bool:
+        ins = kernel.instrs[n]
+        return ins.op == "DFMA" and not ins.mod("RM", "RP", "RZ") and (ins.pred is None or ins.pred.is_true)
+
+    final = next((n for n in back(guard) if join_reg in _reg_defs(kernel.instrs[n])), None)
+    if final is None or not plain_dfma(final):
+        raise LiftError(f"{label}: the fast path does not end with the DFMA Newton step")
+    f_ops = _drop_preds(kernel.instrs[final])
+    if len(f_ops) != 4 or not isinstance(f_ops[2], Reg) or not isinstance(f_ops[3], Reg):
+        raise LiftError(f"{label}: unexpected form of the final Newton step")
+    rem, q = f_ops[2].num, f_ops[3].num
+    resid = next((n for n in back(final) if rem in _reg_defs(kernel.instrs[n])), None)
+    if resid is None or not plain_dfma(resid):
+        raise LiftError(f"{label}: the residual of the Newton step is not a DFMA")
+    r_ops = _drop_preds(kernel.instrs[resid])
+    if len(r_ops) != 4:
+        raise LiftError(f"{label}: unexpected form of the residual DFMA")
+    x, y, a = r_ops[1], r_ops[2], r_ops[3]
+    if isinstance(y, Reg) and y.num == q and not y.neg and not y.absolute:
+        neg_b = x
+    elif isinstance(x, Reg) and x.num == q and not x.neg and not x.absolute:
+        neg_b = y
+    else:
+        raise LiftError(f"{label}: the residual DFMA does not multiply the quotient estimate")
+    # the factor is -b: b is its negation (`a / -b` leaves it unnegated, -(-b) = b)
+    if isinstance(neg_b, Reg):      # -|b| for a / fabs(b): negating keeps the absolute value
+        b_op = Reg(neg_b.num, neg_b.size, not neg_b.neg, neg_b.absolute, neg_b.invert, neg_b.sel)
+    elif isinstance(neg_b, sassir.Imm) and neg_b.is_float:
+        b_op = sassir.Imm(-neg_b.value, True)
+    else:
+        raise LiftError(f"{label}: unexpected divisor operand in the residual DFMA")
+    # the estimate q = a * r must come from the same dividend; ptxas may move a's sign onto r
+    # (`-a / b` gives DMUL q, a, -r and DFMA rem, -b, q, -a), so the sign is not compared
+    est = next((n for n in back(resid) if q in _reg_defs(kernel.instrs[n])), None)
+    if est is None or kernel.instrs[est].op != "DMUL" or not any(
+            _same_operand(o, a, ignore_sign=True) for o in _drop_preds(kernel.instrs[est])[1:]):
+        raise LiftError(f"{label}: the quotient estimate is not the dividend times the reciprocal")
+    mufu = next((n for n in back(est) if kernel.instrs[n].op == "MUFU"
+                 and kernel.instrs[n].mod("RCP64H")), None)
+    ec = ExactCall("div.rn.f64", [], out)
+    ec.guard = guard
+    ec.mufu = mufu
+    ec.join_reg = join_reg
+    ec.operand_at = resid
+    ec.operands = [a, b_op]
+    return ec
 
 
 def _taint_regs(op) -> list[int]:
@@ -1067,7 +1217,13 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
     saved: dict[int, str] = {}
     fchk_save: dict[int, ExactCall] = {}
     div_operands: dict[int, tuple[str, str]] = {}
+    guard_at: dict[int, ExactCall] = {ec.guard: ec for ec in exact_calls.values() if ec.guard is not None}
+    operands_at: dict[int, ExactCall] = {ec.operand_at: ec for ec in exact_calls.values()
+                                         if ec.operand_at is not None}
+    f64_saved = {id(ec): (b.tmp_f64(), b.tmp_f64()) for ec in operands_at.values()}
     for ec in exact_calls.values():
+        if ec.guard is not None:
+            continue
         if ec.mufu is not None:
             joins.setdefault(ec.join_label, []).append(ec)
             save_at[ec.mufu] = ec
@@ -1138,6 +1294,19 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                 vals = [o for o in instr.operands if not isinstance(o, Pred)]
                 for tmp, val in zip(div_operands[id(ec)], vals):
                     b.emit(f"mov.f32 {tmp}, {b.read_f32(val)};")
+            if is_main and idx in guard_at:
+                # the exact quotient, so that both the fast path (branching to the join) and
+                # the call reach the join with it
+                ec = guard_at[idx]
+                t = b.tmp_f64()
+                b.comment(f"exact {ec.op} before the range check that may skip its slow path")
+                b.emit(f"{ec.op} {t}, {', '.join(f64_saved[id(ec)])};")
+                b.write_f64(Reg(ec.join_reg), t)
+            if is_main and idx in operands_at:
+                # the division's operands as the fast path's Newton step reads them
+                ec = operands_at[idx]
+                for tmp, op_ in zip(f64_saved[id(ec)], ec.operands):
+                    b.emit(f"mov.f64 {tmp}, {b.read_f64(op_)};")
             if is_main and idx in save_at:
                 # x as the fast path's MUFU sees it, which may be in a different register from
                 # the one the slow-path call is given
@@ -1242,14 +1411,19 @@ def lift_kernel(kernel: Kernel, layout: ParamLayout, arch: str = "sm_86",
                     continue
                 if is_main and idx in exact_calls:
                     ec = exact_calls[idx]
-                    if ec.mufu is not None:
+                    if ec.mufu is not None and ec.guard is None:
                         b.emit(f"mov.b32 {saved[id(ec)]}, {b.read_b32(Reg(ec.inputs[0]))};")
+                    wide = ec.op.endswith("f64")
                     vals = (list(div_operands[id(ec)]) if ec.fchk is not None
-                            else [b.read_f32(Reg(r)) for r in ec.inputs])
-                    t = b.tmp_f32()
+                            else list(f64_saved[id(ec)]) if ec.operand_at is not None
+                            else [b.read_f64(Reg(r)) if wide else b.read_f32(Reg(r)) for r in ec.inputs])
+                    t = b.tmp_f64() if wide else b.tmp_f32()
                     b.comment(f"{target} replaced by its exact meaning")
                     b.emit(f"{ec.op} {t}, {', '.join(vals)};")
-                    b.write_b32(Reg(ec.output), t)
+                    if wide:
+                        b.write_f64(Reg(ec.output), t)
+                    else:
+                        b.write_b32(Reg(ec.output), t)
                     b.notes.append(f"{ec.op}: ptxas slow path replaced by the exact PTX instruction")
                     res.translated += 1
                     if skip:

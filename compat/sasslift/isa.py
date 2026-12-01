@@ -126,24 +126,29 @@ def _sreg_half(b: PtxBuilder, src) -> str | None:
 
 @handler("CS2R")
 def _cs2r(b: PtxBuilder, i: Instr) -> None:
-    """Constant special register read. The only common form is a 64-bit zero (SRZ)."""
+    """Constant special register read into a register PAIR: nvdisasm prints the 64-bit form with
+    no suffix (`CS2R R6, SRZ` zeroes R6 and R7; ptxas then reads R7 as the high word of a double
+    zero) and the 32-bit one as CS2R.32. Both clock() and clock64() compile to `CS2R Rn,
+    SR_CLOCKLO`, the former using only the low word. Treating the plain form as 32-bit left the
+    high register stale, which the interpreter, starting every register at zero, did not show."""
     _check_mods(i, {"32", "64"})
+    wide = not i.mod("32")
     dst, src = i.operands[0], i.operands[1]
     if isinstance(src, SReg) and src.name in ("SR_CLOCKLO", "SR_CLOCK", "SR_GLOBALTIMERLO"):
         # CS2R.64 of the clock reads the whole 64-bit counter into a register pair.
         reg = "%clock64" if src.name != "SR_GLOBALTIMERLO" else "%globaltimer"
-        wide = b.tmp_b64()
-        b.emit(f"mov.u64 {wide}, {reg};")
-        if i.mod("64"):
-            b.write_b64(dst, wide)
+        val = b.tmp_b64()
+        b.emit(f"mov.u64 {val}, {reg};")
+        if wide:
+            b.write_b64(dst, val)
         else:
             out = b.tmp_b32()
-            b.emit(f"cvt.u32.u64 {out}, {wide};")
+            b.emit(f"cvt.u32.u64 {out}, {val};")
             b.write_b32(dst, out)
         b.notes.append(f"{i.key}: reads the hardware clock, which is not reproducible")
         return
     if isinstance(src, SReg) and src.name in ("SRZ", "SR_ZERO"):
-        if i.mod("64"):
+        if wide:
             rd = b.tmp_b64()
             b.emit(f"mov.u64 {rd}, 0;")
             b.write_b64(dst, rd)
@@ -1134,6 +1139,20 @@ def _mufu(b: PtxBuilder, i: Instr) -> None:
     a documented numerical limitation, not a translation error.
     """
     _check_mods(i, set(MUFU_OPS) | {"FTZ"})
+    if i.mod("RCP64H", "RSQ64H"):
+        # The high word of an approximate reciprocal (square root) of the double whose high word
+        # is the operand; its low word is not read. ptxas supplies the result's low word itself
+        # and refines with DFMA. PTX's rcp/rsqrt.approx.ftz.f64 is that operation.
+        b.notes.append(f"{i.key}: approximate hardware function, bit-exactness is device-specific")
+        dst, a = _drop_trailing_preds(i)[:2]
+        zero, lo, hi = b.tmp_b32(), b.tmp_b32(), b.tmp_b32()
+        x, r = b.tmp_f64(), b.tmp_f64()
+        b.emit(f"mov.b32 {zero}, 0;")
+        b.emit(f"mov.b64 {x}, {{{zero}, {b.materialize(b.read_b32(a))}}};")
+        b.emit(f"{'rcp' if i.mod('RCP64H') else 'rsqrt'}.approx.ftz.f64 {r}, {x};")
+        b.emit(f"mov.b64 {{{lo}, {hi}}}, {r};")
+        b.write_b32(dst, hi)
+        return
     fn = next((MUFU_OPS[m] for m in i.mods if m in MUFU_OPS), None)
     if fn is None:
         raise LiftError(f"MUFU variant {i.key} is not modelled")
@@ -1410,20 +1429,20 @@ def _double_arith(b: PtxBuilder, i: Instr) -> None:
 def _dsetp(b: PtxBuilder, i: Instr) -> None:
     """Double-precision compare producing predicates.
 
-    The plain comparison forms map directly to `setp`. `.MIN` and `.MAX`, which ptxas uses for
-    `min.f64` and `max.f64`, are refused. They produce a select predicate, and FSEL and SEL then
-    pick the high and low words of the result:
+    The plain comparison forms map directly to `setp`. `.MIN` and `.MAX` are how ptxas builds
+    `min.f64` and `max.f64`: the first output selects the first operand, and FSEL and SEL pick
+    the high and low words of the result with it; the second output marks the case where the
+    result must be NaN, which a LOP3 then forces by setting the quiet bit in the high word:
 
         DSETP.MIN.AND P0, P1, R4, R8, PT
-        FSEL R7, R12, R5, P0        // high word of the minimum
-        SEL  R2, R10, R3, P0        // low word
+        FSEL R15, R5, R9, P0            // high word: a's or b's
+        SEL  R4, R4, R8, P0             // low word
+        @P1 LOP3.LUT R15, R9, 0x80000, RZ, 0xfc, !PT
 
-    Reading P0 as "the first operand is the minimum, or the second is NaN" does not match
-    NVIDIA's `min.f64`, and neither do 24 variants of that rule (lt/le/gt/ge, NaN test on
-    either side or neither, inverted). The mismatches are on infinities and NaN, which suggests
-    the second predicate output (used with a NaN-handling LOP3) affects the result. Until that
-    is understood the form is refused. It is the most common refusal after the MUFU-based
-    sequences (17 of 107 in a 300-trial fuzz sample), all in double precision.
+    So for MIN, P0 = b is NaN, or a < b, or they are equal and a is negative (min(-0, +0) is
+    -0); for MAX the same with a > b and a non-negative. P1 = both are NaN (with one NaN, the
+    other operand is the result). An earlier reading took P1 as the usual complement of P0, and
+    no reading of P0 then matched NVIDIA's min.f64.
     """
     cmps = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge",
             "EQU": "equ", "NEU": "neu", "LTU": "ltu", "LEU": "leu", "GTU": "gtu",
@@ -1431,10 +1450,44 @@ def _dsetp(b: PtxBuilder, i: Instr) -> None:
     combines = {"AND": "and", "OR": "or", "XOR": "xor"}
     _check_mods(i, set(cmps) | set(combines) | {"MIN", "MAX"})
     if i.mod("MIN", "MAX"):
-        raise LiftError(
-            f"{i.key}: the min/max form depends on its second predicate output, whose meaning "
-            "is not known; no candidate reading of the first output matched NVIDIA's min.f64. "
-            "Not translated")
+        comb = next((combines[m] for m in i.mods if m in combines), None)
+        ops = list(i.operands)
+        dst = ops.pop(0)
+        sec = ops.pop(0) if ops and isinstance(ops[0], Pred) else None
+        a, c = ops[0], ops[1]
+        pc = next((o for o in ops[2:] if isinstance(o, Pred)), None)
+        if comb is None or pc is None:
+            raise LiftError(f"{i.key}: min/max without a combining predicate")
+        av, cv = b.tmp_f64(), b.tmp_f64()
+        b.emit(f"mov.f64 {av}, {b.read_f64(a)};")
+        b.emit(f"mov.f64 {cv}, {b.read_f64(c)};")
+        lo, hi = b.tmp_b32(), b.tmp_b32()
+        b.emit(f"mov.b64 {{{lo}, {hi}}}, {av};")
+        neg = b.tmp_pred()
+        b.emit(f"setp.lt.s32 {neg}, {hi}, 0;")
+        if i.mod("MAX"):
+            b.emit(f"not.pred {neg}, {neg};")
+        order, eq, nan_a, nan_c = b.tmp_pred(), b.tmp_pred(), b.tmp_pred(), b.tmp_pred()
+        b.emit(f"setp.{'lt' if i.mod('MIN') else 'gt'}.f64 {order}, {av}, {cv};")
+        b.emit(f"setp.eq.f64 {eq}, {av}, {cv};")
+        b.emit(f"setp.nan.f64 {nan_a}, {av}, {av};")
+        b.emit(f"setp.nan.f64 {nan_c}, {cv}, {cv};")
+        first = b.tmp_pred()
+        b.emit(f"and.pred {first}, {eq}, {neg};")
+        b.emit(f"or.pred {first}, {first}, {order};")
+        b.emit(f"or.pred {first}, {first}, {nan_c};")
+        pcv = b.read_pred(pc)
+        if isinstance(dst, Pred) and dst.num != 7:
+            r = b.tmp_pred()
+            b.emit(f"{comb}.pred {r}, {first}, {pcv};")
+            b.write_pred(dst, r)
+        if sec is not None and sec.num != 7:
+            both = b.tmp_pred()
+            b.emit(f"and.pred {both}, {nan_a}, {nan_c};")
+            r2 = b.tmp_pred()
+            b.emit(f"{comb}.pred {r2}, {both}, {pcv};")
+            b.write_pred(sec, r2)
+        return
     cmp = next((cmps[m] for m in i.mods if m in cmps), None)
     comb = next((combines[m] for m in i.mods if m in combines), None)
     if cmp is None or comb is None:

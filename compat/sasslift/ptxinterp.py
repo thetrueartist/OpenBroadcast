@@ -18,6 +18,7 @@ skipped. Warp-level instructions (shfl, vote, bar) need cooperating threads and 
 from __future__ import annotations
 
 import math
+import os
 import re
 import struct
 from dataclasses import dataclass, field
@@ -30,6 +31,20 @@ MASK = {1: 0x1, 8: 0xFF, 16: 0xFFFF, 32: 0xFFFFFFFF, 64: 0xFFFFFFFFFFFFFFFF}
 
 class InterpError(NotImplementedError):
     pass
+
+
+#: A register read before it is written returns a pattern derived from its name instead of zero
+#: (set SASSLIFT_POISON=0 for zero). NVIDIA's PTX never reads one, so a lifted program that reads
+#: a register its SASS left unwritten disagrees with it instead of silently agreeing: CS2R
+#: zeroing only half a register pair went unnoticed while unwritten registers read as zero.
+POISON = os.environ.get("SASSLIFT_POISON", "1") != "0"
+
+
+def _unwritten(tok: str) -> int:
+    if not POISON:
+        return 0
+    import zlib
+    return (zlib.crc32(tok.encode()) * 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
 
 
 def _f32_bits(x: float) -> int:
@@ -530,7 +545,8 @@ class Interpreter:
                 return self._special(tok) & MASK[width]
             if tok in self.preds:
                 return 1 if self.preds[tok] else 0
-            return self.regs.get(tok, 0) & MASK[width]
+            v = self.regs.get(tok)
+            return (v if v is not None else _unwritten(tok)) & MASK[width]
         if tok in self.shared_base:
             return self.shared_base[tok] & MASK[width]
         if tok in self.param_base:

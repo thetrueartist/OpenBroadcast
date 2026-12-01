@@ -2681,3 +2681,125 @@ extern "C" __global__ void directed_conversions(const float *x, const double *dx
           "rounding mode with saturation, f64 to f32 rounding down, up and toward zero, and "
           "__saturatef; the model rounds with NumPy and exact fractions",
 ))
+
+
+# -- double division ---------------------------------------------------------------------------
+# ptxas's div.rn.f64: MUFU.RCP64H and DFMA refinement, a range check, and a call to
+# __cuda_sm20_div_rn_f64_full for operands out of range. Inputs span the whole exponent range,
+# subnormals and specials included, so both paths run; a second division under a select and a
+# reciprocal (1.0 / b) cover the shapes where ptxas copies operands and results around the call.
+def _f64_div_inputs():
+    rng = np.random.default_rng(70)
+    n = 256
+    def wide(k):
+        m = rng.uniform(1, 2, k) * np.where(rng.random(k) < 0.5, -1, 1)
+        return m * 2.0 ** rng.integers(-1074, 1024, k).astype(np.float64)
+    a, b, c = wide(n), wide(n), wide(n)
+    a[:16] = [0.0, -0.0, np.inf, -np.inf, np.nan, 1.0, 5e-324, -5e-324, 1e308, 1.7e308, 2.0 ** -1022,
+              3.0, 1.0, 7.0, -1.5, 2.0 ** 1023]
+    b[:16] = [0.0, 3.0, np.inf, 2.0, 1.0, np.nan, 3.0, 1e-300, 1e-10, 5e-324, 3.0, 0.0, -0.0,
+              2.0 ** -1074, 1e308, 0.5]
+    a[16:80] = rng.uniform(-4, 4, 64)                      # the common case: the fast path
+    b[16:80] = rng.uniform(0.1, 8, 64) * np.where(rng.random(64) < 0.5, -1, 1)
+    return {"a": a.view(np.uint32).copy(), "b": b.view(np.uint32).copy(), "c": c.view(np.uint32).copy(),
+            "o": np.zeros(3 * n * 2, np.uint32)}
+
+
+def _f64_div_model(bufs):
+    a, b, c = (bufs[k].view(np.float64) for k in ("a", "b", "c"))
+    n = len(a)
+    o = np.zeros(3 * n, np.float64)
+    with np.errstate(all="ignore"):
+        o[0::3] = a / b
+        o[1::3] = np.where(a < c, a / c, b)
+        o[2::3] = 1.0 / b
+    o[np.isnan(o)] = 12345.0      # the kernel's stand-in for any NaN (sign and payload unspecified)
+    return {"o": o.view(np.uint32)}
+
+
+spec(KernelSpec(
+    name="f64_division",
+    source=r"""
+// IEEE leaves a NaN result's sign and payload open, and the outputs are compared bit for bit,
+// so any NaN is stored as a stand-in value
+static __device__ double canon(double v) { return v != v ? 12345.0 : v; }
+extern "C" __global__ void f64_division(const double *a, const double *b, const double *c,
+        double *o, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    o[3 * t] = canon(a[t] / b[t]);
+    o[3 * t + 1] = canon(a[t] < c[t] ? a[t] / c[t] : b[t]);
+    o[3 * t + 2] = canon(1.0 / b[t]);
+}
+""",
+    params=[Buf("a", U32), Buf("b", U32), Buf("c", U32), Buf("o", U32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("MUFU.RCP64H", "DFMA", "DMUL", "CALL.REL.NOINC"),
+    oracle=lambda b, s, n: _f64_div_model(b),
+    seed=70,
+    extra={"inputs": _f64_div_inputs()},
+    notes="double division and reciprocal through ptxas's fast path and __cuda_sm20_div_rn_f64_full "
+          "(also under a select), over the whole exponent range; the model is NumPy's IEEE division",
+))
+
+
+# -- double min/max ------------------------------------------------------------------------------
+# ptxas builds min.f64/max.f64 from DSETP.MIN/.MAX, whose second predicate output marks "both
+# operands are NaN" (a LOP3 then forces a quiet NaN). Inputs pair NaNs, infinities and both
+# signed zeros with each other and with ordinary values.
+def _f64_minmax_inputs():
+    rng = np.random.default_rng(71)
+    n = 256
+    edge = np.array([np.nan, -np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0, -1.0, 5e-324, -5e-324,
+                     1.7e308, -1.7e308], np.float64)
+    a = rng.uniform(-10, 10, n)
+    b = rng.uniform(-10, 10, n)
+    k = len(edge)
+    a[:k * k] = np.repeat(edge, k)[:n] if k * k <= n else a[:k * k]
+    b[:k * k] = np.tile(edge, k)[:n] if k * k <= n else b[:k * k]
+    b[150:170] = a[150:170]                                  # equal operands
+    return {"a": a.view(np.uint32).copy(), "b": b.view(np.uint32).copy(),
+            "o": np.zeros(2 * n * 2, np.uint32)}
+
+
+def _f64_minmax_model(bufs):
+    import math
+    a, b = bufs["a"].view(np.float64), bufs["b"].view(np.float64)
+    n = len(a)
+    o = np.zeros(2 * n, np.float64)
+    for t in range(n):
+        x, y = float(a[t]), float(b[t])
+        if math.isnan(x) and math.isnan(y):
+            lo = hi = math.nan
+        elif math.isnan(x) or math.isnan(y):
+            lo = hi = y if math.isnan(x) else x
+        elif x == y:                          # equal, or zeros of either sign
+            lo = x if math.copysign(1, x) < 0 else y
+            hi = x if math.copysign(1, x) > 0 else y
+        else:
+            lo, hi = min(x, y), max(x, y)
+        o[2 * t], o[2 * t + 1] = lo, hi
+    o[np.isnan(o)] = 12345.0                  # the kernel's stand-in for any NaN
+    return {"o": o.view(np.uint32)}
+
+
+spec(KernelSpec(
+    name="f64_min_max",
+    source=r"""
+static __device__ double canon(double v) { return v != v ? 12345.0 : v; }
+extern "C" __global__ void f64_min_max(const double *a, const double *b, double *o, int n) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    o[2 * t] = canon(fmin(a[t], b[t]));
+    o[2 * t + 1] = canon(fmax(a[t], b[t]));
+}
+""",
+    params=[Buf("a", U32), Buf("b", U32), Buf("o", U32, out=True), Scalar("n", I32, 256)],
+    n=256,
+    exercises=("DSETP.MIN.AND", "DSETP.MAX.AND", "FSEL", "SEL", "LOP3.LUT"),
+    oracle=lambda b, s, n: _f64_minmax_model(b),
+    seed=71,
+    extra={"inputs": _f64_minmax_inputs()},
+    notes="fmin/fmax on doubles over every pairing of NaN, infinities, signed zeros, subnormals "
+          "and extremes; min(-0, +0) is -0 and max(-0, +0) is +0, a single NaN gives the other operand",
+))
