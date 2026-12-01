@@ -1629,3 +1629,58 @@ def test_the_set_of_kernels_needing_a_zluda_patch_is_the_documented_one():
             assert found == expected, (
                 f"kernels using {pattern!r} changed: {found} vs documented {expected}. "
                 "Re-measure against a stock ZLUDA build and update the docs and this test.")
+
+
+def test_portable_fma_rounds_once_and_never_raises():
+    """exactmath.fma replaces math.fma, which needs Python 3.13 and raises on IEEE special
+    cases. Its fallback has to give the same bits wherever math.fma has an answer."""
+    import math
+    import random
+    import struct
+
+    from exactmath import exact_fma, fma
+
+    inf, nan = math.inf, math.nan
+    bits = lambda v: struct.pack("<d", v)                      # noqa: E731
+    # Special cases, independent of math.fma.
+    assert math.isnan(exact_fma(inf, 0.0, 1.0))                 # invalid: NaN, no exception
+    assert math.isnan(exact_fma(inf, 1.0, -inf))
+    assert exact_fma(1e308, 10.0, -inf) == -inf                 # the product must not overflow first
+    assert exact_fma(1e308, 10.0, 0.0) == inf                   # overflow: infinity, not NaN
+    assert exact_fma(-1e308, 10.0, 0.0) == -inf
+    assert bits(exact_fma(-0.0, 1.0, -0.0)) == bits(-0.0)       # signed zeros add exactly
+    assert bits(exact_fma(-0.0, 1.0, 0.0)) == bits(0.0)
+    assert bits(exact_fma(2.0, 3.0, -6.0)) == bits(0.0)         # exact cancellation is +0
+    assert exact_fma(1.0 + 2**-52, 1.0 - 2**-52, -1.0) == -2.0**-104   # needs the single rounding
+    assert exact_fma(2**-1074, 0.5, 0.0) == 0.0                 # a tie at the smallest subnormal goes to even
+    assert exact_fma(2**-1074, 1.5, 0.0) == 2 * 2**-1074
+    assert fma(inf, 0.0, 1.0) != fma(inf, 0.0, 1.0)             # the wrapper never raises either
+    assert fma(1e308, 10.0, 0.0) == inf
+
+    native = getattr(math, "fma", None)
+    if native is None:
+        return
+    rng = random.Random(1234)
+    pool = [0.0, -0.0, 1.0, -1.0, 2**-1074, -2**-1074, 2**-1022, 1.7976931348623157e308,
+            1 + 2**-52, 1 - 2**-53, 3.0, 1 / 3, 0.1]
+
+    def draw():
+        r = rng.random()
+        if r < 0.3:
+            return rng.choice(pool)
+        if r < 0.6:
+            return struct.unpack("<d", struct.pack("<Q", rng.getrandbits(64)))[0]
+        return math.ldexp(rng.uniform(-1, 1), rng.randint(-1080, 1024))
+
+    compared = 0
+    for _ in range(20000):
+        x, y, z = draw(), draw(), draw()
+        if any(math.isnan(v) for v in (x, y, z)):
+            continue
+        try:
+            want = native(x, y, z)
+        except (ValueError, OverflowError):
+            continue
+        assert bits(exact_fma(x, y, z)) == bits(want), (x, y, z)
+        compared += 1
+    assert compared > 10000

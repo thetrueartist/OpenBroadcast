@@ -22,6 +22,8 @@ import re
 import struct
 from dataclasses import dataclass, field
 
+from exactmath import fma
+
 MASK = {1: 0x1, 8: 0xFF, 16: 0xFFFF, 32: 0xFFFFFFFF, 64: 0xFFFFFFFFFFFFFFFF}
 
 
@@ -801,12 +803,7 @@ class Interpreter:
             elif op == "mul":
                 v = xs[0] * xs[1]
             elif op in ("mad", "fma"):
-                try:
-                    v = math.fma(xs[0], xs[1], xs[2])
-                except (ValueError, OverflowError):
-                    # math.fma rejects combinations IEEE defines as invalid, such as
-                    # inf * 0 + anything, whose result is a NaN
-                    v = math.nan
+                v = fma(xs[0], xs[1], xs[2])
             elif op == "div":
                 v = xs[0] / xs[1] if xs[1] != 0 else math.copysign(math.inf, xs[0] or 1.0)
             elif op == "min":

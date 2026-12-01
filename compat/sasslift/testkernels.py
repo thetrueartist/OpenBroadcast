@@ -23,13 +23,13 @@ def fma32(a, b, c):
     """float32 fused multiply-add with a single rounding, as FFMA and PTX fma.rn.f32 perform it.
 
     nvrtc fuses `x*y+z` into fma.rn.f32 at the NVVM level, before ptxas, so disabling ptxas
-    contraction does not un-fuse it and the model has to fuse too. math.fma rounds once to
+    contraction does not un-fuse it and the model has to fuse too. fma() rounds once to
     double; the following narrowing to float32 is exact except at a float32 tie boundary, which
     random inputs do not hit.
     """
-    import math
+    from exactmath import fma
     x, y, z = (np.asarray(v, dtype=np.float64) for v in np.broadcast_arrays(a, b, c))
-    flat = [math.fma(float(i), float(j), float(k)) for i, j, k in
+    flat = [fma(float(i), float(j), float(k)) for i, j, k in
             zip(x.ravel(), y.ravel(), z.ravel())]
     return np.array(flat, dtype=np.float64).reshape(x.shape).astype(np.float32)
 
@@ -588,12 +588,12 @@ extern "C" __global__ void double_arith(const float *x, const float *y, float *o
 
 
 def _double_model(x, y):
-    import math
+    from exactmath import fma
     a = x.astype(np.float64)
     bb = y.astype(np.float64)
     r = a + bb
     r = r * a
-    r = np.array([math.fma(ai, bi, ri) for ai, bi, ri in zip(a, bb, r)], dtype=np.float64)
+    r = np.array([fma(ai, bi, ri) for ai, bi, ri in zip(a, bb, r)], dtype=np.float64)
     r = r - 1.0
     r = r * 0.5
     return r.astype(np.float32)
