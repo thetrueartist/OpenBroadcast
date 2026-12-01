@@ -148,3 +148,24 @@ def test_finished_parts_are_skipped_when_run_again(tmp_path, monkeypatch):
     # a hardware run never reuses a simulated result
     state = json.loads((tmp_path / "state.json").read_text())
     assert state["simulate"] is True and state["stages"]["part_a"]["done"]
+
+
+def test_app_launcher_points_the_app_at_the_test_folders(tmp_path):
+    import run_app_with_zluda as launcher
+    (tmp_path / "maxine" / "afx-ampere" / "models").mkdir(parents=True)
+    (tmp_path / "video" / "vfx" / "models").mkdir(parents=True)
+    env = launcher.app_env(tmp_path, Path("nvdisasm.exe"))
+    assert env["ZLUDA_CC"] == "8.6" and env["SASSLIFT_NVDISASM"] == "nvdisasm.exe"
+    assert Path(env["ZLUDA_SASS_TRANSLATOR"]).name == "translate_module.py"
+    assert env["OPENBROADCAST_NVIDIA_AFX"] == str(tmp_path / "maxine" / "afx-ampere")
+    assert env["OPENBROADCAST_NVIDIA_VFX"] == str(tmp_path / "video" / "vfx")
+    assert "OPENBROADCAST_NVIDIA_AR" not in env          # not downloaded: not pointed at
+    from openbroadcast.nvidia import afx_runtime_dir, vfx_runtime_dir
+    import os
+    os.environ.update({k: v for k, v in env.items() if k.startswith("OPENBROADCAST_NVIDIA")})
+    try:
+        assert afx_runtime_dir(None) == tmp_path / "maxine" / "afx-ampere"
+        assert vfx_runtime_dir("") == tmp_path / "video" / "vfx"
+    finally:
+        for k in ("OPENBROADCAST_NVIDIA_AFX", "OPENBROADCAST_NVIDIA_VFX"):
+            os.environ.pop(k, None)

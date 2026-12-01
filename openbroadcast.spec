@@ -1,6 +1,7 @@
 # PyInstaller spec — build with:  pyinstaller --noconfirm openbroadcast.spec
 import os
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.hooks import (collect_all, collect_data_files, collect_dynamic_libs, collect_submodules,
+                                     copy_metadata)
 
 datas, binaries, hiddenimports = [], [], []
 for pkg in ("pyvirtualcam", "cv2_enumerate_cameras", "sounddevice", "_sounddevice_data", "soundfile",
@@ -23,6 +24,15 @@ if os.path.isdir("vcam"):
     datas.append(("vcam", "vcam"))
 if os.path.isdir("skills"):
     datas.append(("skills", "skills"))
+# licences: ours, the notices, and each bundled package's metadata folder, which holds its licence files
+datas += [("LICENSE", "."), ("THIRD_PARTY_NOTICES.md", ".")]
+for dist in ("numpy", "scipy", "PySide6", "PySide6-Essentials", "PySide6-Addons", "shiboken6", "pyvirtualcam",
+             "opencv-python", "opencv-python-headless", "onnxruntime", "onnxruntime-directml", "sounddevice",
+             "soundfile", "imageio-ffmpeg", "cv2-enumerate-cameras"):
+    try:
+        datas += copy_metadata(dist)
+    except Exception:   # not installed on this platform
+        pass
 hiddenimports += ["PySide6.QtSvg", "scipy.special._cdflib", "scipy.signal"]
 # every OpenBroadcast module, including the NVIDIA engine bindings, which are imported lazily.
 # The spec runs without the checkout on sys.path, where collect_submodules finds nothing.

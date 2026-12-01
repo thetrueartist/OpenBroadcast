@@ -221,9 +221,13 @@ One command on the Windows machine with the RX 9070 XT:
 python compat\amd_validation.py --dir C:\maxine --input C:\path\to\a\photo-of-you.jpg
 ```
 
-It builds the patched ZLUDA, runs the translator corpus on the GPU (part A), NVIDIA's audio
-effects end to end with both audio routes together (part B), and every Video Effects and AR
-configuration, compositing and the camera stacks (part C), then writes
-`report.md` and `amd_validation.zip`. For numerical comparison of the video outputs, run
+It takes the patched ZLUDA that CI builds and attaches to the release (or builds it locally when
+there is none), runs the translator corpus on the GPU (part A), NVIDIA's audio effects end to end
+with both audio routes together (part B), and every Video Effects and AR configuration, compositing
+and the camera stacks (part C), then writes `report.md` and `amd_validation.zip`. The report keeps
+the translator, NVIDIA's runtimes and the app's use of them in separate sections, with GPU memory and
+load sampled during each part. Running the same command again resumes; `--rerun a|b|c` and
+`--video-only <names>` repeat single parts. Afterwards
+`python compat\run_app_with_zluda.py --dir C:\maxine` starts the app on the same runtimes. For numerical comparison of the video outputs, run
 `python compat\video_matrix.py --dir C:\maxine\video-ref --native` once on any NVIDIA RTX 30/40
 machine with the same photo, and pass that folder with `--video-reference`.

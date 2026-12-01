@@ -18,15 +18,29 @@ hardware** (see [docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md)).
 * Video: GreenScreen matte for background removal, replacement and blur, NVIDIA's BackgroundBlur,
   NVIDIA's GPU compositing for replacement and removal, and video noise removal.
 * AR: face boxes for auto frame and gaze redirection for eye contact.
-* The status shows which engine runs each effect (`nvidia-maxine`); effects with no public NVIDIA
-  model keep using OpenBroadcast's, and a runtime that fails to load falls back with a warning.
+* Every effect's card says which engine processed it, and so does the status API (`engines`, per
+  effect: engine, detail and, when NVIDIA's was chosen but OpenBroadcast's ran, the reason).
+  Effects with no public NVIDIA model, a runtime that does not load, and an NVIDIA call that fails
+  mid-stream (after which OpenBroadcast's model takes over that effect) all show as OpenBroadcast's,
+  in the warning colour. The Files page says files always use OpenBroadcast's models.
+* `python compat\run_app_with_zluda.py --dir C:\maxine` starts the app through the patched ZLUDA
+  with the translator and the runtime folders the hardware test downloaded.
 
 ### Hardware test for AMD GPUs
 
-`python compat\amd_validation.py --dir C:\maxine --input <photo>` builds the patched ZLUDA, runs the
-translator corpus on the GPU, NVIDIA's audio effects, every Video Effects and AR configuration,
-NVIDIA's compositing, and the effects together as Broadcast stacks them, then writes a report and a
-results zip.
+`python compat\amd_validation.py --dir C:\maxine --input <photo>` runs the translator corpus on the
+GPU, NVIDIA's audio effects, every Video Effects and AR configuration, NVIDIA's compositing, and
+the effects together as Broadcast stacks them, then writes a report and a results zip.
+
+* The report keeps three layers apart: the translator alone, NVIDIA's runtimes, and the app
+  driving them.
+* It uses the patched ZLUDA that CI builds and attaches to the release (verified by SHA-256 and
+  against the checkout's patch hashes) and only builds it locally if there is none.
+* Resumable: finished parts are skipped on the next run; `--rerun a|b|c` and `--video-only` repeat
+  single parts or video configurations, merged into the earlier results.
+* GPU memory and engine utilisation are sampled during each part (Windows performance counters).
+* The results zip has the user name, computer name and home folder redacted, and no binaries,
+  models or images.
 
 ### Translator
 
@@ -41,4 +55,9 @@ results zip.
 ### Packaging
 
 * The packaged app includes every module, and `--selftest` reports the NVIDIA engine.
+* The installer installs for the current user without administrator rights; the virtual camera is
+  offered for all-users installs, or later from Settings.
+* The Windows build carries `THIRD_PARTY_NOTICES.md` and each bundled package's licence files.
+* The ZLUDA build pins Rust 1.97.0 (newer Cargo's build-directory layout breaks ZLUDA's
+  `llvm_zluda` build script) and no longer fails at its very end.
 

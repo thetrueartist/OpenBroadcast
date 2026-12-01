@@ -29,6 +29,7 @@ their own licenses:
   MediaPipe Face Landmarker . Apache-2.0 (Google)
   YuNet face detector ....... MIT (OpenCV Zoo)
   MODNet .................... Apache-2.0 (ZHKKKe)
+  Real-ESRGAN general-x4v3 .. BSD-3-Clause (Xintao Wang et al.) - super resolution
   Robust Video Matting ...... GPL-3.0 (PeterL1n) - optional, quality mode
 
 ------------------------------------------------------------------------------
