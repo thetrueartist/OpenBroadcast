@@ -208,30 +208,78 @@ class StudioVoice(AudioEffect):
         self._build(self.profile or "default")
 
 
+class UnavailableEffect:
+    """NVIDIA only mode: an effect whose NVIDIA model cannot run. No open model takes its place:
+    it does not process (the audio passes through unchanged) and reports why."""
+
+    latency = 0
+
+    def __init__(self, effect_id: str, reason: str):
+        from ..core import engines
+        self.backend = engines.FAILED
+        self.effect_id = effect_id
+        self.reason = reason
+        self.params: dict = {}
+
+    def configure(self, params: dict) -> None:
+        self.params = dict(params)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        return x
+
+    def reset(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _nvidia_effect(effect_id: str, nvidia_dir: Optional[str]):
+    """(NVIDIA's effect, None) or (None, why it cannot run)."""
+    from ..nvidia import afx_runtime_dir, audio_factory
+    from ..nvidia.afx import EFFECTS as NV_EFFECTS
+    if effect_id not in NV_EFFECTS:
+        return None, "NVIDIA publishes no model for this effect"
+    factory = audio_factory()
+    if factory is not None:                     # the NVIDIA worker process (openbroadcast/nvidia/worker)
+        try:
+            return factory(effect_id), None
+        except Exception as e:  # noqa: BLE001
+            return None, f"{type(e).__name__}: {e}"
+    runtime = afx_runtime_dir(nvidia_dir)
+    if runtime is None:
+        return None, "NVIDIA's Audio Effects runtime is not set up (run the setup in Settings)"
+    try:
+        from ..nvidia.afx import MaxineAudioEffect
+        return MaxineAudioEffect(effect_id, runtime), None
+    except Exception as e:  # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"
+
+
 def create_effect(effect_id: str, allow_download: bool = True, engine: str = "openbroadcast",
-                  nvidia_dir: Optional[str] = None) -> AudioEffect:
-    """`engine` "nvidia" uses NVIDIA's original model (openbroadcast/nvidia) when the runtime is
-    configured and has one for this effect; otherwise, and on any failure, OpenBroadcast's own.
-    The returned effect's `backend` names the engine that actually runs."""
+                  nvidia_dir: Optional[str] = None, strict: bool = False):
+    """`engine` "nvidia" uses NVIDIA's original model (openbroadcast/nvidia) when it can run.
+    Otherwise OpenBroadcast's own runs and says why (NVIDIA preferred), or, with `strict` (NVIDIA
+    only), nothing runs and an UnavailableEffect says why. The returned effect's `backend` names the
+    engine that actually runs."""
     reason = None
     if engine == "nvidia":
-        from ..nvidia import afx_runtime_dir
-        from ..nvidia.afx import EFFECTS as NV_EFFECTS
-        runtime = afx_runtime_dir(nvidia_dir)
-        if effect_id not in NV_EFFECTS:
-            reason = "NVIDIA publishes no model for this effect"
-        elif runtime is None:
-            reason = "no NVIDIA Audio Effects folder is set (Settings > AI processing)"
-        else:
-            try:
-                from ..nvidia.afx import MaxineAudioEffect
-                return MaxineAudioEffect(effect_id, runtime)
-            except Exception as e:  # noqa: BLE001
-                reason = f"{type(e).__name__}: {e}"
+        eff, reason = _nvidia_effect(effect_id, nvidia_dir)
+        if eff is not None:
+            return eff
+        if strict:
+            log.warning("%s: NVIDIA engine cannot run (%s); NVIDIA only mode, so not processing", effect_id, reason)
+            return UnavailableEffect(effect_id, reason)
         log.warning("%s: NVIDIA engine not used (%s); using OpenBroadcast's", effect_id, reason)
     eff = _open_effect(effect_id, allow_download)
     eff.nvidia_fallback = reason
     return eff
+
+
+#: effects NVIDIA's combined dereverb+denoiser model performs in one pass, per section
+COMBINED = {catalog.MICROPHONE: ("noise_removal", "room_echo_removal"),
+            catalog.SPEAKER: ("speaker_noise_removal", "speaker_echo_removal")}
+COMBINED_MODEL = "noise_and_echo_removal"
 
 
 def _open_effect(effect_id: str, allow_download: bool) -> AudioEffect:
@@ -245,30 +293,65 @@ def _open_effect(effect_id: str, allow_download: bool) -> AudioEffect:
 
 
 class AudioChain:
-    """Ordered, hot-reconfigurable chain of audio effects for one section."""
+    """Ordered, hot-reconfigurable chain of audio effects for one section.
+
+    With NVIDIA's engine, noise removal and echo removal enabled together run as NVIDIA's combined
+    dereverb+denoiser model (one pass, as NVIDIA Broadcast does), reported for both effects."""
 
     def __init__(self, section: str, allow_download: bool = True, engine: str = "openbroadcast",
-                 nvidia_dir: Optional[str] = None):
+                 nvidia_dir: Optional[str] = None, strict: bool = False):
         self.section = section
         self.engine = engine
         self.nvidia_dir = nvidia_dir
+        self.strict = strict
         self.order = catalog.MIC_PIPELINE_ORDER if section == catalog.MICROPHONE else catalog.SPEAKER_PIPELINE_ORDER
         self.allow_download = allow_download
-        self._effects: dict[str, AudioEffect] = {}
-        self._active: list[AudioEffect] = []
+        self._effects: dict = {}
+        self._active: list = []
         self._lock = threading.Lock()
         self.bypass = False
+
+    def _combined(self, pair: tuple) -> Optional[object]:
+        """NVIDIA's combined model for `pair`, built once; None if it cannot run (the two effects
+        then run separately, each reporting its own engine)."""
+        cur = self._effects.get(pair[0])
+        if getattr(cur, "covers", None) == pair:
+            return cur
+        eff, why = _nvidia_effect(COMBINED_MODEL, self.nvidia_dir)
+        if eff is None:
+            log.info("combined noise and echo model unavailable (%s); running them separately", why)
+            return None
+        eff.covers = pair
+        for eid in pair:
+            old = self._effects.get(eid)
+            if old is not None and old is not eff:
+                getattr(old, "close", lambda: None)()
+            self._effects[eid] = eff
+        return eff
 
     def update(self, enabled: dict[str, dict]) -> None:
         """``enabled`` maps effect id -> params for the effects that are on."""
         active = []
+        pair = COMBINED.get(self.section)
+        use_pair = (pair is not None and self.engine == "nvidia" and all(e in enabled for e in pair))
+        combined = self._combined(pair) if use_pair else None
         for eid in self.order:
             if eid not in enabled:
                 continue
+            if combined is not None and eid in pair:
+                if eid == pair[0]:
+                    combined.configure(enabled[eid])
+                    active.append(combined)
+                continue
             eff = self._effects.get(eid)
+            if eff is not None and getattr(eff, "covers", None):
+                # was part of the combined model, which no longer applies
+                if not any(e is eff for k, e in self._effects.items() if k != eid and k in enabled):
+                    getattr(eff, "close", lambda: None)()
+                eff = None
             if eff is None:
                 eff = create_effect(eid, self.allow_download, enabled[eid].get("engine", self.engine),
-                                    self.nvidia_dir)
+                                    self.nvidia_dir, self.strict)
                 self._effects[eid] = eff
             eff.configure(enabled[eid])
             active.append(eff)
@@ -278,14 +361,17 @@ class AudioChain:
                 e.reset()
             self._active = active
 
-    def reload(self, engine: Optional[str] = None, nvidia_dir: Optional[str] = None) -> None:
+    def reload(self, engine: Optional[str] = None, nvidia_dir: Optional[str] = None,
+               strict: Optional[bool] = None) -> None:
         """Drop cached effect instances (e.g. after models were downloaded or the engine changed)."""
         with self._lock:
             if engine is not None:
                 self.engine = engine
             if nvidia_dir is not None:
                 self.nvidia_dir = nvidia_dir
-            for e in self._effects.values():
+            if strict is not None:
+                self.strict = strict
+            for e in {id(e): e for e in self._effects.values()}.values():
                 close = getattr(e, "close", None)
                 if close:
                     close()
@@ -308,7 +394,13 @@ class AudioChain:
         info = {}
         for eid, e in self._effects.items():
             if getattr(e, "backend", "") == engines.NVIDIA:
-                info[eid] = engines.info(engines.NVIDIA, getattr(e, "model_name", ""))
+                detail = getattr(e, "model_name", "")
+                if getattr(e, "covers", None):
+                    detail += ", one model for noise and echo"
+                info[eid] = engines.info(engines.NVIDIA, detail)
+                continue
+            if getattr(e, "backend", "") == engines.FAILED:
+                info[eid] = engines.failed(e.reason)
                 continue
             if hasattr(e, "_nr") and hasattr(e, "_dr"):   # studio voice: its two stages
                 detail = (f"{names.get(e._nr.backend, e._nr.backend)} + "
@@ -334,23 +426,49 @@ class AudioChain:
                 y = self._replace_failed(e, err).process(y)
         return y
 
-    def _replace_failed(self, failed, err: Exception) -> AudioEffect:
-        """NVIDIA's runtime failed mid-stream: OpenBroadcast's model takes over the effect, and
-        reports why, rather than the route going silent or the failure being hidden."""
+    def _replace_failed(self, failed, err: Exception):
+        """NVIDIA's runtime failed mid-stream. NVIDIA preferred: OpenBroadcast's model takes over
+        the effect and reports why, rather than the route going silent or the failure being hidden.
+        NVIDIA only: the effect stops processing and reports the failure. A combined model is
+        replaced by one effect per effect it covered. Returns what now stands in its place, as one
+        object with process()."""
         reason = f"NVIDIA call failed: {type(err).__name__}: {err}"
-        log.warning("%s: %s; switching to OpenBroadcast's", failed.effect_id, reason)
-        eff = _open_effect(failed.effect_id, self.allow_download)
-        eff.nvidia_fallback = reason
-        eff.configure(getattr(failed, "params", None) or {})
-        eff.reset()
+        ids = getattr(failed, "covers", None) or (failed.effect_id,)
+        params = getattr(failed, "params", None) or {}
+        repl = []
+        for eid in ids:
+            if self.strict:
+                log.warning("%s: %s; NVIDIA only mode, so not processing", eid, reason)
+                eff = UnavailableEffect(eid, reason)
+            else:
+                log.warning("%s: %s; switching to OpenBroadcast's", eid, reason)
+                eff = _open_effect(eid, self.allow_download)
+                eff.nvidia_fallback = reason
+            eff.configure(params)
+            eff.reset()
+            repl.append(eff)
         with self._lock:
-            self._effects[failed.effect_id] = eff
-            self._active = [eff if a is failed else a for a in self._active]
+            for eid, eff in zip(ids, repl):
+                self._effects[eid] = eff
+            new_active = []
+            for a in self._active:
+                new_active.extend(repl if a is failed else [a])
+            self._active = new_active
         try:
             failed.close()
         except Exception:  # noqa: BLE001
             pass
-        return eff
+        return _Sequence(repl)
+
+
+class _Sequence:
+    def __init__(self, effects):
+        self.effects = effects
+
+    def process(self, x):
+        for e in self.effects:
+            x = e.process(x)
+        return x
 
 
 def process_offline(audio: np.ndarray, enabled: dict[str, dict], section: str = catalog.MICROPHONE,

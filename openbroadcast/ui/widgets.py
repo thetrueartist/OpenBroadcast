@@ -294,7 +294,8 @@ class EffectCard(QFrame):
         """Show which engine runs this effect: NVIDIA's original model, OpenBroadcast's, or
         OpenBroadcast's because NVIDIA's could not run (with the reason)."""
         from ..core import engines
-        key = None if not info else (info.get("engine"), info.get("detail"), info.get("fallback"))
+        key = None if not info else (info.get("engine"), info.get("detail"), info.get("fallback"),
+                                     info.get("error"))
         if key == self._engine_key:
             return
         self._engine_key = key
@@ -302,7 +303,8 @@ class EffectCard(QFrame):
             self.engine_label.hide()
             return
         text, kind = engines.describe(info)
-        self.engine_label.setObjectName({"nvidia": "EngineNvidia", "fallback": "EngineFallback"}.get(kind, "EngineOpen"))
+        self.engine_label.setObjectName({"nvidia": "EngineNvidia", "fallback": "EngineFallback",
+                                         "failed": "EngineFailed"}.get(kind, "EngineOpen"))
         self.engine_label.setText(text)
         self.engine_label.style().unpolish(self.engine_label)
         self.engine_label.style().polish(self.engine_label)

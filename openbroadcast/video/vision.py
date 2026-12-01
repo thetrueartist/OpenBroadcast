@@ -316,6 +316,8 @@ class VisionHub:
         self.maxine_ar = None
         #: whether the user chose NVIDIA's engine, and why each runtime is not loaded if so
         self.nvidia_requested = False
+        #: NVIDIA only mode: effects NVIDIA cannot run do not process (no open model substitutes)
+        self.strict = False
         self.maxine_unavailable: Optional[str] = None
         self.maxine_ar_unavailable: Optional[str] = None
         self._retired: list = []

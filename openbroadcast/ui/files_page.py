@@ -104,7 +104,8 @@ class JobRow(QFrame):
 class FilesPage(QWidget):
     def _update_engine_note(self) -> None:
         st = self.engine.state
-        self.engine_note.setVisible("nvidia" in (st.setting("audio_engine", ""), st.setting("video_engine", "")))
+        from ..core import modes
+        self.engine_note.setVisible(modes.wants_nvidia(modes.mode(st.settings())))
 
     def showEvent(self, e):  # noqa: N802
         self._update_engine_note()

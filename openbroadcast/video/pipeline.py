@@ -9,7 +9,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
-from ..core import catalog
+from ..core import catalog, engines
 from ..core.log import get_logger
 from . import effects as fx
 from .camera import CameraCapture, CameraInfo, placeholder_frame
@@ -75,13 +75,22 @@ class EffectRunner:
             effs = [(e, self._effects[e]) for e in order]
         ctx = self.hub.context(frame)
         out = frame
+        strict = bool(getattr(self.hub, "strict", False) and getattr(self.hub, "nvidia_requested", False))
         for eid, eff in effs:
             t0 = time.perf_counter()
+            eff._strict = strict
+            if strict:
+                why = eff.strict_precheck(self.hub)
+                if why:                         # NVIDIA only: nothing runs, the frame passes unchanged
+                    eff.last_engine = engines.failed(why)
+                    continue
             try:
                 res = eff.process(out, ctx)
                 if res is not None:
                     out = res
                 ctx.frame = out
+            except fx.StrictRefusal as e:
+                eff.last_engine = engines.failed(str(e))
             except Exception as e:  # noqa: BLE001
                 self.errors.append(f"{eid}: {e}")
                 log.exception("effect %s failed", eid)

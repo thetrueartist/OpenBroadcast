@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import catalog, inference, models
+from . import catalog, inference, models, modes
 from .log import get_logger
 from .paths import pictures_dir, recordings_dir
 from .state import StateStore
@@ -132,11 +132,13 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 log.warning("virtual device setup failed: %s", e)
         s = self.state.settings()
-        engine, nv_dir = s.get("audio_engine", "openbroadcast"), s.get("nvidia_afx_dir") or None
+        m = modes.mode(s)
+        engine, nv_dir, strict = modes.legacy_engine(m), s.get("nvidia_afx_dir") or None, m == modes.NVIDIA_ONLY
         self.mic_route = AudioRoute("microphone", AudioChain(catalog.MICROPHONE, allow_download=False,
-                                                             engine=engine, nvidia_dir=nv_dir))
+                                                             engine=engine, nvidia_dir=nv_dir, strict=strict))
         self.speaker_route = AudioRoute("speaker", AudioChain(catalog.SPEAKER, allow_download=False,
-                                                              engine=engine, nvidia_dir=nv_dir), stereo=True)
+                                                              engine=engine, nvidia_dir=nv_dir, strict=strict),
+                                        stereo=True)
         self._apply_audio_effects(catalog.MICROPHONE)
         self._apply_audio_effects(catalog.SPEAKER)
         threading.Thread(target=self._restart_mic, daemon=True).start()
@@ -236,11 +238,13 @@ class Engine:
             return
         from ..nvidia import load_ar_engine, load_video_engine
         s = self.state.settings()
-        engine = s.get("video_engine", "openbroadcast")
+        m = modes.mode(s)
+        engine = modes.legacy_engine(m)
         hub = self.video.runner.hub
         vfx, why_vfx = load_video_engine(engine, s.get("nvidia_vfx_dir") or None)
         ar, why_ar = load_ar_engine(engine, s.get("nvidia_ar_dir") or None)
         hub.nvidia_requested = engine == "nvidia"
+        hub.strict = m == modes.NVIDIA_ONLY
         hub.maxine_unavailable, hub.maxine_ar_unavailable = why_vfx, why_ar
         hub.set_maxine(vfx)
         hub.set_maxine_ar(ar)
@@ -358,13 +362,15 @@ class Engine:
                 self.video.vcam.close()
                 self.video.vcam.backend = p["virtual_camera_backend"]
                 self.video.vcam.enabled = p["virtual_camera_backend"] != "none"
-            if ("video_engine" in p or "nvidia_vfx_dir" in p or "nvidia_ar_dir" in p) and self.video is not None:
+            if ("inference_mode" in p or "nvidia_vfx_dir" in p or "nvidia_ar_dir" in p) and self.video is not None:
                 self._apply_video_engine()
-            if "audio_engine" in p or "nvidia_afx_dir" in p:
+            if "inference_mode" in p or "nvidia_afx_dir" in p:
                 s = self.state.settings()
                 for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):
                     if route is not None:
-                        route.chain.reload(s.get("audio_engine", "openbroadcast"), s.get("nvidia_afx_dir") or "")
+                        m = modes.mode(s)
+                        route.chain.reload(modes.legacy_engine(m), s.get("nvidia_afx_dir") or "",
+                                           strict=m == modes.NVIDIA_ONLY)
                         self._apply_audio_effects(section)
             if "gateway_enabled" in p:
                 (self.start_gateway if p["gateway_enabled"] else self.stop_gateway)()

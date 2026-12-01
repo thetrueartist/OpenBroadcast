@@ -105,12 +105,12 @@ def test_chain_selects_the_engine_and_falls_back(runtime, monkeypatch):
     monkeypatch.delenv("OPENBROADCAST_NVIDIA_AFX", raising=False)
     nr = effects.create_effect("noise_removal", False, "nvidia", None)
     assert getattr(nr, "backend", "") != "nvidia-maxine"
-    assert "no NVIDIA Audio Effects folder" in nr.nvidia_fallback
+    assert "Audio Effects runtime is not set up" in nr.nvidia_fallback
     assert "no model" in sv.nvidia_fallback
     chain = effects.AudioChain("microphone", allow_download=False, engine="nvidia", nvidia_dir=str(runtime))
     chain.update({"noise_removal": {"strength": 1.0}})
     assert chain.backend_info() == {"noise_removal": {"engine": "nvidia-maxine", "detail": "denoiser_48k",
-                                                      "fallback": None}}
+                                                      "fallback": None, "error": None}}
     chain.reload(engine="openbroadcast")
     chain.update({"noise_removal": {"strength": 1.0}})
     info = chain.backend_info()["noise_removal"]

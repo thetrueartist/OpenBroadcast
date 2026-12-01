@@ -68,9 +68,9 @@ videos = WORK / "Videos"               # everything this script writes stays und
 engine = Engine()
 engine.state.update_settings(show_walkthrough=False, output_folder=str(videos / "OpenBroadcast"),
                              theme=os.environ.get("SHOT_THEME", "dark"))
-# SHOT_NVIDIA=1: NVIDIA's engine chosen (here without its runtime, so the cards show the fallback)
-nv = "nvidia" if os.environ.get("SHOT_NVIDIA") else "openbroadcast"
-engine.state.update_settings(audio_engine=nv, video_engine=nv)
+# SHOT_NVIDIA=1: NVIDIA preferred (here without its runtime, so the cards show the fallback)
+engine.state.update_settings(inference_mode="nvidia_preferred" if os.environ.get("SHOT_NVIDIA") else "open_only",
+                             setup_completed=True)
 i18n.load("en")
 app = QApplication(sys.argv)
 app.setApplicationName(APP_NAME)

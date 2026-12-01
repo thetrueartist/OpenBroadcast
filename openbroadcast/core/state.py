@@ -43,8 +43,11 @@ DEFAULT_SETTINGS = {
     "file_output": {"format": "auto", "video_bitrate_kbps": 0, "audio_bitrate_kbps": 192,
                     "audio_sample_rate": 48000},
     "background_images": [],
-    # NVIDIA's original Maxine Audio Effects runtime, if the user has one (see openbroadcast/nvidia):
-    # "openbroadcast" runs the open models, "nvidia" runs NVIDIA's where a public model exists
+    # which engine runs the effects (core/modes.py): nvidia_preferred | nvidia_only | open_only, or
+    # "" until the user chooses in the setup wizard or Settings
+    "inference_mode": "",
+    "setup_completed": False,
+    # 1.0's per-engine choice, kept only to migrate it (core/modes.migrate)
     "audio_engine": "openbroadcast",
     "nvidia_afx_dir": "",
     # and the Video Effects runtime: background matte, background blur, video noise removal
@@ -111,6 +114,9 @@ class StateStore:
         try:
             if self.path.is_file():
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
+                from .modes import migrate
+                if isinstance(raw.get("settings"), dict):
+                    raw["settings"].update(migrate(raw["settings"]))
                 with self._lock:
                     self._data = _merge(default_state(), raw)
                     # drop effects that no longer exist

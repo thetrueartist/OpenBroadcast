@@ -56,6 +56,8 @@ class SettingsPage(QWidget):
     hotkeysChanged = Signal()
     showWalkthrough = Signal()
     showModels = Signal()
+    showSetup = Signal()
+    showValidation = Signal()
 
     def __init__(self, engine, colors: dict):
         super().__init__()
@@ -104,6 +106,34 @@ class SettingsPage(QWidget):
         g.row("First time walkthrough", wt)
         lay.addWidget(g)
 
+        # ------------------------------------------------------ effects engine
+        from ..core import modes
+        en = Section("Effects engine", "gpu", colors,
+                     "OpenBroadcast runs NVIDIA's own Broadcast effect models on your GPU, on AMD GPUs through "
+                     "its bundled compatibility layer. That path is experimental until it has been validated on "
+                     "AMD hardware. Open models are the alternative.")
+        mode_box = QComboBox()
+        for m in modes.MODES:
+            mode_box.addItem(modes.label(m), m)
+        cur = modes.mode(s)
+        if not cur:
+            mode_box.insertItem(0, modes.label(""), "")
+        mode_box.setCurrentIndex(max(0, mode_box.findData(cur)))
+        mode_box.currentIndexChanged.connect(
+            lambda i: mode_box.itemData(i) and engine.state.update_settings(inference_mode=mode_box.itemData(i)))
+        en.row("Mode", mode_box, "NVIDIA preferred: NVIDIA's model for every effect NVIDIA provides; the others, "
+                                 "and any NVIDIA cannot run, use open models and each effect says so. NVIDIA only: "
+                                 "never an open model; an effect NVIDIA cannot run shows the failure instead. "
+                                 "Open models only: never NVIDIA's.")
+        su = QPushButton(tr("Run setup…"))
+        su.clicked.connect(self.showSetup.emit)
+        en.row("Compatibility setup", su, "Detects your GPU and drivers and prepares what NVIDIA's runtime needs.")
+        tv = QPushButton(tr("Test on this GPU…"))
+        tv.clicked.connect(self.showValidation.emit)
+        en.row("Hardware test", tv, "Checks the compatibility layer, the translator and NVIDIA's models on this GPU, "
+                                    "measures speed and memory, and writes a report you can share.")
+        lay.addWidget(en)
+
         # -------------------------------------------------------- GPU / AI
         p = Section("AI processing", "gpu", colors,
                     "Effects run on ONNX Runtime. On Windows, DirectML drives any DirectX 12 GPU including every "
@@ -125,36 +155,20 @@ class SettingsPage(QWidget):
         p.row("Run audio models on GPU", self._switch(s.get("audio_on_gpu", False),
                                                       lambda on: engine.state.update_settings(audio_on_gpu=on)),
               "Audio runs in 10 ms steps; the CPU is usually lower latency. Applies after restart.")
-        ae = QComboBox()
-        ae.addItem(tr("OpenBroadcast models"), "openbroadcast")
-        ae.addItem(tr("NVIDIA Maxine (original models)"), "nvidia")
-        ae.setCurrentIndex(max(0, ae.findData(s.get("audio_engine", "openbroadcast"))))
-        ae.currentIndexChanged.connect(lambda i: engine.state.update_settings(audio_engine=ae.itemData(i)))
-        p.row("Audio effects engine", ae, "NVIDIA's own noise and echo removal models, run through NVIDIA's "
-                                          "Audio Effects runtime (on AMD GPUs through ZLUDA). Studio Voice has "
-                                          "no public NVIDIA model and keeps using OpenBroadcast's.")
         self.afx_btn = QPushButton(s.get("nvidia_afx_dir") or tr("Choose folder…"))
         self.afx_btn.clicked.connect(self._choose_afx)
-        p.row("NVIDIA Audio Effects folder", self.afx_btn, "The folder holding NVAudioEffects.dll and its models "
-                                                         "folder, from NVIDIA's public Audio Effects download.")
-        ve = QComboBox()
-        ve.addItem(tr("OpenBroadcast models"), "openbroadcast")
-        ve.addItem(tr("NVIDIA Maxine (original models)"), "nvidia")
-        ve.setCurrentIndex(max(0, ve.findData(s.get("video_engine", "openbroadcast"))))
-        ve.currentIndexChanged.connect(lambda i: engine.state.update_settings(video_engine=ve.itemData(i)))
-        p.row("Video effects engine", ve, "NVIDIA's own background matte, background blur and video noise "
-                                          "removal, run through NVIDIA's Video Effects runtime (on AMD GPUs "
-                                          "through ZLUDA). The other camera effects keep using OpenBroadcast's.")
+        p.row("NVIDIA Audio Effects folder", self.afx_btn, "Set by the setup. To use a copy you have, pick the folder "
+                                                         "holding NVAudioEffects.dll and its models folder.")
         self.vfx_btn = QPushButton(s.get("nvidia_vfx_dir") or tr("Choose folder…"))
         self.vfx_btn.clicked.connect(self._choose_vfx)
-        p.row("NVIDIA Video Effects folder", self.vfx_btn, "The folder holding NVVideoEffects.dll, NVCVImage.dll "
-                                                         "and its models folder, from NVIDIA's public Video "
-                                                         "Effects download.")
+        p.row("NVIDIA Video Effects folder", self.vfx_btn, "Set by the setup. To use a copy you have, pick the folder "
+                                                         "holding NVVideoEffects.dll, NVCVImage.dll and its models "
+                                                         "folder.")
         self.ar_btn = QPushButton(s.get("nvidia_ar_dir") or tr("Choose folder…"))
         self.ar_btn.clicked.connect(self._choose_ar)
-        p.row("NVIDIA AR folder", self.ar_btn, "With the NVIDIA video engine, auto frame and eye contact use "
-                                               "NVIDIA's face box detection and gaze redirection from this "
-                                               "folder (nvARPose.dll and its models folder).")
+        p.row("NVIDIA AR folder", self.ar_btn, "Set by the setup. Auto frame and eye contact use NVIDIA's face box "
+                                               "detection and gaze redirection from this folder (nvARPose.dll "
+                                               "and its models folder).")
         mb = QPushButton(tr("Manage models…"))
         mb.clicked.connect(self.showModels.emit)
         ready = sum(1 for m in models.status() if m.available)

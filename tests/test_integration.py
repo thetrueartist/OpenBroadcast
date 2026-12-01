@@ -52,7 +52,7 @@ def test_engine_and_device_choices_survive_a_restart(tmp_path):
     from openbroadcast.core.state import StateStore
     p = tmp_path / "s.json"
     st = StateStore(p, autosave=False)
-    st.update_settings(audio_engine="nvidia", video_engine="nvidia", nvidia_afx_dir="C:/maxine/afx",
+    st.update_settings(inference_mode="nvidia_only", nvidia_afx_dir="C:/maxine/afx",
                        nvidia_vfx_dir="C:/maxine/vfx", nvidia_ar_dir="C:/maxine/ar")
     st.set_device(catalog.MICROPHONE, "mic-123")
     st.set_device(catalog.CAMERA, "cam-9")
@@ -61,7 +61,7 @@ def test_engine_and_device_choices_survive_a_restart(tmp_path):
     st.save()
     again = StateStore(p, autosave=False)
     s = again.settings()
-    assert (s["audio_engine"], s["video_engine"]) == ("nvidia", "nvidia")
+    assert s["inference_mode"] == "nvidia_only"
     assert (s["nvidia_afx_dir"], s["nvidia_vfx_dir"], s["nvidia_ar_dir"]) == \
         ("C:/maxine/afx", "C:/maxine/vfx", "C:/maxine/ar")
     assert again.section(catalog.MICROPHONE)["device"] == "mic-123"

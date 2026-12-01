@@ -40,14 +40,33 @@ def smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3 - 2 * t)
 
 
+class StrictRefusal(Exception):
+    """NVIDIA only mode: the effect would have run an open model; it does not process instead."""
+
+
 class VideoEffect:
     effect_id = ""
     #: what runs this effect when OpenBroadcast's own engine does
     open_detail = "OpenBroadcast's own processing"
     #: why NVIDIA's engine never runs this effect, or None when it can (openbroadcast/nvidia)
     nvidia_none: Optional[str] = "NVIDIA publishes no runtime model for this effect"
+    #: which NVIDIA runtime the effect needs: "vfx" (hub.maxine) or "ar" (hub.maxine_ar)
+    nvidia_runtime = "vfx"
     #: which engine processed the most recent frame (openbroadcast.core.engines)
     last_engine: Optional[dict] = None
+    #: set by the runner in NVIDIA only mode
+    _strict = False
+
+    def strict_precheck(self, hub) -> Optional[str]:
+        """In NVIDIA only mode, why this effect cannot run on NVIDIA's runtime at all (so that no
+        open model is even started for it), or None if it can try."""
+        if self.nvidia_none:
+            return self.nvidia_none
+        rt = getattr(hub, "maxine_ar" if self.nvidia_runtime == "ar" else "maxine", None)
+        if rt is None:
+            why = getattr(hub, "maxine_ar_unavailable" if self.nvidia_runtime == "ar" else "maxine_unavailable", None)
+            return why or "NVIDIA's runtime is not loaded"
+        return None
 
     def configure(self, params: dict) -> None:
         self.params = dict(params)
@@ -64,12 +83,18 @@ class VideoEffect:
         return why or "NVIDIA's runtime is not loaded"
 
     def used(self, engine: str, detail: str, fallback: Optional[str] = None) -> None:
+        if engine == engines.OPEN and fallback and self._strict:
+            raise StrictRefusal(fallback)
         self.last_engine = engines.info(engine, detail, fallback)
 
     def engine_info(self, hub) -> dict:
         """The engine of the last frame, or, before the first frame, the one that would run."""
         if self.last_engine is not None:
             return self.last_engine
+        if getattr(hub, "strict", False) and getattr(hub, "nvidia_requested", False):
+            why = self.strict_precheck(hub)
+            if why:
+                return engines.failed(why)
         return engines.info(engines.OPEN, self.open_detail, self.why_not_nvidia(hub))
 
     def process(self, frame: np.ndarray, ctx: VisionContext) -> np.ndarray:  # pragma: no cover
@@ -145,6 +170,7 @@ class VideoNoiseRemoval(VideoEffect):
 
 # ---------------------------------------------------------------- auto frame
 class AutoFrame(VideoEffect):
+    nvidia_runtime = "ar"
     open_detail = "OpenBroadcast face detection and framing"
     nvidia_none = None
     effect_id = "auto_frame"
@@ -227,6 +253,7 @@ LEFT_EYE = dict(contour=[263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 
 
 
 class EyeContact(VideoEffect):
+    nvidia_runtime = "ar"
     """Geometric gaze redirection: moves each iris toward the eye's
     camera-facing position inside the eyelid aperture, refilling the sclera."""
     open_detail = "landmark-based eye redirection"

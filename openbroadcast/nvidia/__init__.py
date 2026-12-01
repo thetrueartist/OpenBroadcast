@@ -15,6 +15,26 @@ from pathlib import Path
 from typing import Optional
 
 ENGINE = "nvidia-maxine"
+
+#: Where NVIDIA effects come from when the worker process runs them (openbroadcast/nvidia/worker):
+#: callables that build proxy effects. None: NVIDIA's runtime is loaded into this process instead.
+_factories: dict = {"audio": None, "video": None, "ar": None}
+
+
+def set_factories(audio=None, video=None, ar=None) -> None:
+    _factories.update(audio=audio, video=video, ar=ar)
+
+
+def audio_factory():
+    return _factories["audio"]
+
+
+def video_factory():
+    return _factories["video"]
+
+
+def ar_factory():
+    return _factories["ar"]
 ENV_DIR = "OPENBROADCAST_NVIDIA_AFX"
 ENV_VFX_DIR = "OPENBROADCAST_NVIDIA_VFX"
 ENV_AR_DIR = "OPENBROADCAST_NVIDIA_AR"
