@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.5 (experimental)
+
+### NVIDIA's Audio Effects on any GPU, from NVIDIA's NGC catalog
+
+* NVIDIA distributes its Audio Effects runtime through NGC as a ZIP and model files, with no
+  installer and no GPU check. The setup now gets it from there: it asks once for the user's NGC API
+  key (sent only to `api.ngc.nvidia.com`, never saved), downloads NVIDIA's 1.6.1.7 package and the
+  denoiser, dereverb and dereverb+denoiser models, shows the licence the package carries, and
+  unpacks only the runtime into the user's folder, every file against its pinned SHA-256. No
+  installer, no administrator rights; the package is deleted afterwards.
+* 1.6.1.7 is NGC's build of the same release as the pinned 1.6.1.2 installer build. Its CUDA and
+  TensorRT libraries and its models are byte-identical; only `NVAudioEffects.dll` differs, with the
+  same API, the same SASS-only GPU module, and new kernels shipped as PTX. Under the mock driver its
+  three effects loaded and ran; every module they used compiled for gfx1201, the SASS-only ones
+  through the pinned translator (offline evidence, not GPU validation).
+* One licence acceptance covers Video Effects, AR and Audio Effects: they carry the same agreement.
+* Studio Voice is not set up: NGC requires NVIDIA AI Enterprise for its models.
+* The setup self-test checks that NVIDIA's licence PDF can be shown (Qt's PDF viewer is bundled).
+
 ## 1.1.4 (experimental)
 
 ### NVIDIA's Video Effects and AR without installers or administrator rights
