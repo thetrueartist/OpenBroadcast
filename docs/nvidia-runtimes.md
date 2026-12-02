@@ -1,7 +1,7 @@
 # Getting NVIDIA's runtimes onto your computer
 
-OpenBroadcast's setup (Components page, **Set up automatically**) acquires everything it is
-permitted to acquire on its own. This page covers the rest: exactly what to do for each NVIDIA
+OpenBroadcast's setup acquires everything it is permitted to acquire on its own: on its Components
+page it starts by itself, with nothing to press. This page covers the rest: exactly what to do for each NVIDIA
 component the setup cannot get for you, and how to check that OpenBroadcast has accepted it. Why each
 limit exists is in [licensing.md](licensing.md) ("What the setup automates, and what it cannot").
 
@@ -15,8 +15,16 @@ limit exists is in [licensing.md](licensing.md) ("What the setup automates, and 
 | AR 0.8.7 | NVIDIA's installer downloaded and opened | NVIDIA's installer downloaded and opened |
 | Audio Effects 1.6.1.2 | NVIDIA's installer downloaded and opened | **not possible**: see below |
 
-Each NVIDIA installer shows NVIDIA's licence and asks Windows for administrator permission; accept
-both. When an installer closes, the setup finds what it installed and checks it.
+NVIDIA's installers are downloaded first, and each opens as soon as it has downloaded, while the
+other downloads continue: the questions come first, and the long downloads (HIP is 3.2 GB) need no
+one. Each NVIDIA installer shows NVIDIA's licence and asks Windows for administrator permission;
+accept both. That is all you do. When an installer closes, the setup finds what it installed,
+checks every file and uses it. **Stop** pauses; the downloads resume where they stopped when you
+press **Set up automatically** or open the setup again. If you decline Windows' prompt, the setup
+says so and one press of **Set up automatically** opens the installer again.
+
+After an update from 1.1.2 or older, the setup opens once more by itself if NVIDIA's Video Effects
+or AR runtime is not set up yet.
 
 ## Audio Effects on an AMD GPU
 
@@ -41,15 +49,24 @@ Nothing is worked around here: NVIDIA's installer runs, checks the GPU and insta
    (807,453,240 bytes, SHA-256 `731ec874965a5ffe8e1dd1336ffbee98f2d191f241ff63e219041ed9e4d76d7a`).
 2. Run it and accept NVIDIA's licence. It installs to
    `C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK`.
-3. Copy that whole folder, including its `models` subfolder (about 1.5 GB), to the AMD PC, for
-   example as `C:\maxine\afx-ampere`. The setup looks there, in Downloads, on the Desktop and in
-   Documents (up to four folders deep) without being asked. After checking it, the setup copies the
+3. Copy that whole folder, including its `models` subfolder (about 1.5 GB), to a USB drive, then
+   plug the drive into the AMD PC (or copy the folder anywhere in Downloads, on the Desktop, in
+   Documents, or to the root of a drive, such as `D:\NVIDIA Audio Effects SDK`). The setup looks in
+   all of those places without being asked: USB drives up to two folders deep, your own folders up
+   to four. After checking it, the setup copies the
    checked files into OpenBroadcast's own folder (`%LOCALAPPDATA%\OpenBroadcast\runtimes\afx`, about
    1.5 GB more) and uses that copy: a folder such as `C:\maxine` can be changed by every user of the
    computer, so DLLs are never loaded from it. You can delete your copy afterwards.
 4. On the AMD PC, open OpenBroadcast and go to **Settings › Effects engine › Compatibility setup ›
    Run setup…**, then go to the Components page. If the folder is somewhere else, click **Choose…**
-   in the NVIDIA Audio Effects row and pick the folder that contains `NVAudioEffects.dll`.
+   in the NVIDIA Audio Effects row and pick the folder that contains `NVAudioEffects.dll`. Once the
+   row shows it as verified, the USB drive is no longer needed.
+
+The PC in step 1 can be any Windows PC with an NVIDIA RTX GPU that you may use: a second computer,
+a friend's, or a rented cloud Windows machine with an NVIDIA GPU (NVIDIA's installer decides which
+GPUs it accepts; NVIDIA lists GeForce RTX 2060, Quadro RTX 3000, TITAN RTX or higher for its
+Broadcast redistributables). Copying the folder to your own AMD PC is your act, and the licence
+point above applies to it.
 
 ### Option B: the developer test tool
 
@@ -91,8 +108,8 @@ so.
 
 ## Video Effects and AR by hand
 
-**Set up automatically** does this for you. To do it yourself instead, download and run NVIDIA's
-installers, accept the licence, then run the setup again:
+The setup does this for you. To do it yourself instead, download and run NVIDIA's installers,
+accept the licence, then run the setup again:
 
 | Runtime | Installer | Size, SHA-256 | Installs to |
 |---|---|---|---|
@@ -110,6 +127,48 @@ https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvdisasm/windows-
 it in Explorer, copy `bin\nvdisasm.exe` anywhere, and pick it with **Choose…** in the nvdisasm row.
 An installed CUDA Toolkit's `nvdisasm.exe` is found automatically, but the translator is validated
 with 12.6.77.
+
+## Is there an NVIDIA-supported way without an NVIDIA GPU?
+
+Investigated December 2026, from NVIDIA's public documentation and the pinned installer itself. For
+the pinned 1.6.1.2 runtime, **no**:
+
+- **The SDK's own documentation** (Audio Effects SDK programming guide,
+  https://docs.nvidia.com/deeplearning/maxine/audio-effects-sdk/index.html) says "The SDK is
+  supported on NVIDIA GPUs with Tensor Cores" and describes one way to deploy the runtime: "the
+  redistributable package installer helps install the necessary runtime components… Sets the
+  NVAFX_SDK_DIR environment variable", with "separate installers for each GPU architecture". It
+  documents no command-line option for that installer (silent, extract, download-only, offline
+  layout) and nothing about installing on a computer without an NVIDIA GPU.
+- **NVIDIA's Broadcast SDK resources page** (https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/),
+  where the pinned installer is linked, tells end users to install the redistributable there and
+  lists an NVIDIA RTX GPU as a requirement.
+- **The installer framework.** The installer is NVIDIA's package launcher around an NVI2 setup (the
+  framework of NVIDIA's display driver and CUDA Toolkit installers). Its configuration lists
+  constraints that stop setup (no packages, missing files, another installer running, a pending
+  reboot), and its Audio Effects extension refuses non-RTX GPUs. NVIDIA documents command-line
+  options (`-s`, `-n`, logging) and, "for enterprise-level deployment", extracting the package with
+  7-Zip, but only for the CUDA Toolkit and the display driver, not for Audio Effects; and on an AMD
+  GPU any of them would serve only to get past the Audio Effects installer's check, which
+  OpenBroadcast does not do (owner decision, [licensing.md](licensing.md)).
+- **NGC** (NVIDIA's catalog) carries the newer Windows Audio Effects SDK (2.x, 3.x), not 1.6.x. Its
+  installation guide (https://docs.nvidia.com/maxine/afx/latest/WindowsAFXSDK/InstallTheAFXSDK.html)
+  does document a GPU-free step: features are downloaded with a script, and "The machine used for
+  downloading features does not require GPUs". But it needs an NGC API key, NGC access needs NVIDIA
+  AI Enterprise or the NVIDIA Developer Program, Developer Program software is "solely for internal
+  evaluation, development or testing for non-production purposes", and those builds still require
+  "a supported discrete NVIDIA GPU" to run. It is a different runtime from the one pinned and
+  validated here: using it would mean a new pin, a new file list, and translator and ZLUDA
+  validation of its GPU code, and it would not change the licence position.
+- **The licence texts** that could be read tie use to NVIDIA GPUs: NVIDIA's Maxine evaluation licence
+  (for early-access releases) grants use "only for development, test and evaluation purposes in
+  systems with NVIDIA GPUs", and NVIDIA's product-specific terms for AI products (§8.15) say its SDKs
+  are "licensed solely to run on systems with NVIDIA Platforms". The licence of the 1.6.1.2
+  installer itself is covered in [licensing.md](licensing.md) (§8.2).
+
+So the least manual route for an AMD PC remains option A: NVIDIA's installer, unchanged, on a PC
+with an NVIDIA RTX GPU, and the folder brought over on a USB drive, which the setup then finds,
+checks and copies by itself.
 
 ## Why OpenBroadcast does not fetch Audio Effects some other way
 

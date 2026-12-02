@@ -93,17 +93,21 @@ load and compile, not that they compute the right results on AMD.
    [Releases](https://github.com/thetrueartist/OpenBroadcast/releases). No developer tools, Python,
    Git or terminal are needed. Installing for yourself needs no administrator rights; the
    **Camera (OpenBroadcast)** virtual camera comes with an install for all users.
-2. Start OpenBroadcast. The setup opens once:
+2. Start OpenBroadcast. The setup opens once (and once more after an update from 1.1.2 or older,
+   if NVIDIA's Video Effects or AR runtime is not set up yet):
    * **This computer**: your GPU and driver, and what is already installed.
-   * **Engine mode**: NVIDIA preferred (recommended), NVIDIA only, or open models.
-   * **Components**: finds NVIDIA's runtimes on the computer and checks every file against NVIDIA's
-     pinned builds. **Set up automatically** then does the rest: on an AMD GPU, AMD's HIP runtime
-     (3.2 GB from AMD) and nvdisasm (50 MB from NVIDIA), each checked by SHA-256 and unpacked for
-     you; NVIDIA's Video Effects and AR installers (and, on an NVIDIA RTX GPU, Audio Effects),
-     downloaded from NVIDIA, checked and opened one after the other. Accept NVIDIA's licence in each
-     installer; OpenBroadcast finds and checks what they install. NVIDIA's Audio Effects installer
-     refuses non-RTX GPUs and OpenBroadcast does not work around that: on an AMD GPU, a copy already
-     on the computer is found and checked, otherwise its effects say they are unavailable.
+   * **Engine mode**: NVIDIA preferred (recommended), NVIDIA only, or open models. The page says
+     what the next one will download and what NVIDIA's licence says, before anything is downloaded.
+   * **Components**: finds NVIDIA's runtimes on the computer, checks every file against NVIDIA's
+     pinned builds, then sets up the rest by itself, with nothing to press: NVIDIA's Video Effects
+     and AR installers (and, on an NVIDIA RTX GPU, Audio Effects) are downloaded from NVIDIA, checked
+     and opened as soon as each has downloaded; meanwhile, on an AMD GPU, nvdisasm (50 MB from
+     NVIDIA) and AMD's HIP runtime (3.2 GB from AMD) download, are checked by SHA-256 and unpacked.
+     Accept NVIDIA's licence and Windows' permission prompt in each NVIDIA installer; that is all.
+     OpenBroadcast then finds, checks and uses what they install. **Stop** pauses; downloads resume
+     where they stopped. NVIDIA's Audio Effects installer refuses non-RTX GPUs and OpenBroadcast
+     does not work around that: on an AMD GPU, a copy already on the computer (or on a USB drive) is
+     found and checked, otherwise its effects say they are unavailable.
      [docs/nvidia-runtimes.md](docs/nvidia-runtimes.md) says exactly how to provide one.
    * **Check**: starts the NVIDIA worker and loads NVIDIA's models. The first start on an AMD GPU
      translates and compiles NVIDIA's GPU code (minutes); later starts use the cache.

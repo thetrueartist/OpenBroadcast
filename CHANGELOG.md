@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.3 (experimental)
+
+### NVIDIA's Video Effects and AR set up with nothing to press
+
+* The setup's Components page starts by itself once it has checked what is on the computer:
+  NVIDIA's Video Effects and AR installers (and Audio Effects on an NVIDIA RTX GPU) are downloaded
+  from NVIDIA first and each opens as soon as it has downloaded, while nvdisasm and AMD's HIP runtime
+  download alongside. The user's part is NVIDIA's licence and Windows' permission prompt in each
+  installer; what they install is then found, checked file by file and used. Before, the page waited
+  for **Set up automatically** and NVIDIA's installers opened only after the 3.2 GB HIP download.
+* The Engine mode page says what the next page will download and what NVIDIA's licence says,
+  before anything is downloaded. **Stop** pauses the setup (downloads resume); a declined Windows
+  prompt is said plainly, and one press opens the installer again.
+* After an update, a setup finished by 1.1.2 or older in an NVIDIA mode without NVIDIA's Video
+  Effects or AR runtime opens once more by itself (1.1.0 and 1.1.1 could not check any runtime).
+* Audio Effects on an AMD GPU: a copy brought over from a PC with an NVIDIA RTX GPU is also found on
+  a USB drive or at the root of a drive, with nothing to choose. NVIDIA documents no way to install
+  the pinned 1.6.1.2 runtime without an NVIDIA RTX GPU; `docs/nvidia-runtimes.md` records what was
+  checked (NVIDIA's documentation, its installer framework, NGC and the licence texts).
+
 ## 1.1.2 (experimental)
 
 ### NVIDIA only mode is strict everywhere

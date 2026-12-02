@@ -123,6 +123,23 @@ def test_candidates_cover_settings_variables_test_layouts_and_user_folders(fake,
     assert nvrt.candidates("vfx", {}, search_user_folders=False) == [env, layout]
 
 
+def test_a_runtime_copied_to_a_drive_root_or_a_usb_drive_is_found(fake, tmp_path, monkeypatch):
+    """A runtime installed by NVIDIA's installer on a PC with an NVIDIA GPU and brought over, as
+    docs/nvidia-runtimes.md describes: no folder to choose."""
+    usb = tmp_path / "usb"
+    monkeypatch.setattr(nvrt, "_removable_drives", lambda: [usb])
+    at_root = _runtime(tmp_path / "drive" / "NVIDIA Video Effects")
+    on_usb = _runtime(usb / "from the RTX PC" / "NVIDIA Video Effects")
+    deep = _runtime(usb / "a" / "b" / "c" / "NVIDIA Video Effects")             # too deep for a USB drive
+    found = nvrt.candidates("vfx")
+    assert at_root in found and on_usb in found and deep not in found
+    assert on_usb not in nvrt.candidates("vfx", search_user_folders=False)
+    v = nvrt.best("vfx")
+    assert v.status == nvrt.VERIFIED
+    v = nvrt.secure("vfx", v)                     # a USB drive is not a protected folder: copied
+    assert Path(v.path) == nvrt.private_dir("vfx").resolve()
+
+
 def test_best_prefers_a_verified_runtime_over_a_modified_one(fake, tmp_path, monkeypatch):
     bad = _runtime(tmp_path / "bad", {**FILES, "NVCVImage.dll": b"image librarY"})
     good = _runtime(tmp_path / "drive" / "maxine" / "video" / "vfx")

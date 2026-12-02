@@ -47,6 +47,8 @@ DEFAULT_SETTINGS = {
     # "" until the user chooses in the setup wizard or Settings
     "inference_mode": "",
     "setup_completed": False,
+    # the setup revision last finished or offered (ui/setup_wizard.SETUP_REVISION)
+    "setup_revision": 0,
     # 1.0's per-engine choice, kept only to migrate it (core/modes.migrate)
     "audio_engine": "openbroadcast",
     "nvidia_afx_dir": "",

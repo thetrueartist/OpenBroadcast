@@ -171,12 +171,196 @@ def test_setup_components_verify_configure_and_set_up_in_one_pass(app, engine, m
     assert (private / "NVVideoEffects.dll").read_bytes() == b"lib"
     assert "every file verified" in w.comp_rows["vfx"].text()
     assert "RTX" in w.comp_rows["afx"].text()                                  # not offered, and why
-    assert w._plan()[:2] == ["hip", "nvdisasm"] and "afx" not in w._plan()
-    assert w.auto_btn.isEnabled()
-    w._auto_setup()
-    _wait(app, lambda: calls[:2] == ["hip", "nvdisasm"] and w._verified and not w._busy)
+    # what was still needed started by itself once the check finished (nothing to press), the
+    # small download before the large one
+    _wait(app, lambda: calls == ["nvdisasm", "hip"] and w._verified and not w._busy)
     assert engine.state.setting("hip_dir") and engine.state.setting("nvdisasm_path").endswith("nvdisasm.exe")
+    assert w.status.text() == "Done."
+    assert not w._plan() and not w.auto_btn.isEnabled()
     w.reject()
+
+
+class _Log(list):
+    def __init__(self):
+        super().__init__()
+        self.downloaders = []
+
+
+def _video_runtimes(monkeypatch, tmp_path):
+    """Made-up pinned Video Effects and AR builds, and stand-ins for NVIDIA's installers that put
+    them where NVIDIA's installers do (Program Files). Returns the log of what happened, in order."""
+    import hashlib
+    import threading
+    from openbroadcast.setup import components
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "amd")
+    monkeypatch.setenv("OPENBROADCAST_COMPAT_DIR", str(tmp_path / "compat"))
+    for v in ("HIP_PATH", "CUDA_PATH", "ProgramFiles", "ProgramFiles(x86)", *nvrt.NVIDIA_ENV.values(),
+              *nvrt.APP_ENV.values()):
+        monkeypatch.delenv(v, raising=False)
+    pf = tmp_path / "Program Files"
+    monkeypatch.setenv("ProgramW6432", str(pf))
+    files = {"vfx": {"NVVideoEffects.dll": b"vfx lib", "models/SR_2x_con_86.engine.trtpkg": b"vfx model"},
+             "ar": {"nvARPose.dll": b"ar lib", "models/AR-con-86.engine.trtpkg": b"ar model"}}
+    mains = {"afx": "NVAudioEffects.dll", "vfx": "NVVideoEffects.dll", "ar": "nvARPose.dll"}
+    man = {k: [{"version": "1", "build": "Ampere", "main": mains[k], "installer": {},
+                "files": {n: [hashlib.sha256(b).hexdigest(), len(b)] for n, b in files.get(k, {}).items()}}]
+           for k in mains}
+    monkeypatch.setattr(nvrt, "manifest", lambda: man)
+    monkeypatch.setattr(nvrt, "_user_folders", lambda: [])
+    monkeypatch.setattr(nvrt, "_drives", lambda: [tmp_path / "drive"])
+    monkeypatch.setattr(nvrt, "_registry_dirs", lambda kind: [])
+    # as on Windows: NVIDIA's Video Effects and AR installers install on any GPU, Audio Effects not
+    monkeypatch.setattr(nvrt, "installable", lambda kind, vendor: (kind != "afx", "needs an NVIDIA RTX GPU"))
+    import time
+    log, lock, fetched = _Log(), threading.Lock(), set()
+    downloaders = log.downloaders               # (installer, thread that downloaded it)
+
+    def record(what):
+        with lock:
+            log.append(what)
+
+    def fetch_installer(kind, progress=None, cancelled=lambda: False):
+        exe = tmp_path / "dl" / f"{kind}.exe"
+        if kind not in fetched:                      # later calls only check the SHA-256 again
+            record(("download", kind))
+            downloaders.append((kind, threading.current_thread().name))
+            time.sleep(0.1)                          # a download takes a while
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_bytes(b"installer")
+            fetched.add(kind)
+        return exe
+
+    def run_installer(path):                         # NVIDIA's installer, accepted by the user
+        kind = path.stem
+        record(("open", kind))
+        for n, b in files[kind].items():
+            f = pf / nvrt.PROGRAM_FILES[kind] / n
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b)
+        return 0
+
+    def install_hip(progress=None, cancelled=lambda: False):
+        record(("download", "hip"))
+        d = tmp_path / "home" / "runtimes" / "hip"
+        (d / "bin").mkdir(parents=True, exist_ok=True)
+        return d
+
+    def install_nvdisasm(progress=None, cancelled=lambda: False):
+        record(("download", "nvdisasm"))
+        exe = tmp_path / "home" / "tools" / "nvdisasm" / "bin" / "nvdisasm.exe"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ")
+        return exe
+    monkeypatch.setattr(nvrt, "fetch_installer", fetch_installer)
+    monkeypatch.setattr(nvrt, "run_installer", run_installer)
+    monkeypatch.setattr(components, "install_hip", install_hip)
+    monkeypatch.setattr(nvrt, "install_nvdisasm", install_nvdisasm)
+    return log, pf
+
+
+def test_setup_installs_video_effects_and_ar_with_no_click(app, engine, monkeypatch, tmp_path):
+    """Video Effects and AR: downloaded, installed by NVIDIA's own installers, found, checked and
+    saved, with nothing to do in OpenBroadcast but press Next; NVIDIA's installers are downloaded
+    first and each opens as soon as it has downloaded, before the long downloads."""
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log, pf = _video_runtimes(monkeypatch, tmp_path)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    w._go(1)
+    notes = " ".join(lb.text() for lb in w.stack.widget(1).findChildren(type(w.status)))
+    assert "opens each as soon as it has downloaded" in notes        # said before anything downloads
+    assert "outside NVIDIA's licence" in notes
+    w._go(1)
+    assert not w.next.isEnabled()                    # the page cannot be left while it works
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    downloads = [k for what, k in log if what == "download"]
+    assert downloads == ["vfx", "ar", "nvdisasm", "hip"]
+    # each installer downloaded once, by the download thread; opening it only checks it again
+    assert log.downloaders == [("vfx", "setup-downloads"), ("ar", "setup-downloads")]
+    assert [k for what, k in log if what == "open"] == ["vfx", "ar"]
+    for k in ("vfx", "ar"):
+        assert log.index(("open", k)) > log.index(("download", k))
+        where = (pf / nvrt.PROGRAM_FILES[k]).resolve()
+        assert Path(engine.state.setting(f"nvidia_{k}_dir")) == where           # used where installed
+        assert "every file verified" in w.comp_rows[k].text()
+        assert not (tmp_path / "dl" / f"{k}.exe").exists()                      # installed: not kept
+    assert w.status.text() == "Done." and not w._plan() and w.next.isEnabled()
+    assert "RTX" in w.comp_rows["afx"].text()
+    w.reject()
+
+
+def test_stop_ends_the_setup_and_it_does_not_restart_by_itself(app, engine, monkeypatch, tmp_path):
+    from openbroadcast.setup import components
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log, _ = _video_runtimes(monkeypatch, tmp_path)
+
+    def slow_hip(progress=None, cancelled=lambda: False):
+        log.append(("download", "hip"))
+        while not cancelled():
+            import time
+            time.sleep(0.01)
+        raise components.Cancelled()
+    monkeypatch.setattr(components, "install_hip", slow_hip)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    w._go(1)
+    w._go(1)
+    _wait(app, lambda: ("download", "hip") in log)
+    assert w.auto_btn.text() == "Stop" and w.auto_btn.isEnabled()
+    w.auto_btn.click()
+    _wait(app, lambda: not w._running and w._verified and not w._busy)
+    assert "stopped" in w.status.text()
+    assert w._plan() == ["hip"] and w.auto_btn.text() == "Set up automatically" and w.auto_btn.isEnabled()
+    assert engine.state.setting("nvidia_vfx_dir") and engine.state.setting("nvidia_ar_dir")
+    assert log.count(("download", "hip")) == 1                  # not started again by itself
+    w.reject()
+
+
+def test_a_declined_windows_prompt_is_said_plainly(app, engine, monkeypatch, tmp_path):
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log, _ = _video_runtimes(monkeypatch, tmp_path)
+
+    def declined(path):
+        e = OSError(22, "The operation was canceled by the user")
+        e.winerror = 1223
+        raise e
+    monkeypatch.setattr(nvrt, "run_installer", declined)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    w._go(1)
+    w._go(1)
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert "NVIDIA Video Effects: Windows' permission prompt was declined" in w.status.text()
+    assert "NVIDIA AR: Windows' permission prompt was declined" in w.status.text()
+    assert w._plan() == ["vfx", "ar"] and w.auto_btn.isEnabled()          # one press tries again
+    assert not engine.state.setting("nvidia_vfx_dir")
+    w.reject()
+
+
+def test_a_setup_finished_by_an_older_version_is_offered_once_more(app, engine, monkeypatch):
+    from openbroadcast.core import modes
+    from openbroadcast.ui import setup_wizard
+    old = {"setup_completed": True, "setup_revision": 0, "inference_mode": modes.NVIDIA_PREFERRED,
+           "nvidia_vfx_dir": "", "nvidia_ar_dir": ""}
+    assert setup_wizard.needs_setup_again(old)
+    assert not setup_wizard.needs_setup_again({**old, "inference_mode": modes.OPEN_ONLY})
+    assert not setup_wizard.needs_setup_again({**old, "setup_completed": False})   # first run instead
+    assert not setup_wizard.needs_setup_again({**old, "nvidia_vfx_dir": "C:/a", "nvidia_ar_dir": "C:/b"})
+    assert not setup_wizard.needs_setup_again({**old, "setup_revision": setup_wizard.SETUP_REVISION})
+    from types import SimpleNamespace
+    from openbroadcast.ui.main_window import MainWindow
+    opened = []
+    engine.state.update_settings(**old, show_walkthrough=False)
+    mw = SimpleNamespace(engine=engine, _open_setup=lambda: opened.append(1))
+    MainWindow._first_run(mw)
+    MainWindow._first_run(mw)
+    assert opened == [1]                                        # offered once, not at every start
+    assert engine.state.setting("setup_revision") == setup_wizard.SETUP_REVISION
 
 
 def test_mic_test_listens_live_and_the_effects_switch_chooses_what_is_heard(app, engine, monkeypatch):

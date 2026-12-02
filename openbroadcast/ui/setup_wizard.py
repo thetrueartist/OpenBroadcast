@@ -3,10 +3,13 @@
 1. This computer: GPU, driver, the bundled compatibility layer, what is already installed.
 2. Engine mode: NVIDIA preferred (recommended, experimental), NVIDIA only (strict), open models.
 3. Components: finds NVIDIA's runtimes on this computer and checks every file against NVIDIA's pinned
-   builds, then, with one button, does every permitted step that is still needed: AMD's HIP runtime
-   and NVIDIA's nvdisasm (downloaded and checked), and NVIDIA's own installers for the runtimes that
-   are missing (downloaded from NVIDIA, checked, and started so NVIDIA's installer shows NVIDIA's
-   licence). What cannot be automated, and why, is said on the page.
+   builds, then starts by itself every permitted step that is still needed: NVIDIA's own installers
+   for the runtimes that are missing (downloaded from NVIDIA, checked, and opened so that NVIDIA's
+   installer shows NVIDIA's licence and Windows asks for permission), and on an AMD GPU AMD's HIP
+   runtime and NVIDIA's nvdisasm (downloaded and checked). NVIDIA's installers open as soon as each
+   has downloaded, so the only questions come first; the long downloads continue meanwhile and after.
+   What it installs is found, checked and saved. What cannot be automated, and why, is said on the
+   page; the page before says what this page will download.
 4. Check: starts the NVIDIA worker and loads NVIDIA's models, showing what runs.
 
 The mode is saved only when the user finishes or picks it; closing the dialog changes nothing.
@@ -29,6 +32,20 @@ from .widgets import hline, label
 
 OK, MISSING = "✔", "✖"
 
+#: Raise when the setup can do something a finished earlier setup could not: an NVIDIA mode whose
+#: Video Effects or AR runtime is not set up is then offered the setup once more (needs_setup_again).
+#: 2: 1.1.3 installs NVIDIA's Video Effects and AR runtimes by itself (1.1.0 and 1.1.1 could not
+#: check any runtime, the list of NVIDIA's builds was missing from them).
+SETUP_REVISION = 2
+ERROR_CANCELLED = 1223              # Windows: the user declined the permission prompt
+
+
+def needs_setup_again(settings: dict) -> bool:
+    """A setup finished by an older version, in an NVIDIA mode, without NVIDIA's video runtimes."""
+    return (bool(settings.get("setup_completed")) and int(settings.get("setup_revision") or 0) < SETUP_REVISION
+            and modes.wants_nvidia(modes.mode(settings))
+            and not (settings.get("nvidia_vfx_dir") and settings.get("nvidia_ar_dir")))
+
 
 def text(s: str, obj: str = "", wrap: bool = True) -> QLabel:
     """A label for text that is already translated or is data (paths, names): not passed to tr()."""
@@ -43,6 +60,7 @@ class SetupWizard(QDialog):
     progress = Signal(str, int, int)
     finished_task = Signal(str, str)        # task, error ("" when it succeeded)
     verdicts_ready = Signal(object)         # {kind: Verdict or None}
+    installer_state = Signal(str)           # what NVIDIA's installer step is doing ("" when none)
 
     def __init__(self, engine, colors, parent=None):
         super().__init__(parent)
@@ -55,6 +73,8 @@ class SetupWizard(QDialog):
         self.report = components.report(engine.state.settings())
         self.verdicts: dict = {}
         self._verified = False
+        self._auto_started = False          # the components page starts the setup once by itself
+        self._result = ""                   # how the last setup run ended, shown once it is rechecked
         lay = QVBoxLayout(self)
         lay.setContentsMargins(26, 22, 26, 18)
         self.stack = QStackedWidget()
@@ -78,6 +98,7 @@ class SetupWizard(QDialog):
         self.progress.connect(self._on_progress)
         self.finished_task.connect(self._on_task_done)
         self.verdicts_ready.connect(self._on_verdicts)
+        self.installer_state.connect(self._on_installer_state)
         self._go(0)
 
     # -- pages -------------------------------------------------------------------------------------
@@ -145,8 +166,34 @@ class SetupWizard(QDialog):
             d = label(texts[m], "Faint", wrap=True)
             d.setContentsMargins(26, 0, 0, 8)
             wl.addWidget(d)
+        wl.addWidget(hline())
+        for n in self._next_notes():
+            wl.addWidget(text(n, "Faint"))
         wl.addStretch(1)
         return w
+
+    def _next_notes(self) -> list[str]:
+        """Said before Next: what the components page then does by itself, and NVIDIA's licence."""
+        if self.report.path == "amd":
+            return [
+                tr("With an NVIDIA mode, the next page sets up NVIDIA's engine by itself: it downloads NVIDIA's "
+                   "Video Effects and AR installers (2.1 GB) from NVIDIA and opens each as soon as it has "
+                   "downloaded, then AMD's HIP runtime (3.2 GB) from AMD and nvdisasm (50 MB) from NVIDIA. Each "
+                   "download is checked against its pinned SHA-256. In NVIDIA's installers, accept NVIDIA's "
+                   "licence and Windows' permission prompt yourself; {app} then finds, checks and uses what they "
+                   "install. Stop on that page pauses it.", app=APP_NAME),
+                tr("Licence (not something {app} can change, and not changed by accepting anything here): NVIDIA "
+                   "licenses its Audio Effects, Video Effects and AR runtimes, and nvdisasm, for systems with NVIDIA "
+                   "GPUs, and its licence prohibits replacing their CUDA libraries and translating their GPU code for "
+                   "other hardware. Running them on this AMD GPU is outside NVIDIA's licence; whether you may do it "
+                   "depends on your circumstances and local law. Details: docs/licensing.md.", app=APP_NAME),
+            ]
+        if self.report.path == "nvidia":
+            return [tr("With an NVIDIA mode, the next page downloads NVIDIA's installers for the runtimes that are "
+                       "missing from NVIDIA, checks each against its pinned SHA-256 and opens it. Accept NVIDIA's "
+                       "licence and Windows' permission prompt in it yourself; {app} then finds, checks and uses "
+                       "what it installed.", app=APP_NAME)]
+        return []
 
     def _page_components(self) -> QWidget:
         r = self.report
@@ -180,7 +227,7 @@ class SetupWizard(QDialog):
         self.auto_btn = QPushButton(tr("Set up automatically"))
         self.auto_btn.setObjectName("Primary")
         self.auto_btn.setEnabled(False)
-        self.auto_btn.clicked.connect(self._auto_setup)
+        self.auto_btn.clicked.connect(self._auto_clicked)
         hr.addWidget(self.auto_btn)
         self.status = text("", "Faint")
         hr.addWidget(self.status, 1)
@@ -188,27 +235,17 @@ class SetupWizard(QDialog):
         self.bar = QProgressBar()
         self.bar.hide()
         wl.addWidget(self.bar)
+        self.installer_label = text("", "EngineNvidia")
+        self.installer_label.hide()
+        wl.addWidget(self.installer_label)
         wl.addWidget(hline())
+        notes = self._next_notes()
         if r.path == "amd":
-            notes = [
-                tr("Licence (not something {app} can change, and not changed by accepting anything here): NVIDIA "
-                   "licenses its Audio Effects, Video Effects and AR runtimes, and nvdisasm, for systems with NVIDIA "
-                   "GPUs, and its licence prohibits replacing their CUDA libraries and translating their GPU code for "
-                   "other hardware. Running them on this AMD GPU is outside NVIDIA's licence; whether you may do it "
-                   "depends on your circumstances and local law. Details: docs/licensing.md.", app=APP_NAME),
-                tr("What the button does: downloads AMD's HIP runtime (about 3.2 GB) from AMD and nvdisasm (50 MB) from "
-                   "NVIDIA, and NVIDIA's Video Effects and AR installers from NVIDIA, each checked against its pinned "
-                   "SHA-256. NVIDIA's installers open one after the other: accept NVIDIA's licence in them yourself, "
-                   "and {app} finds and checks what they install.", app=APP_NAME),
+            notes.append(
                 tr("What cannot be automated: NVIDIA's Audio Effects installer checks for an NVIDIA RTX GPU and stops on "
                    "this computer, and {app} does not work around that check. If NVIDIA's Audio Effects runtime is "
                    "already on this computer, {app} finds and checks it; otherwise the audio effects are marked "
-                   "unavailable for NVIDIA's engine and say so.", app=APP_NAME),
-            ]
-        else:
-            notes = [tr("What the button does: downloads NVIDIA's installers for the runtimes that are missing from "
-                        "NVIDIA, checks each against its pinned SHA-256 and opens it. Accept NVIDIA's licence in the "
-                        "installer yourself; {app} then finds and checks what it installed.", app=APP_NAME)]
+                   "unavailable for NVIDIA's engine and say so.", app=APP_NAME))
         for n in notes:
             wl.addWidget(text(n, "Faint"))
         wl.addStretch(1)
@@ -235,7 +272,7 @@ class SetupWizard(QDialog):
         is used (nvidia_runtimes.secure). `folders` checks only the given {kind: folder}."""
         if self._busy:
             return
-        self._busy = True
+        self._set_busy(True)
         self.status.setText(tr("Checking NVIDIA's runtimes on this computer…"))
         settings = self.engine.state.settings()
         emit = lambda what, n, t: self.progress.emit(what, n, t)   # noqa: E731
@@ -257,13 +294,15 @@ class SetupWizard(QDialog):
         threading.Thread(target=work, name="setup-verify", daemon=True).start()
 
     def _on_verdicts(self, out: dict) -> None:
-        self._busy = False
+        self._set_busy(False)
         self._verified = True
         self.bar.hide()
-        self.status.setText("")
+        self.status.setText(self._result)
         self.verdicts.update(out)
         self._apply_verdicts()
         self._refresh_rows()
+        if not self._auto_started and self._plan() and self.stack.currentIndex() == 2:
+            self._auto_setup()                  # nothing to press: the previous page said what follows
 
     def _apply_verdicts(self) -> None:
         """Use every runtime that proved genuine and sits where no other user can change it. A folder
@@ -293,17 +332,19 @@ class SetupWizard(QDialog):
         return f"{MISSING} " + tr("not used: {detail} ({path})", detail=v.detail, path=v.path)
 
     def _plan(self) -> list[str]:
+        """What is still needed, NVIDIA's installers first: they are the only steps that ask the user
+        anything, so their questions come before the long downloads that need no one."""
         r, steps = self.report, []
-        if r.path == "amd":
-            if not r.hip:
-                steps.append("hip")
-            if not r.nvdisasm:
-                steps.append("nvdisasm")
         if r.path in ("amd", "nvidia"):
             for kind in nvrt.KINDS:
                 v = self.verdicts.get(kind)
                 if not (v and v.usable) and nvrt.installable(kind, self._vendor())[0]:
                     steps.append(kind)
+        if r.path == "amd":
+            if not r.nvdisasm:
+                steps.append("nvdisasm")
+            if not r.hip:
+                steps.append("hip")
         return steps
 
     def _refresh_rows(self) -> None:
@@ -323,42 +364,125 @@ class SetupWizard(QDialog):
             self.plan_label.setText(tr("Still needed: {items}", items=", ".join(names[x] for x in steps)))
         else:
             self.plan_label.setText(tr("Nothing else can be set up automatically on this computer."))
-        self.auto_btn.setEnabled(self._verified and bool(steps) and not self._busy)
+        if not self._running:
+            self.auto_btn.setText(tr("Set up automatically"))
+            self.auto_btn.setEnabled(self._verified and bool(steps) and not self._busy)
+
+    _running = False                         # the setup steps are running (the button stops them)
+
+    def _set_busy(self, busy: bool) -> None:
+        """While something runs the page cannot be left (Stop, or closing the window, ends it)."""
+        self._busy = busy
+        self.back.setEnabled(not busy and self.stack.currentIndex() > 0)
+        self.next.setEnabled(not busy)
+
+    def _auto_clicked(self) -> None:
+        if self._running:
+            self._cancel = True
+            self.auto_btn.setEnabled(False)
+            self.status.setText(tr("Stopping… An NVIDIA installer that is open finishes first."))
+        else:
+            self._auto_setup()
 
     def _auto_setup(self) -> None:
+        """Every step still needed, at once: one thread downloads (NVIDIA's installers first, then
+        nvdisasm and HIP) while another opens each NVIDIA installer as soon as it has downloaded and
+        waits for it, so the user answers NVIDIA's licence and Windows' prompt early and the long
+        downloads need no one. install() checks each installer's SHA-256 again just before it opens."""
         steps = self._plan()
-        if not steps:
+        if not steps or self._busy:
             return
+        self._auto_started = True
         self._cancel = False
-        self._busy = True
-        self.auto_btn.setEnabled(False)
+        self._result = ""
+        self._running = True
+        self._set_busy(True)
+        self.auto_btn.setText(tr("Stop"))
+        self.auto_btn.setEnabled(True)
         self.bar.show()
         vendor = self._vendor()
+        cancelled = lambda: self._cancel                            # noqa: E731
         emit = lambda what, n, t: self.progress.emit(what, n, t)   # noqa: E731
+        installers = [s for s in steps if s in nvrt.KINDS]
+        tools = [s for s in steps if s not in nvrt.KINDS]
+        ready = {k: threading.Event() for k in installers}
+        failed: set[str] = set()
+        errors: list[str] = []
 
-        def work():
-            errors = []
-            for step in steps:
+        def describe(step: str, e: Exception) -> str:
+            name = f"NVIDIA {nvrt.NAMES[step]}" if step in nvrt.KINDS else step       # product names
+            if getattr(e, "winerror", None) == ERROR_CANCELLED:
+                return tr("{name}: Windows' permission prompt was declined, so NVIDIA's installer did not run",
+                          name=name)
+            return f"{name}: {type(e).__name__}: {e}"
+
+        def downloads():
+            try:
+                for k in installers:
+                    try:
+                        nvrt.fetch_installer(k, emit, cancelled)
+                    except components.Cancelled:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        failed.add(k)
+                        errors.append(describe(k, e))
+                    finally:
+                        ready[k].set()
+                for step in tools:
+                    try:
+                        if step == "hip":
+                            dest = components.install_hip(emit, cancelled)
+                            self.engine.state.update_settings(hip_dir=str(dest))
+                        elif step == "nvdisasm":
+                            exe = nvrt.install_nvdisasm(emit, cancelled)
+                            self.engine.state.update_settings(nvdisasm_path=str(exe))
+                    except components.Cancelled:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(describe(step, e))
+            except components.Cancelled:
+                errors.append(tr("stopped; downloads resume where they stopped next time"))
+            finally:
+                for ev in ready.values():
+                    ev.set()
+
+        def installs():
+            for k in installers:
+                if len(installers) > 1 or tools:
+                    self.installer_state.emit(tr("Downloading NVIDIA's {name} installer; it opens when it has "
+                                                 "downloaded.", name=nvrt.NAMES[k]))
+                ready[k].wait()
+                if self._cancel:
+                    break
+                if k in failed:
+                    continue
+                self.installer_state.emit(tr("NVIDIA's {name} installer is open: accept NVIDIA's licence and "
+                                             "Windows' permission prompt in it. {app} continues when it closes.",
+                                             name=nvrt.NAMES[k], app=APP_NAME))
                 try:
-                    if step == "hip":
-                        dest = components.install_hip(emit, lambda: self._cancel)
-                        self.engine.state.update_settings(hip_dir=str(dest))
-                    elif step == "nvdisasm":
-                        exe = nvrt.install_nvdisasm(emit, lambda: self._cancel)
-                        self.engine.state.update_settings(nvdisasm_path=str(exe))
-                    else:
-                        self.progress.emit(tr("Downloading NVIDIA's {name} installer", name=nvrt.NAMES[step]), 0, 0)
-                        v = nvrt.install(step, vendor, emit, lambda: self._cancel)
-                        if v is None or not v.usable:
-                            errors.append(tr("NVIDIA {name}: the installer closed without installing it",
-                                             name=nvrt.NAMES[step]))
+                    v = nvrt.install(k, vendor, None, cancelled)
+                    if v is None or not v.usable:
+                        errors.append(tr("NVIDIA {name}: the installer closed without installing it",
+                                         name=nvrt.NAMES[k]))
                 except components.Cancelled:
-                    errors.append(tr("cancelled; downloads resume where they stopped next time"))
                     break
                 except Exception as e:  # noqa: BLE001
-                    errors.append(f"{step}: {type(e).__name__}: {e}")
-            self.finished_task.emit("auto", "; ".join(errors))
+                    errors.append(describe(k, e))
+            self.installer_state.emit("")
+
+        def work():
+            threads = [threading.Thread(target=f, name=f"setup-{f.__name__}", daemon=True)
+                       for f in (downloads, installs)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.finished_task.emit("auto", "; ".join(dict.fromkeys(errors)))
         threading.Thread(target=work, name="setup-auto", daemon=True).start()
+
+    def _on_installer_state(self, what: str) -> None:
+        self.installer_label.setText(what)
+        self.installer_label.setVisible(bool(what))
 
     def _on_progress(self, what: str, n: int, total: int) -> None:
         if total:
@@ -372,12 +496,16 @@ class SetupWizard(QDialog):
             self.bar.show()
 
     def _on_task_done(self, task: str, error: str) -> None:
-        self._busy = False
+        self._running = False
+        self._set_busy(False)
         self.bar.hide()
+        self.installer_label.hide()
+        self.auto_btn.setText(tr("Set up automatically"))
+        self.auto_btn.setEnabled(False)
         self.report = components.report(self.engine.state.settings())
-        self.status.setText(error or tr("Done."))
+        self._result = error or tr("Done.")
         self._verified = False
-        self._verify_all()
+        self._verify_all()                  # finds, checks and saves what was installed
 
     def _choose_runtime(self, kind: str) -> None:
         if self._busy:
@@ -441,7 +569,7 @@ class SetupWizard(QDialog):
         if d < 0 and self.stack.currentIndex() == 3 and self._chosen_mode() == modes.OPEN_ONLY:
             i = 1
         if i >= self.stack.count():
-            self.engine.state.update_settings(setup_completed=True)
+            self.engine.state.update_settings(setup_completed=True, setup_revision=SETUP_REVISION)
             self.accept()
             return
         i = max(0, i)
@@ -450,7 +578,8 @@ class SetupWizard(QDialog):
             self._verify_all()
         if i == 3:
             self._start_check()
-        self.back.setEnabled(i > 0)
+        self.back.setEnabled(i > 0 and not self._busy)
+        self.next.setEnabled(not self._busy)
         self.next.setText(tr("Finish") if i == self.stack.count() - 1 else tr("Next"))
         self.dots.setText("  ".join("●" if k == i else "○" for k in range(self.stack.count())))
 

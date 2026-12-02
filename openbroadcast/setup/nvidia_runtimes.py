@@ -3,8 +3,10 @@ are NVIDIA's unmodified files, and getting them installed the way NVIDIA distrib
 
 Finding: the folders NVIDIA's installers use (their registry entries, the variables they set, their
 default folders), folders set for OpenBroadcast, folders the compatibility test tools lay out
-(`<drive>:\\maxine\\afx-ampere`, `...\\video\\vfx`, `...\\video\\ar`) and, a few levels deep, the
-user's Downloads, Desktop and Documents.
+(`<drive>:\\maxine\\afx-ampere`, `...\\video\\vfx`, `...\\video\\ar`), an installed folder copied to
+the root of a drive (`<drive>:\\NVIDIA Audio Effects SDK`) and, a few levels deep, the user's
+Downloads, Desktop and Documents and any USB drive (a runtime installed on a PC with an NVIDIA GPU and
+brought over: docs/nvidia-runtimes.md).
 
 Proving: every library and model is compared with the SHA-256 of the file NVIDIA's pinned installer
 installs (nvidia_runtimes.json, made by scripts/nvidia_manifest.py; hashes only). Only a runtime
@@ -133,6 +135,21 @@ def _drives() -> list[Path]:
     return [Path(r) for r in roots if k32.GetDriveTypeW(r) == 3]      # local fixed disks only
 
 
+def _removable_drives() -> list[Path]:
+    """USB drives and memory cards that hold media."""
+    if sys.platform != "win32":
+        return []
+    k32 = ctypes.windll.kernel32
+    mask = k32.GetLogicalDrives()
+    roots = [f"{chr(65 + i)}:\\" for i in range(2, 26) if mask >> i & 1]
+    old = ctypes.c_uint()
+    k32.SetThreadErrorMode(0x0001, ctypes.byref(old))      # an empty card reader: no "insert a disk" box
+    try:
+        return [Path(r) for r in roots if k32.GetDriveTypeW(r) == 2 and os.path.isdir(r)]
+    finally:
+        k32.SetThreadErrorMode(old.value, None)
+
+
 def _user_folders() -> list[Path]:
     home = Path.home()
     return [home / n for n in ("Downloads", "Desktop", "Documents")]
@@ -172,6 +189,7 @@ def candidates(kind: str, settings: Optional[dict] = None, search_user_folders: 
     raw.append(str(data_dir() / "runtimes" / kind))
     for drive in _drives():
         raw += [str(drive / rel) for rel in TEST_LAYOUTS[kind]]
+        raw.append(str(drive / Path(PROGRAM_FILES[kind]).name))      # an installed folder, copied
     found: list[Path] = []
     seen: set[str] = set()
 
@@ -193,6 +211,10 @@ def candidates(kind: str, settings: Optional[dict] = None, search_user_folders: 
             if root.is_dir():
                 for d in _walk(root, main, 4, budget):
                     add(d)
+        budget = [600]                                     # USB drives can be slow: a shallow look
+        for root in _removable_drives():
+            for d in _walk(root, main, 2, budget):
+                add(d)
     return found
 
 

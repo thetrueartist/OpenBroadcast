@@ -153,8 +153,14 @@ class MainWindow(QMainWindow):
         SetupWizard(self.engine, self.c, self).exec()
 
     def _first_run(self) -> None:
-        """The setup first (it prepares NVIDIA's engine and asks for the mode), then the tour."""
-        if not self.engine.state.setting("setup_completed", False):
+        """The setup first (it prepares NVIDIA's engine and asks for the mode), then the tour. A setup
+        finished by an older version that could not install what this one can is offered once more."""
+        from .setup_wizard import SETUP_REVISION, needs_setup_again
+        settings = self.engine.state.settings()
+        if not settings.get("setup_completed", False):
+            self._open_setup()
+        elif needs_setup_again(settings):
+            self.engine.state.update_settings(setup_revision=SETUP_REVISION)       # offered once
             self._open_setup()
         if self.engine.state.setting("show_walkthrough", True):
             WalkthroughDialog(self.engine, self.c, self).exec()
