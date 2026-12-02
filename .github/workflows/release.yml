@@ -12,6 +12,10 @@ on:
       version:
         description: "version without the v, e.g. 1.0.0"
         required: true
+      prerelease:
+        description: "mark as a pre-release (experimental builds)"
+        type: boolean
+        default: true
 
 # read-only by default; only the publish job may write (create the release)
 permissions:
@@ -83,7 +87,8 @@ jobs:
         with:
           tag_name: v${{ inputs.version }}
           target_commitish: ${{ github.sha }}
-          name: OpenBroadcast ${{ inputs.version }}
+          name: OpenBroadcast ${{ inputs.version }}${{ inputs.prerelease && ' (experimental)' || '' }}
+          prerelease: ${{ inputs.prerelease }}
           body_path: docs/release-notes/${{ inputs.version }}.md
           files: |
             assets/OpenBroadcast-Setup-*.exe

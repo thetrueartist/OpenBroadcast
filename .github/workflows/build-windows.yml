@@ -108,3 +108,53 @@ jobs:
           path: |
             dist/OpenBroadcast-Setup-*.exe
             dist/OpenBroadcast-portable-win64.zip
+
+  # the installer on a clean Windows machine without developer tools: install, run, uninstall; and an
+  # upgrade from the previous release
+  installer-test:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OpenBroadcast-windows
+          path: dl
+      - name: Clean install, self-tests, uninstall; then upgrade from 1.0.0 and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = (Get-ChildItem dl\OpenBroadcast-Setup-*.exe | Select-Object -First 1).FullName
+          $dir = Join-Path $env:LOCALAPPDATA "Programs\OpenBroadcast"
+          $flags = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER"
+          function Check-Installed {
+            if (-not (Test-Path "$dir\OpenBroadcast.exe")) { throw "not installed in $dir" }
+            $out = & "$dir\OpenBroadcastCLI.exe" --selftest
+            $rep = ($out -join "`n") | ConvertFrom-Json
+            $c = $rep.compatibility_layer
+            if (-not ($c.zluda -and $c.translator)) { throw "compatibility layer missing after install" }
+            if ($c.translator_version -notmatch "^0\.") { throw "installed translator did not run: $($c.translator_version)" }
+            $w = & "$dir\OpenBroadcastCLI.exe" --worker-selftest
+            $w
+            if ($LASTEXITCODE -ne 0) { throw "the installed app could not start its worker" }
+            return $rep.version
+          }
+          function Uninstall {
+            Start-Process -Wait "$dir\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+            Start-Sleep -Seconds 3
+            if (Test-Path "$dir\OpenBroadcast.exe") { throw "uninstall left the app behind" }
+            if (Test-Path "$dir\_internal\compat") { throw "uninstall left the compatibility layer behind" }
+          }
+          # 1. clean install
+          Start-Process -Wait $setup -ArgumentList $flags
+          $v = Check-Installed
+          Write-Host "installed $v"
+          Uninstall
+          # 2. upgrade from the published 1.0.0
+          Invoke-WebRequest "https://github.com/thetrueartist/OpenBroadcast/releases/download/v1.0.0/OpenBroadcast-Setup-1.0.0.exe" -OutFile old.exe
+          Start-Process -Wait .\old.exe -ArgumentList $flags
+          if (-not (Test-Path "$dir\OpenBroadcast.exe")) { throw "1.0.0 did not install" }
+          Start-Process -Wait $setup -ArgumentList $flags
+          $v2 = Check-Installed
+          if ($v2 -ne $v) { throw "after the upgrade the app reports $v2, not $v" }
+          Uninstall
+          Write-Host "clean install, upgrade from 1.0.0 and uninstall: ok"

@@ -7,6 +7,7 @@
   openbroadcast --download-models
   openbroadcast --process FILE --effects noise_removal,background_blur [--out DIR]
   openbroadcast --selftest      quick environment report
+  openbroadcast --worker-selftest   start the NVIDIA worker with its test stand-in (launch and transport)
 """
 from __future__ import annotations
 
@@ -22,7 +23,8 @@ def _selftest() -> int:
     from .core import inference, models
     from .core.log import setup_logging
     setup_logging()
-    rep = {"python": sys.version.split()[0], "platform": sys.platform,
+    from .branding import APP_VERSION
+    rep = {"version": APP_VERSION, "python": sys.version.split()[0], "platform": sys.platform,
            "providers": inference.available_providers(), "backend": inference.describe_backend(),
            "adapters": inference.list_dml_adapters(), "models": {m.key: m.available for m in models.status()}}
     try:
@@ -65,6 +67,32 @@ def _selftest() -> int:
     return 0
 
 
+def _worker_selftest() -> int:
+    """Start the NVIDIA worker the way the app does and pass audio and a frame through it, with the
+    worker's test stand-in instead of NVIDIA's runtimes: checks the process launch and the transport
+    of an installed build. Not a test of NVIDIA's models or of any GPU."""
+    import numpy as np
+    from .nvidia.worker.client import AudioProxy, LaunchSpec, VideoProxy, WorkerClient, default_command
+    rep: dict = {"command": default_command()}
+    c = WorkerClient(LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1"}))
+    try:
+        rep["hello"] = c.start(timeout=120)
+        a = AudioProxy(c, "noise_removal", "")
+        x = np.linspace(-0.5, 0.5, 480, dtype=np.float32)
+        t = time.perf_counter()
+        y = a.process(x)
+        rep["audio_ok"] = bool(np.allclose(y, x * 0.5))
+        rep["audio_ms"] = round((time.perf_counter() - t) * 1000, 3)
+        f = np.full((720, 1280, 3), 200, np.uint8)
+        rep["video_ok"] = bool(np.array_equal(VideoProxy(c, "").denoise(f, 0.5), f // 2))
+    except Exception as e:  # noqa: BLE001
+        rep["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        c.stop()
+    print(json.dumps(rep, indent=2, default=str))
+    return 0 if rep.get("audio_ok") and rep.get("video_ok") else 1
+
+
 def _process_cli(args) -> int:
     from .core.log import setup_logging
     from .files.processor import FileProcessor
@@ -84,6 +112,8 @@ def _process_cli(args) -> int:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--worker-selftest"]:
+        return _worker_selftest()
     if argv[:1] == ["--nvidia-worker"]:
         # the NVIDIA worker process (openbroadcast/nvidia/worker), started by the app itself
         from .nvidia.worker.server import main as worker_main

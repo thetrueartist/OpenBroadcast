@@ -1,6 +1,49 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (experimental)
+
+OpenBroadcast now carries and manages the compatibility layer for NVIDIA's runtimes on AMD GPUs,
+instead of leaving it to developer scripts. The NVIDIA path is experimental: it has not yet run on
+an AMD GPU, and the in-app hardware test is how it gets validated.
+
+### NVIDIA engine
+
+* **Bundled compatibility layer:** the installer carries the patched ZLUDA and the SASS translator as
+  an executable (NvidiaTranslator, pinned at a revision that passed its validation gates). No
+  Python, Git, Rust or terminal is needed to use it.
+* **NVIDIA worker process:** NVIDIA's runtimes run in a separate process, under ZLUDA on AMD GPUs,
+  configured by the app (translator hook, translation cache, nvdisasm, HIP runtime). A crash or hang
+  ends the worker, not the app; it restarts with backoff. Audio and video travel through shared
+  memory.
+* **Modes:** NVIDIA preferred, NVIDIA only (strict: never an open model, failures shown with their
+  reason) and open models only, chosen in the setup and in Settings. Profiles from 1.0 that chose
+  NVIDIA's engine keep NVIDIA first; others are asked.
+* **First-launch setup:** detects the GPU and driver, downloads AMD's HIP runtime (pinned by
+  SHA-256), finds NVIDIA's runtimes and nvdisasm where they are installed, and checks the engine.
+  NVIDIA's files are neither included nor downloaded for AMD GPUs (docs/licensing.md).
+* **In-app hardware test** (Settings › Effects engine): GPU and CUDA driver, the translator's test
+  kernels on the GPU, each NVIDIA model (audio scored against a clean reference), the app's
+  pipelines in NVIDIA only mode, GPU load and memory, resumable, with a redacted export.
+* **More of NVIDIA's models:** noise and echo removal together use NVIDIA's combined
+  dereverb+denoiser model; video super resolution uses NVIDIA SuperRes; consecutive NVIDIA video
+  effects run as one GPU pass (one upload, one download, one worker call per frame).
+* **Translation cache:** translated GPU modules are kept per user and reused, keyed by the module,
+  the translator's version and source, nvdisasm's hash and the target.
+
+### Translator (NvidiaTranslator, pinned)
+
+* Corrupted GPU modules are refused instead of crashing the translator; nvdisasm runs with time,
+  memory and output limits (a corrupted 5 KB module made it allocate 13 GB); fatbinary
+  decompression is bounded.
+* PTX output is byte-identical on Windows (it used to get CRLF line endings).
+* Baseline and validation gates recorded; every gate passes at the pinned revision.
+
+### Changed
+
+* The agent gateway is off until enabled in Settings.
+* Robust Video Matting (GPL-3.0) is no longer bundled or downloaded automatically.
+
+## 1.0.0 follow-up fixes (included in 1.1.0)
 
 ### Security
 
