@@ -64,6 +64,8 @@ model is producing the output: per-effect reporting names the engine that actual
   redesign around open models. No cosmetic or unrelated features ahead of the objective.
 - **Commits.** Authored as the repository owner, short plain messages, no AI co-author or session
   trailers. No model identifiers in commits or code.
+- **Branches.** Work goes on `develop` (then `main` when the owner merges it). Use plain, real branch
+  names; never generated ones.
 - **Releases.** Through the Release workflow (`.github/workflows/release.yml`).
 
 ## Open decision (owner)
