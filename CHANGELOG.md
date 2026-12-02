@@ -17,6 +17,18 @@
 * Audio Effects is unchanged: on an NVIDIA RTX GPU its installer runs as NVIDIA ships it; on any
   other GPU it is not offered, because it checks the GPU.
 
+### Security review fixes
+
+* Searching for NVIDIA's runtimes on USB drives, drive roots and in the user's folders no longer
+  follows symbolic links: a link there can point at a network share, and following it would connect
+  to that share as the user. A pinned file that is a link is never opened and counts as changed.
+* Copying a runtime into the user's folder stops at each file's pinned size, and licence documents
+  are copied only when small and not links, so another user's folder cannot fill the user's drive.
+* The quick summary on the setup's first page no longer searches the user's folders and USB drives
+  (the full search runs in the background on the Components page).
+* The microphone test stops playing the microphone when it is closed with Esc.
+* After **Stop**, the setup's check of what was installed is no longer cancelled by that Stop.
+
 ### Licensing
 
 * `docs/licensing.md` now states which licence each pinned runtime ships with: NVIDIA's Software
