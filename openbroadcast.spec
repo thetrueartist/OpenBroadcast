@@ -25,7 +25,7 @@ if os.path.isdir("vcam"):
 if os.path.isdir("skills"):
     datas.append(("skills", "skills"))
 # the compatibility layer for NVIDIA's runtimes on AMD GPUs: the patched ZLUDA (CI's zluda-windows
-# build) and the translator executable (built from vendor/nvidiatranslator). The app finds them in
+# build) and the translator executable (the pinned build in translator/). The app finds them in
 # compat/ (openbroadcast/nvidia/runtime_env.py); CI fails the build if either is missing.
 for sub in ("zluda", "sasslift"):
     src = os.path.join("build", "compat", sub)

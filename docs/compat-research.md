@@ -343,7 +343,7 @@ done that; section 6 explains why.
 Section 5a shows that the remaining blocker for the denoiser is kernels that exist only as Ampere
 machine code, with no PTX for ZLUDA to translate. Whether those particular kernels may be translated is
 a licensing question (section 6). Translating SASS in general is a separate, general-purpose problem,
-and the SASS translator (now NvidiaTranslator, pinned in `vendor/nvidiatranslator`) addresses it: a translator from `sm_86` SASS to PTX, developed and tested only
+and the SASS translator (now NvidiaTranslator, consumed as a pinned build) addresses it: a translator from `sm_86` SASS to PTX, developed and tested only
 against CUDA kernels written for this project and compiled with NVIDIA's public nvrtc, ptxas and
 nvdisasm. It contains no model weights, no kernels taken from any product and no decryption.
 

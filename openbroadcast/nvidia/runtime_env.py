@@ -3,8 +3,8 @@
 What the installer bundles (under the application's folder):
 
     compat/zluda/      patched ZLUDA: zluda.exe and its CUDA-library replacements (MIT/Apache-2.0)
-    compat/sasslift/   the translator as an executable (sasslift.exe), built from the pinned
-                       NvidiaTranslator revision in vendor/nvidiatranslator
+    compat/sasslift/   the translator as an executable (sasslift.exe): NvidiaTranslator's own CI
+                       build at the commit pinned in translator/PIN.json
 
 What the setup places in the user's data folder (components that may not be bundled, or are too
 large to bundle; see docs/licensing.md):

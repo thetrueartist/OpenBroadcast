@@ -1,3 +1,2 @@
-# the pinned translator is checked byte for byte against vendor/nvidiatranslator/SHA256SUMS:
-# never convert its line endings
-vendor/** -text
+# the pinned translator build is checked byte for byte against translator/PIN.json
+translator/*.zip binary

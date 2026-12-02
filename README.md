@@ -27,7 +27,7 @@ counted as NVIDIA's.
 | **The app** | Effects, Live/Files/Settings pages, virtual camera, microphone and speakers, MCP gateway. Runs each effect on NVIDIA's model or an open model, as you choose, and every effect says which ran it |
 | **Compatibility layer** (bundled) | Patched [ZLUDA](https://github.com/vosen/ZLUDA) (CUDA on AMD GPUs) and the SASS translator executable, which ZLUDA calls for NVIDIA GPU code that ships without PTX |
 | **NVIDIA worker** | A separate process that hosts NVIDIA's runtimes (under ZLUDA on AMD), so a crash or hang there never takes the app down |
-| **SASS translator** | NvidiaTranslator, a separate general-purpose GPU binary translator (private repository), pinned in `vendor/nvidiatranslator` after passing its validation gates ([docs/translator.md](docs/translator.md)) |
+| **SASS translator** | NvidiaTranslator, a separate general-purpose GPU binary translator (private repository), consumed here as its CI's executable at a commit that passed its validation gates (`translator/`) ([docs/translator.md](docs/translator.md)) |
 
 <p align="center"><img src="docs/screenshots/live-camera.png" width="900"
 alt="Live page with background blur on the camera; the effect card names the engine that ran it"></p>
@@ -263,7 +263,7 @@ python -m pytest -q
 
 Dependencies of the Windows build are locked with wheel hashes in `locks/` (regenerate with
 `python scripts/lock_requirements.py`), and every other download is pinned; the translator is
-re-pinned only with `scripts/vendor_translator.py` and a passing gate run; see
+re-pinned only with `scripts/pin_translator.py` and a passing gate run; see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 A release is made by running the **Release** workflow (Actions › Release › Run workflow) with the

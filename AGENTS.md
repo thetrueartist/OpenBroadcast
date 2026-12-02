@@ -11,8 +11,8 @@ seamless desktop application, wherever that is technically and legally permissib
 
 - **NvidiaTranslator** (`sasslift`) is a separate, general-purpose GPU binary translator in its own
   private repository, `thetrueartist/NvidiaTranslator`. OpenBroadcast is its first practical
-  application. OpenBroadcast consumes a **pinned, reproducible revision** of it (`vendor/`); it does
-  not maintain its own copy. Translator changes are made, tested and committed in that repository
+  application. OpenBroadcast consumes a **pinned, reproducible build** of it (`translator/`, from the
+  translator's CI); it keeps no copy of its source. Translator changes are made, tested and committed in that repository
   first, and the pin advances only after the translator's validation gates pass.
 - **Open-source replacement models** are a secondary, independent backend and the fallback. They are
   not the primary deliverable, never count as NVIDIA inference, and never count toward NVIDIA
@@ -56,9 +56,11 @@ model is producing the output: per-effect reporting names the engine that actual
 - **Tests.** Do not delete, weaken, skip or rewrite tests to obtain a pass. Do not loosen numerical
   tolerances without a documented technical justification. Do not change expected outputs to match
   an incorrect implementation.
-- **Translator pin.** Never advance `vendor/nvidiatranslator` to a revision that has not passed the
-  translator's gates (its test suite, `validate`, saved regressions, fuzzing, AMD offline compiles;
-  see `docs/baseline/` in NvidiaTranslator). Do not edit vendored files here.
+- **Translator pin.** OpenBroadcast consumes the translator's CI build (`translator/`), never its
+  source, and no credential for its repository goes into anything built or distributed. Never advance
+  the pin to a revision that has not passed the translator's gates (its test suite, `validate`, saved regressions, fuzzing, AMD offline compiles;
+  see `docs/baseline/` in NvidiaTranslator). Never edit or rebuild the pinned zip here; pin a new
+  build with `scripts/pin_translator.py`.
 - **Privacy.** NvidiaTranslator stays private until the owner decides otherwise.
 - **Scope.** No general SASS coverage expansion unless a specific defect blocks OpenBroadcast. No
   redesign around open models. No cosmetic or unrelated features ahead of the objective.
@@ -83,7 +85,7 @@ Until the owner decides, do not add automatic download or unpacking of NVIDIA's 
 |---|---|
 | `openbroadcast/` | The application (PySide6). `nvidia/` NVIDIA runtime bindings, `audio/` and `video/` pipelines, `core/engines.py` engine reporting, `ui/` interface. |
 | `compat/` | Compatibility tooling: ZLUDA build (`build_zluda_windows.py`, `zluda-patches/`), pinned downloads (`pins.py`), hardware validation (`amd_validation.py`), harnesses. |
-| `vendor/nvidiatranslator/` | The pinned translator revision with its hash manifest. |
+| `translator/` | The pinned translator build (`sasslift-win64.zip`) and `PIN.json`. |
 | `installer/` | Inno Setup script. |
 | `locks/` | Hash-locked Python dependencies. |
 | `.github/workflows/` | CI, Windows build, ZLUDA build, release. |

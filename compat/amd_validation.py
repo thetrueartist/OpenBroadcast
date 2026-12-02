@@ -55,8 +55,7 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-import translator  # noqa: E402  (the pinned NvidiaTranslator, importable as sasslift)
-SELFTEST = translator.SELFTEST
+import translator  # noqa: E402  (the pinned NvidiaTranslator executable)
 
 
 def run(cmd: list, log: Path, timeout: float | None = None) -> int:
@@ -121,13 +120,14 @@ def environment_problems(env: dict, simulate: bool) -> list[str]:
 # -- step 3 ------------------------------------------------------------------------------------
 
 def translator_selftest(cache: Path) -> dict:
-    from sasslift import translate_module as tm
-    from sasslift.toolchain import fetch_nvdisasm
-    nvd = fetch_nvdisasm(cache, quiet=False)
-    tr = tm.translate(SELFTEST.read_bytes(), nvd)
-    ok = tr.status == "translated" and sorted(k.name for k in tr.kernels) == ["ka", "kb"]
-    return {"ok": ok, "nvdisasm": str(nvd), "status": tr.status, "reason": tr.reason,
-            "kernels": [k.name for k in tr.kernels], "seconds": round(tr.seconds, 3)}
+    nvd = translator.fetch_nvdisasm(cache, quiet=False)
+    r = subprocess.run([str(translator.executable()), "translate", str(translator.selftest_cubin()),
+                        "--nvdisasm", str(nvd), "--out", os.devnull], capture_output=True, text=True, timeout=300)
+    rep = json.loads((r.stderr or "{}").strip().splitlines()[-1] or "{}")
+    kernels = sorted(k.get("name") for k in rep.get("kernels", []))
+    ok = r.returncode == 0 and rep.get("status") == "translated" and kernels == ["ka", "kb"]
+    return {"ok": ok, "nvdisasm": str(nvd), "status": rep.get("status"), "reason": rep.get("reason"),
+            "kernels": kernels, "seconds": rep.get("seconds")}
 
 
 # -- step 6 ------------------------------------------------------------------------------------
@@ -478,7 +478,8 @@ def main() -> int:
         print("4. part A: the translator corpus on the GPU" + (" (SIMULATED)" if a.simulate else ""))
 
         def part_a():
-            cmd = [sys.executable, "-m", "sasslift", "windows-hw-test", "--dir", root / "part_a_work"]
+            cmd = [translator.executable(), "windows-hw-test", "--corpus", translator.corpus(),
+                   "--dir", root / "part_a_work"]
             cmd += ["--simulate"] if a.simulate else ["--zluda", zluda, "--skip-build"]
             rc = run(cmd, logs / "part_a.log")
             work = root / "part_a_work"

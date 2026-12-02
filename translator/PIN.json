@@ -1,0 +1,33 @@
+{
+ "repository": "thetrueartist/nvidiatranslator (private)",
+ "commit": "66c73eba09b516ec733b54ee7f0f6b5826ca61ad",
+ "pinned": "2026-12-02",
+ "artifact": {
+  "name": "sasslift-Windows",
+  "ci_run": 46778551164,
+  "sha256": "36296fa1b380d90ef88cd2bfbcd3d86ecdae169dabe1dda348d60c2a1522cff6",
+  "size": 23020571
+ },
+ "build": {
+  "version": "0.1.0",
+  "source_digest": "4d8b70f4f9dcb2d244f3c10ea7d71e4f3226ee53c6a76ee0b813a0167e5abe10",
+  "commit": "66c73eba09b516ec733b54ee7f0f6b5826ca61ad",
+  "dirty": false
+ },
+ "gates": {
+  "result": "pass",
+  "baseline": "docs/baseline/2026-12-01",
+  "summary": {
+   "tests": "pass",
+   "differential validation": "pass",
+   "saved regressions": "pass",
+   "fuzzing": "pass",
+   "AMD offline compilation": "pass",
+   "coverage": "pass",
+   "corpus and expected outputs": "pass",
+   "lift time per SASS instruction": "pass",
+   "lifted PTX size relative to NVIDIA's": "pass",
+   "lifted PTX lines per SASS instruction": "pass"
+  }
+ }
+}

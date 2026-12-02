@@ -5,21 +5,30 @@ GPU machine code (Ampere SASS) to PTX, which ZLUDA calls when NVIDIA's runtimes 
 that carries no PTX. The translator is developed, tested and documented in its own repository;
 OpenBroadcast keeps no copy of its own.
 
-## The pinned revision
+## The pinned build
 
-`vendor/nvidiatranslator` holds one revision, unmodified, with:
+OpenBroadcast consumes the translator as a build, never as source. `translator/` holds:
 
-- `PIN.json`: the commit, and the result of the translator's validation gates at that commit;
-- `SHA256SUMS`: every vendored file; `tests/test_vendor.py` fails if one is edited in place.
+- `sasslift-win64.zip`: the translator's self-contained Windows executable, built by the
+  translator's own CI (its `frozen` job, from hash-locked build inputs, with LF checkouts so the
+  build does not depend on the runner's line endings);
+- `PIN.json`: the commit, the CI run and artifact it came from, the artifact's SHA-256 and size, the
+  build record inside it (version, commit, source digest, clean checkout) and the result of the
+  translator's validation gates at that commit.
 
-`scripts/vendor_translator.py` replaces the pin. It takes the commit with `git archive` (uncommitted
-changes never reach it) and refuses a revision whose gate run failed or was made on a modified
-checkout. CI runs the pinned revision's own tests.
+`tests/test_translator_pin.py` checks that the zip matches the pin, that its build record names the
+pinned commit from a clean checkout, that it carries the translator's licence, notices and kernel
+corpus, that the gates passed, and that no translator source has crept back into this repository.
 
-The installer carries the translator as an executable (`compat/sasslift/sasslift.exe` in the
-installed application), built in CI from the pinned source with the translator's own build script
-(`packaging/build_exe.py`), which checks that it translates the self-test module exactly as the
-source does.
+`scripts/pin_translator.py --commit SHA --gates gates.json` replaces the pin. It is run by a
+maintainer with access to the translator's private repository, using their own `gh` login; no
+credential is stored here or in anything OpenBroadcast builds. It refuses a commit unless the gate
+run passed on a clean checkout of exactly that commit, a successful CI run built that commit, and
+the artifact's build record and GitHub's digest both match.
+
+The Windows build (`.github/workflows/build-windows.yml`) checks the zip against `PIN.json`, unpacks
+it into the application as `compat/sasslift/`, and checks that `sasslift.exe version` reports the
+pinned commit. Hardware-test tools in `compat/` use the same executable (`compat/translator.py`).
 
 ## The gates
 
@@ -30,9 +39,16 @@ mismatch and no more refusals; every corpus kernel still compiling for gfx1201; 
 its validated status; the corpus and its expected outputs unchanged; speed and code size within
 review thresholds.
 
-The current pin (`2169a96`) passed all of them: 214 tests, 60/60 kernels validated, 41/41 saved
+The current pin (`66c73eb`) passed all of them: 214 tests (one Windows-only test skipped on the
+Linux gate machine; it runs in the translator's Windows CI), 60/60 kernels validated, 41/41 saved
 regressions, 395 of 400 fuzzed kernels translated with 0 mismatches and 5 refusals (as the
-baseline), 90/90 kernels compiled for gfx1201, 87 of 169 Ampere mnemonics validated.
+baseline), 90/90 kernels compiled for gfx1201, 87 of 169 Ampere mnemonics validated, lifted code
+size unchanged, lift time per instruction 13.9 to 15.4 µs (within the review threshold). Because
+that figure rose over three gate runs, the pinned commit and the baseline commit were benchmarked
+again side by side on the same machine in three alternating rounds: 14.9 and 14.1 µs on average,
+with ±8% between rounds and the pinned commit faster in one of them. The lifter, peephole and SASS
+parser the benchmark times are identical in the two commits, so the difference is measurement
+noise on a shared machine, not a regression.
 
 None of this involved a GPU: compilation for gfx1201 shows ZLUDA accepts the PTX, not that it
 computes the right results. The in-app hardware test runs the translator's corpus on the GPU.

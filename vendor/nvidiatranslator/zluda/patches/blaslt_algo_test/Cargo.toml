@@ -1,9 +1,0 @@
-[package]
-name = "blaslt_algo_test"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-cuda_types = { path = "../vosen_ZLUDA/cuda_types" }
-
-[workspace]

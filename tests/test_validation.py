@@ -14,7 +14,15 @@ from openbroadcast.nvidia.worker.client import LaunchSpec, default_command
 from openbroadcast.validation import runner
 
 ROOT = Path(__file__).resolve().parents[1]
-CORPUS = ROOT / "vendor" / "nvidiatranslator" / "src" / "sasslift" / "corpus.zip"
+
+#: stands in for `sasslift hw-validate --simulate`: writes the results file the stage reads
+FAKE_HW_VALIDATE = r"""
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1]); out.mkdir(parents=True, exist_ok=True)
+kernels = [{"name": f"k{i}", "status": "ok"} for i in range(93)] + [{"name": "k93", "status": "ok_within_tolerance"}]
+(out / "results.json").write_text(json.dumps({"simulated": True, "kernels": kernels}))
+"""
 
 
 def _spec():
@@ -49,13 +57,14 @@ def test_stand_in_results_are_never_reported_as_hardware(tmp_path, setup):
         assert "not hardware evidence" in rows[stage] and "| passed |" not in rows[stage]
 
 
-def test_translator_stage_reads_the_corpus_results(tmp_path, setup, monkeypatch):
-    monkeypatch.setenv("PYTHONPATH", str(ROOT / "vendor" / "nvidiatranslator" / "src"))
-    tcmd = [sys.executable, "-m", "sasslift", "hw-validate", "--simulate", "--corpus", str(CORPUS)]
-    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=_spec, translator_cmd=tcmd)
+def test_translator_stage_reads_the_corpus_results(tmp_path, setup):
+    script = tmp_path / "fake_hw_validate.py"
+    script.write_text(FAKE_HW_VALIDATE)
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=_spec, translator_cmd=[sys.executable, str(script)])
     res = r._stage_translator()
     assert res["status"] == "not_hardware" and "SIMULATED" in res["summary"]
-    assert res["details"]["counts"].get("ok", 0) >= 90
+    assert res["details"]["counts"] == {"ok": 93, "ok_within_tolerance": 1}
+    assert "94/94" in res["summary"]
 
 
 def test_runs_resume_after_the_last_finished_stage(tmp_path, setup):

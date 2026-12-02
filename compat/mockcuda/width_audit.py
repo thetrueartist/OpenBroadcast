@@ -22,15 +22,26 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import coverage_report as cr  # noqa: E402  (makes the pinned translator importable)
-from sasslift import isa, lift, ptxbuild, sassir, toolchain  # noqa: E402
-from sasslift import translate_module as tm  # noqa: E402
-
 _SKIP = ("BRA", "EXIT", "RET", "CALL", "BSSY", "BSYNC", "NOP", "BAR", "WARPSYNC")
 _NO_DEST = ("st.", "bra", "setp", "red.", "bar", "membar", "fence")
 
 
-def _builder() -> ptxbuild.PtxBuilder:
+def _translator():
+    """The translator's modules: the audit runs where NvidiaTranslator's Python package (a private
+    repository) is installed. written_registers() needs none of it."""
+    try:
+        import sasslift  # noqa: F401
+    except ImportError:
+        sys.exit("needs NvidiaTranslator's Python package at the pinned commit (translator/PIN.json): "
+                 "pip install it from the private repository")
+    import coverage_report
+    from sasslift import isa, lift, ptxbuild, sassir, toolchain
+    from sasslift import translate_module
+    return isa, lift, ptxbuild, sassir, toolchain, translate_module, coverage_report
+
+
+def _builder():
+    _isa, _lift, ptxbuild, _sassir, toolchain, _tm, _cr = _translator()
     b = ptxbuild.PtxBuilder("k", toolchain.ParamLayout(cbank_base=0x160, total_size=0x400))
     b.param_chunks = {off: f"%pr{(off - 0x160) // 4}" for off in range(0x160, 0x560, 4)}
     b.shared_symbol = "smem"
@@ -56,6 +67,7 @@ def written_registers(body: list[str]) -> set[int]:
 
 
 def forms_used(runs: list[Path]) -> dict:
+    _isa, _lift, _ptxbuild, sassir, toolchain, tm, cr = _translator()
     tool = toolchain.fetch_nvdisasm()
     forms: dict = {}
     for run in runs:
@@ -78,6 +90,7 @@ def forms_used(runs: list[Path]) -> dict:
 
 
 def main() -> int:
+    isa, lift, _ptxbuild, sassir, _toolchain, _tm, _cr = _translator()
     forms = forms_used([Path(a) for a in sys.argv[1:]])
     skipped: collections.Counter = collections.Counter()
     lifted, disagree = 0, []

@@ -70,13 +70,16 @@ jobs:
           $act = ((Get-Content build\compat\zluda\_build.txt -Raw) -replace "`r", "").Trim()
           if ($exp -ne $act) { throw "ZLUDA build stamp does not match this checkout's patches:`n$act`nexpected:`n$exp" }
           Get-Content build\compat\zluda\_build.txt
-      - name: Translator executable from the pinned NvidiaTranslator (checked against its source)
+      - name: Translator executable from the pinned NvidiaTranslator build (checked against its pin)
         shell: pwsh
         run: |
-          $nvd = (python -c "import sys; sys.path.insert(0, 'vendor/nvidiatranslator/src'); from sasslift.toolchain import fetch_nvdisasm; print(fetch_nvdisasm())").Trim()
-          $pin = (Get-Content vendor\nvidiatranslator\PIN.json -Raw | ConvertFrom-Json).commit
-          python vendor\nvidiatranslator\packaging\build_exe.py --out build\compat --work build\sasslift-work --smoke-nvdisasm "$nvd" --commit $pin
-          if (-not (Test-Path build\compat\sasslift\sasslift.exe)) { throw "no sasslift.exe" }
+          $pin = Get-Content translator\PIN.json -Raw | ConvertFrom-Json
+          $got = (Get-FileHash translator\sasslift-win64.zip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $pin.artifact.sha256) { throw "translator artifact SHA-256 $got is not the pinned $($pin.artifact.sha256)" }
+          Expand-Archive translator\sasslift-win64.zip -DestinationPath build\compat\sasslift -Force
+          $v = (& build\compat\sasslift\sasslift.exe version).Trim()
+          Write-Host "translator: $v"
+          if (-not $v.Contains($pin.commit.Substring(0, 12))) { throw "the executable reports '$v', not commit $($pin.commit)" }
       - name: DirectML check
         run: python -c "import onnxruntime as o; print(o.__version__, o.get_available_providers())"
       - name: PyInstaller
@@ -134,7 +137,7 @@ jobs:
             if (-not ($c.zluda -and $c.translator)) { throw "compatibility layer missing after install" }
             if ($c.translator_version -notmatch "^0\.") { throw "installed translator did not run: $($c.translator_version)" }
             $w = & "$dir\OpenBroadcastCLI.exe" --worker-selftest
-            $w
+            Write-Host ($w -join "`n")
             if ($LASTEXITCODE -ne 0) { throw "the installed app could not start its worker" }
             return $rep.version
           }

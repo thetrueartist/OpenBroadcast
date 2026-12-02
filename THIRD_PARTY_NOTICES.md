@@ -57,7 +57,7 @@ its DSP chain.
 | `compat/testdata/vctk_clean_48k.wav` | CC BY 4.0 | VCTK excerpt, attribution in [LICENSE](LICENSE) |
 | `compat/zluda-patches/*.patch` | MIT OR Apache-2.0 | changes to [ZLUDA](https://github.com/vosen/ZLUDA), offered under ZLUDA's terms |
 | `compat/zluda-patches/bc/*.bc` | MIT OR Apache-2.0, and NCSA | ZLUDA's GPU library rebuilt with the patches; links AMD's ROCm Device Libraries (University of Illinois/NCSA licence, Copyright (c) 2014-2016 Advanced Micro Devices, Inc.) |
-| `vendor/nvidiatranslator/` | MIT | the pinned NvidiaTranslator revision (SASS-to-PTX translator, same author); its `corpus.zip` and `data/selftest_sm86.cubin` are NVIDIA compiler output of that project's own kernel sources; its own notices are in its `THIRD_PARTY_NOTICES.md` |
+| `translator/sasslift-win64.zip` | MIT | the pinned NvidiaTranslator build (same author; its notices are inside); its `corpus.zip` and `data/selftest_sm86.cubin` are NVIDIA compiler output of that project's own kernel sources |
 | `compat/maxine_harness/*.c` | MIT | this project's harnesses; at build time they include NVIDIA's MIT-licensed Maxine SDK headers, fetched at pinned commits and not committed |
 
 ## Downloaded by the tools, never committed or redistributed

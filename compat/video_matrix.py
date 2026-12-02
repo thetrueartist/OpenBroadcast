@@ -237,8 +237,7 @@ def input_ppm(src: str, dest: Path) -> Path | None:
 
 def translator_env(out: Path, cache: str) -> dict:
     import translator
-    from sasslift.toolchain import fetch_nvdisasm
-    nvd = fetch_nvdisasm(Path(cache) if cache else None, quiet=False)
+    nvd = translator.fetch_nvdisasm(Path(cache) if cache else None, quiet=False)
     return translator.hook_env(nvd, out / "sass_translator.jsonl")
 
 

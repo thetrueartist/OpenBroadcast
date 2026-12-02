@@ -54,6 +54,17 @@ HIP_GFX120X = Download(
     "ee44a4d3fee17f55350ef87f0bdfbaf48590e4ec638ce423e4bcc06b670e75a8", 3168469253,
     "MIT (TheRock); components MIT, Apache-2.0, NCSA")
 
+#: NVIDIA's disassembler from its public CUDA "redist" index, the version the translator is validated
+#: with. Published by NVIDIA under the CUDA EULA, which does not allow redistributing it (so it is
+#: downloaded from NVIDIA on the user's machine, never shipped) and restricts using it to translate
+#: NVIDIA-compiled code for other platforms (docs/licensing.md).
+NVDISASM_WIN = Download(
+    "cuda_nvdisasm-windows-x86_64-12.6.77-archive.zip",
+    "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvdisasm/windows-x86_64/"
+    "cuda_nvdisasm-windows-x86_64-12.6.77-archive.zip",
+    "f3e52fc4cb3bab0e097c7f5d1ee19ff90bf40f3304aef02281dfde989b5d008c", 50158269,
+    "NVIDIA CUDA Toolkit EULA")
+
 #: where NVIDIA's own installers put the runtimes (and the variables they set)
 NVIDIA_DEFAULTS = {
     "afx": ("NVAFX_SDK_DIR", r"NVIDIA Corporation\NVIDIA Audio Effects SDK"),

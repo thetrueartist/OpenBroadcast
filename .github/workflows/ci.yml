@@ -33,12 +33,6 @@ jobs:
           pip install -r requirements.txt pytest
       - name: Tests
         run: python -m pytest -q
-      - name: The pinned translator's own tests
-        # the revision in vendor/nvidiatranslator, exactly as pinned (tests needing NVIDIA's tools skip)
-        shell: bash
-        run: |
-          pip install lz4==4.4.5 zstandard==0.25.0
-          cd vendor/nvidiatranslator && PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests
       - name: Self-test
         run: python -m openbroadcast --selftest
 

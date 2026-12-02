@@ -199,21 +199,20 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--sass-translator", default="",
-                    help="the translator's ZLUDA hook (compat/translator.py HOOK): translate SASS-only modules at load time "
+                    help="the pinned translator executable (compat/translator.py): translate SASS-only modules at load time "
                          "(needs ZLUDA with patch 0002)")
     ap.add_argument("--sasslift-cache", default="", help="where the translator keeps the pinned nvdisasm")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.sass_translator:
-        import translator  # noqa: F401
-        from sasslift.toolchain import fetch_nvdisasm
-        nvd = fetch_nvdisasm(Path(a.sasslift_cache) if a.sasslift_cache else None, quiet=False)
+        import translator
+        nvd = translator.fetch_nvdisasm(Path(a.sasslift_cache) if a.sasslift_cache else None, quiet=False)
         log = out / "sass_translator.jsonl"
         log.unlink(missing_ok=True)
-        os.environ.update(ZLUDA_SASS_TRANSLATOR=str(Path(a.sass_translator).resolve()),
-                          ZLUDA_SASS_PYTHON=sys.executable, ZLUDA_SASS_TRANSLATOR_LOG=str(log),
-                          SASSLIFT_NVDISASM=str(nvd))
+        # --sass-translator names the pinned translator executable: ZLUDA runs `<exe> translate --stdin`
+        os.environ.update(translator.hook_env(nvd, log),
+                          ZLUDA_SASS_PYTHON=str(Path(a.sass_translator).resolve()))
         print(f"load-time SASS translation on: {a.sass_translator} (nvdisasm {nvd})")
     zl = Path(a.zluda)
     launcher = str(zl / "zluda.exe")

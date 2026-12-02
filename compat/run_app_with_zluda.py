@@ -40,8 +40,7 @@ def runtime_folders(root: Path) -> dict[str, str]:
 def app_env(root: Path, nvdisasm: Path) -> dict[str, str]:
     import translator
     env = translator.hook_env(nvdisasm, root / "logs" / "app_translator.jsonl")
-    env.update({"ZLUDA_CC": "8.6",
-                "PYTHONPATH": os.pathsep.join([str(HERE.parent), env["PYTHONPATH"]])})
+    env.update({"ZLUDA_CC": "8.6", "PYTHONPATH": str(HERE.parent)})
     env.update(runtime_folders(root))
     return env
 
@@ -61,9 +60,8 @@ def main() -> int:
     except ZludaError as e:
         print(f"patched ZLUDA: {e}\nRun `python compat\\amd_validation.py --dir {root}` first.", file=sys.stderr)
         return 1
-    import translator  # noqa: F401
-    from sasslift.toolchain import fetch_nvdisasm
-    env = app_env(root, fetch_nvdisasm(root / "sasslift-cache", quiet=False))
+    import translator
+    env = app_env(root, translator.fetch_nvdisasm(root / "sasslift-cache", quiet=False))
     (root / "logs").mkdir(parents=True, exist_ok=True)
     missing = [v for v in ("OPENBROADCAST_NVIDIA_AFX", "OPENBROADCAST_NVIDIA_VFX", "OPENBROADCAST_NVIDIA_AR")
                if v not in env]

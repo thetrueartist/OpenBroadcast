@@ -163,18 +163,19 @@ class Run:
         out = self.root / "translator"
         if self._translator_cmd is not None:
             cmd = list(self._translator_cmd)
-        elif getattr(sys, "frozen", False):
+        else:
+            # the bundled executable (installed app), or, in a checkout, the pinned build unpacked
             exe = runtime_env.translator_exe()
+            if not exe.is_file() and not getattr(sys, "frozen", False) and sys.platform == "win32":
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compat"))
+                import translator as pinned
+                exe = pinned.executable()
+            if not exe.is_file():
+                return {"status": "skipped", "summary": f"no translator executable at {exe}"}
             corpus = exe.parent / "_internal" / "sasslift" / "corpus.zip"
             cmd = [str(exe), "hw-validate", "--corpus", str(corpus)]
-        else:
-            root = Path(__file__).resolve().parents[2] / "vendor" / "nvidiatranslator" / "src"
-            cmd = [sys.executable, "-m", "sasslift", "hw-validate", "--corpus", str(root / "sasslift" / "corpus.zip")]
         spec = self._launch() if self._launch else runtime_env.launch_spec(self.settings)
         env = {**os.environ, **spec.env}
-        if not getattr(sys, "frozen", False):        # a checkout: the pinned translator's source
-            vendored = str(Path(__file__).resolve().parents[2] / "vendor" / "nvidiatranslator" / "src")
-            env["PYTHONPATH"] = os.pathsep.join(filter(None, [vendored, env.get("PYTHONPATH", "")]))
         if spec.via == "zluda":
             cmd += ["--zluda", str(runtime_env.zluda_dir())]
         cmd += ["--out", str(out)]

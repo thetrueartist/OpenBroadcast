@@ -7,7 +7,7 @@ GPU binary translation research project and does not depend on OpenBroadcast. It
 `docs/extraction.md` has the full plan; this is the summary for this repository.
 
 **Done.** `compat/sasslift/` and its duplicated tests are gone: OpenBroadcast consumes a pinned,
-gate-checked revision in `vendor/nvidiatranslator` ([translator.md](translator.md)). The
+gate-checked build in `translator/` ([translator.md](translator.md)). The
 application-specific ZLUDA patches stay in `compat/zluda-patches/`.
 
 ## What moved, what stays

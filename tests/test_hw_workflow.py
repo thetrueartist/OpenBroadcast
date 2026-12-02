@@ -157,8 +157,9 @@ def test_app_launcher_points_the_app_at_the_test_folders(tmp_path):
     (tmp_path / "video" / "vfx" / "models").mkdir(parents=True)
     env = launcher.app_env(tmp_path, Path("nvdisasm.exe"))
     assert env["ZLUDA_CC"] == "8.6" and env["SASSLIFT_NVDISASM"] == "nvdisasm.exe"
-    hook = Path(env["ZLUDA_SASS_TRANSLATOR"])           # the pinned translator's ZLUDA hook
-    assert hook.name == "zluda_hook.py" and "vendor" in hook.parts and hook.is_file()
+    # the pinned translator executable as ZLUDA's load-time hook: `<exe> translate --stdin`
+    assert env["ZLUDA_SASS_TRANSLATOR"] == "translate"
+    assert Path(env["ZLUDA_SASS_PYTHON"]).name == "sasslift.exe" and Path(env["ZLUDA_SASS_PYTHON"]).is_file()
     assert env["OPENBROADCAST_NVIDIA_AFX"] == str(tmp_path / "maxine" / "afx-ampere")
     assert env["OPENBROADCAST_NVIDIA_VFX"] == str(tmp_path / "video" / "vfx")
     assert "OPENBROADCAST_NVIDIA_AR" not in env          # not downloaded: not pointed at
@@ -328,18 +329,3 @@ def test_archive_redacts_the_input_photo_path(tmp_path):
     assert "holiday" not in log and log.count("<redacted>") == 2
 
 
-def test_corpus_export_never_deletes_an_unrelated_folder(tmp_path, monkeypatch):
-    import translator  # noqa: F401  (the pinned NvidiaTranslator)
-    from sasslift import export_corpus
-
-    class _TC:
-        def available(self):
-            return True
-
-    monkeypatch.setattr(export_corpus, "Toolchain", _TC)
-    precious = tmp_path / "Documents"
-    precious.mkdir()
-    (precious / "thesis.docx").write_text("do not delete")
-    monkeypatch.setattr(sys, "argv", ["export_corpus.py", "--out", str(precious)])
-    assert export_corpus.main() == 2
-    assert (precious / "thesis.docx").read_text() == "do not delete"
