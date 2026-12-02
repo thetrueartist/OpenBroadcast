@@ -22,6 +22,9 @@ log = get_logger("video.pipeline")
 class EffectRunner:
     """Applies the enabled camera effects (except frame generation) to frames."""
 
+    #: the NVIDIA engine a chain failed on (chains are not tried on it again)
+    _chain_failed = None
+
     def __init__(self, hub: Optional[VisionHub] = None, realtime: bool = True):
         self.hub = hub or VisionHub()
         self.realtime = realtime
@@ -141,7 +144,7 @@ class EffectRunner:
         frame = ctx.frame
         h, w = frame.shape[:2]
         plan = [(eid, eff, eff.chain_steps(w, h)) for eid, eff in group]
-        if maxine is None or any(p is None for _, _, p in plan):
+        if maxine is None or any(p is None for _, _, p in plan) or self._chain_failed is maxine:
             return set()
         steps = [st for _, _, p in plan for st in p["steps"]]
         background = next((p["background"] for _, _, p in plan if p.get("background") is not None), None)
@@ -151,6 +154,8 @@ class EffectRunner:
         try:
             out, matte = maxine.chain(frame, steps, background=background, want_matte=want_matte)
         except Exception as e:  # noqa: BLE001
+            # not tried again on this engine (each effect then runs, and reports, on its own)
+            self._chain_failed = maxine
             log.warning("NVIDIA chain failed (%s); running the effects one at a time", e)
             return set()
         if resize is not None:

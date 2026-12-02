@@ -15,6 +15,7 @@ import argparse
 import ctypes
 import json
 import logging
+import os
 import sys
 import time
 import wave
@@ -58,6 +59,33 @@ class NvAFXError(RuntimeError):
     pass
 
 
+#: the file for NVIDIA's own Audio Effects log; the application sets it for the NVIDIA worker only
+LOG_ENV = "OPENBROADCAST_NVAFX_LOG"
+_logging = False
+
+
+def nvidia_log(lib) -> Optional[int]:
+    """Turn on NVIDIA's own log of what the runtime does (why a model does not load, say), once per
+    process, when OPENBROADCAST_NVAFX_LOG names a file. NvAFX_InitializeLogger(level, target,
+    filename, callback, userdata) numbers its targets differently across SDK releases (1 is standard
+    error in older ones, a file in newer ones), so target 1 with a file name logs either way: to the
+    worker's log or to that file. Level 2 is warnings and errors, or everything. Returns NVIDIA's
+    status, or None when not turned on."""
+    global _logging
+    path = os.environ.get(LOG_ENV)
+    if _logging or not path or not hasattr(lib, "NvAFX_InitializeLogger"):
+        return None
+    fn = lib.NvAFX_InitializeLogger
+    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    name = path.encode("mbcs", "replace") if sys.platform == "win32" else os.fsencode(path)
+    _logging = True
+    rc = fn(2, 1, name, None, None)
+    log.info("NVIDIA's Audio Effects log turned on (status %s)", rc)
+    return rc
+
+
 class NvAFX:
     """The runtime library, with every function this module uses declared."""
 
@@ -67,6 +95,7 @@ class NvAFX:
         path = Path(library) if library else Path(runtime_dir) / self.LIBRARY
         prepare_dll_search(path.parent)          # its dependencies (TensorRT, cuBLAS, cuFFT) sit beside it
         self.lib = ctypes.CDLL(str(path))
+        nvidia_log(self.lib)
         H, S, U, F = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint, ctypes.c_float
         sig = {
             "NvAFX_CreateEffect": [S, ctypes.POINTER(H)],

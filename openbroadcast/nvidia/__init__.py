@@ -161,6 +161,17 @@ def vfx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
     return _runtime_dir(setting, ENV_VFX_DIR)
 
 
+def in_process_refused(name: str) -> Optional[str]:
+    """Why NVIDIA's runtime `name` must not be loaded in the application's own process, or None.
+    On a GPU that is not NVIDIA's, NVIDIA's runtimes run only in the NVIDIA worker, under ZLUDA:
+    loaded in the application they find no NVIDIA driver, and a crash there would end the app."""
+    from .runtime_env import gpu_vendor
+    vendor = gpu_vendor()
+    if vendor and vendor != "nvidia":
+        return f"NVIDIA's {name} runs only in the NVIDIA worker on this GPU, and the worker is not running"
+    return None
+
+
 def load_video_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
     """(NVIDIA's video models, None) if chosen and loadable; (None, why not) if chosen but not
     loadable; (None, None) if OpenBroadcast's engine is chosen."""
@@ -171,6 +182,9 @@ def load_video_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
             return video_factory()(), None
         except Exception as e:  # noqa: BLE001
             return None, str(e)
+    why = in_process_refused("Video Effects")
+    if why:
+        return None, why
     runtime = vfx_runtime_dir(setting_dir)
     if runtime is None:
         why = runtime_problem(setting_dir, "Video Effects")
@@ -203,6 +217,9 @@ def load_ar_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
             return ar_factory()(), None
         except Exception as e:  # noqa: BLE001
             return None, str(e)
+    why = in_process_refused("AR")
+    if why:
+        return None, why
     runtime = ar_runtime_dir(setting_dir)
     if runtime is None:
         return None, runtime_problem(setting_dir, "AR")

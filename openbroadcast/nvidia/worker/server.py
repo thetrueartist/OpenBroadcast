@@ -144,6 +144,15 @@ def _make(kind: str, params: dict):
     return MaxineAR(folder)
 
 
+def say(msg: str) -> None:
+    """A line in the worker's log (nvidia-worker.log): what it was asked and how long it took."""
+    print(f"{time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+
+
+def _describe(kind: str, params: dict) -> str:
+    return f"{kind} {params.get('effect_id', '')}".strip()
+
+
 def _info(obj) -> dict:
     return {k: getattr(obj, k) for k in ("model_name", "latency") if isinstance(getattr(obj, k, None), (str, int))}
 
@@ -190,6 +199,7 @@ def _hello() -> dict:
 def serve(conn) -> None:
     objs: dict[int, tuple[str, object]] = {}
     blocks: dict[str, object] = {}
+    failed: set = set()
     next_id = 1
     while True:
         try:
@@ -202,12 +212,23 @@ def serve(conn) -> None:
         op = msg.get("op")
         try:
             if op == "hello":
-                protocol.send(conn, _hello())
+                h = _hello()
+                say(f"hello: {h.get('cuda')}")
+                protocol.send(conn, h)
             elif op == "open":
                 kind = msg.get("kind")
                 if kind not in METHODS:
                     raise ValueError(f"unknown object kind {kind!r}")
-                obj = _make(kind, msg.get("params") or {})
+                what = _describe(kind, msg.get("params") or {})
+                say(f"loading {what}")
+                t0 = time.perf_counter()
+                try:
+                    obj = _make(kind, msg.get("params") or {})
+                except Exception as e:  # noqa: BLE001
+                    say(f"loading {what} failed after {time.perf_counter() - t0:.1f} s: {type(e).__name__}: {e}\n"
+                        + "".join(traceback.format_exception(e)).rstrip())
+                    raise
+                say(f"loaded {what} in {time.perf_counter() - t0:.1f} s")
                 oid, next_id = next_id, next_id + 1
                 objs[oid] = (kind, obj)
                 protocol.send(conn, {"ok": True, "id": oid, "info": _info(obj)})
@@ -258,6 +279,11 @@ def serve(conn) -> None:
         except Exception as e:  # noqa: BLE001
             tb = traceback.extract_tb(e.__traceback__)
             where = f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""
+            if op == "call":                          # once per object and error, not per frame
+                key = (msg.get("id"), f"{type(e).__name__}: {e}")
+                if key not in failed:
+                    failed.add(key)
+                    say(f"{msg.get('method')} on object {msg.get('id')} failed: {key[1]}{where}")
             try:
                 protocol.send(conn, {"ok": False, "error": f"{type(e).__name__}: {e}{where}"})
             except OSError:
@@ -299,6 +325,11 @@ def main(argv=None) -> int:
         return 2
     listener = Listener(a.address, a.family, authkey=bytes.fromhex(key))
     threading.Thread(target=_watch_parent, args=(a.parent,), daemon=True).start()
+    try:     # a crash in NVIDIA's code (an access violation, say) leaves each thread's stack in the log
+        import faulthandler
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+    except Exception:  # noqa: BLE001
+        pass
     print(f"worker {os.getpid()} listening", file=sys.stderr, flush=True)
     while True:
         try:

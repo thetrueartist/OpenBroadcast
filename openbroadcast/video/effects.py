@@ -55,6 +55,22 @@ class VideoEffect:
     last_engine: Optional[dict] = None
     #: set by the runner in NVIDIA only mode
     _strict = False
+    #: (NVIDIA engine object, error) once a call on it failed: that engine is not called again
+    _nv_failed: Optional[tuple] = None
+
+    def nvidia(self, rt):
+        """`rt` (hub.maxine or hub.maxine_ar) if this effect should call it, else None. After a call
+        failed, the same engine is not called on every frame again; a new one (after the worker
+        restarted or a setting changed) is tried."""
+        if rt is None or (self._nv_failed is not None and self._nv_failed[0] is rt):
+            return None
+        return rt
+
+    def nvidia_failed(self, rt, what: str, e: Exception) -> Exception:
+        """A failed call on `rt`: logged once, and that engine is not called again by this effect."""
+        self._nv_failed = (rt, e)
+        log.warning("NVIDIA %s failed (%s); using OpenBroadcast's until NVIDIA's engine is reloaded", what, e)
+        return e
 
     def chain_steps(self, w: int, h: int) -> Optional[dict]:
         """This effect as steps of NVIDIA's GPU chain (MaxineVideo.chain), or None if it cannot
@@ -79,6 +95,10 @@ class VideoEffect:
         """Why OpenBroadcast's engine ran although NVIDIA's was chosen; None if it was not chosen."""
         if not getattr(hub, "nvidia_requested", False):
             return None
+        if err is None and self._nv_failed is not None:
+            rt = getattr(hub, "maxine_ar" if ar else "maxine", None)
+            if rt is not None and self._nv_failed[0] is rt:
+                err = self._nv_failed[1]
         if err is not None:
             return f"NVIDIA call failed: {type(err).__name__}: {err}"
         if self.nvidia_none:
@@ -130,7 +150,7 @@ class VideoNoiseRemoval(VideoEffect):
         return {"steps": [("denoise", {"strength": self.strength})], "detail": "Denoising"}
 
     def process(self, frame, ctx):
-        maxine = getattr(ctx.hub, "maxine", None)
+        maxine = self.nvidia(getattr(ctx.hub, "maxine", None))
         err = None
         if maxine is not None:
             try:
@@ -138,8 +158,7 @@ class VideoNoiseRemoval(VideoEffect):
                 self.used(engines.NVIDIA, "Denoising")
                 return out
             except Exception as e:  # noqa: BLE001
-                log.warning("NVIDIA Denoising failed (%s); using OpenBroadcast's", e)
-                err = e
+                err = self.nvidia_failed(maxine, "Denoising", e)
         self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(ctx.hub, err))
         s = self.strength
         f = frame.astype(np.float32)
@@ -208,7 +227,7 @@ class AutoFrame(VideoEffect):
     def process(self, frame, ctx):
         h, w = frame.shape[:2]
         face = None
-        ar = getattr(ctx.hub, "maxine_ar", None)
+        ar = self.nvidia(getattr(ctx.hub, "maxine_ar", None))
         err = None
         if ar is not None:
             try:   # NVIDIA's FaceBoxDetection, largest face first
@@ -216,8 +235,7 @@ class AutoFrame(VideoEffect):
                 face = Face(np.array(boxes[0], np.float32), np.zeros((5, 2), np.float32), 1.0) if boxes else None
                 self.used(engines.NVIDIA, "FaceBoxDetection; framing by OpenBroadcast")
             except Exception as e:  # noqa: BLE001
-                log.warning("NVIDIA FaceBoxDetection failed (%s); using OpenBroadcast's", e)
-                ar, err = None, e
+                ar, err = None, self.nvidia_failed(ar, "FaceBoxDetection", e)
         if ar is None:
             self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(ctx.hub, err, ar=True))
             faces = ctx.faces()
@@ -396,7 +414,7 @@ class EyeContact(VideoEffect):
         frame[y0:y1, x0:x1] = np.clip(out, 0, 255).astype(np.uint8)
 
     def process(self, frame, ctx):
-        ar = getattr(ctx.hub, "maxine_ar", None)
+        ar = self.nvidia(getattr(ctx.hub, "maxine_ar", None))
         err = None
         if ar is not None:
             try:   # NVIDIA's GazeRedirection returns the corrected frame
@@ -405,8 +423,7 @@ class EyeContact(VideoEffect):
                 self.used(engines.NVIDIA, "GazeRedirection")
                 return out
             except Exception as e:  # noqa: BLE001
-                log.warning("NVIDIA GazeRedirection failed (%s); using OpenBroadcast's", e)
-                err = e
+                err = self.nvidia_failed(ar, "GazeRedirection", e)
         self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(ctx.hub, err, ar=True))
         face = ctx.primary_face(with_mesh=True)
         if face is None or face.mesh is None:
@@ -734,7 +751,7 @@ class Background(VideoEffect):
         a = np.ascontiguousarray(m, dtype=np.float32)
         inv = 1.0 - a
         fg = frame
-        maxine = getattr(ctx.hub, "maxine", None)
+        maxine = self.nvidia(getattr(ctx.hub, "maxine", None))
         err = None
         if self.effect_id == "background_blur" and maxine is not None:
             try:   # NVIDIA's BackgroundBlur composites the frame itself
@@ -742,8 +759,8 @@ class Background(VideoEffect):
                 self.used(engines.NVIDIA, "GreenScreen matte, BackgroundBlur")
                 return out
             except Exception as e:  # noqa: BLE001
-                log.warning("NVIDIA BackgroundBlur failed (%s); using OpenBroadcast's blur", e)
-                err = e
+                err = self.nvidia_failed(maxine, "BackgroundBlur", e)
+                maxine = None
         if maxine is not None and self.effect_id != "background_blur":
             # NVIDIA's own compositing (NVCVImage) with NVIDIA's matte; no light wrap
             try:
@@ -761,8 +778,7 @@ class Background(VideoEffect):
                 self.used(engines.NVIDIA, "GreenScreen matte, NvCVImage_CompositeOverConstant")
                 return out
             except Exception as e:  # noqa: BLE001
-                log.warning("NVIDIA compositing failed (%s); using OpenBroadcast's", e)
-                err = e
+                err = self.nvidia_failed(maxine, "compositing", e)
         seg = {"rvm": "RVM", "modnet": "MODNet"}.get(ctx.hub.segmenter_backend, ctx.hub.segmenter_backend)
         matte = "NVIDIA GreenScreen matte, " if ctx.hub.maxine is not None else f"{seg} matte, "
         self.used(engines.OPEN, matte + "OpenBroadcast compositing",
@@ -1005,7 +1021,7 @@ class SuperResolution(VideoEffect):
             return frame
         self.passthrough = False
         hub = getattr(ctx, "hub", None)
-        maxine = getattr(hub, "maxine", None)
+        maxine = self.nvidia(getattr(hub, "maxine", None))
         err = None
         if maxine is not None and hasattr(maxine, "superres"):
             try:
@@ -1013,8 +1029,7 @@ class SuperResolution(VideoEffect):
                 self.used(engines.NVIDIA, detail)
                 return out
             except Exception as e:  # noqa: BLE001
-                log.warning("NVIDIA SuperRes failed (%s); using OpenBroadcast's upscaler", e)
-                err = e
+                err = self.nvidia_failed(maxine, "SuperRes", e)
         self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(hub, err))
         interp = cv2.INTER_LANCZOS4 if self.mode == "quality" else cv2.INTER_CUBIC
         up = cv2.resize(frame, size, interpolation=interp)

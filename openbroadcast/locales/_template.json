@@ -428,5 +428,7 @@
  "{app}'s package of NVIDIA's {name} runtime could not be downloaded: {why}. You can get the runtime from NVIDIA instead, or leave it out and run the setup again later.": "",
  "{name}: Windows' permission prompt was declined, so NVIDIA's installer did not run": "",
  "{ready} of {total} downloaded": "",
- "{version} ({build}), every file verified: {path}": ""
+ "{version} ({build}), every file verified: {path}": "",
+ "Record every CUDA call NVIDIA's runtimes make (ZLUDA trace): slower, for finding out why something fails. The export includes a summary of it, without NVIDIA's code.": "",
+ "Only on an AMD GPU. The trace itself stays on this computer.": ""
 }

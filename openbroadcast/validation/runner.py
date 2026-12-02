@@ -44,6 +44,12 @@ Log = Callable[[str], None]
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
+def trace_dir() -> Path:
+    """Where ZLUDA's trace goes when the test records CUDA calls (outside the run, so the raw trace,
+    which holds NVIDIA's GPU modules, is never exported; export() adds a summary)."""
+    return runs_dir() / "zluda-trace"
+
+
 def runs_dir() -> Path:
     return data_dir() / "hardware-test"
 
@@ -464,7 +470,7 @@ def export(root: Path) -> Path:
     pats = private_patterns()
     z = root / "hardware-test-export.zip"
     text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
-    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log"]
+    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log", logs_dir() / "nvafx.log"]
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(root.rglob("*")):
             if f.is_file() and f.suffix.lower() in text and f.stat().st_size < 50 << 20 and f != z:
@@ -472,4 +478,7 @@ def export(root: Path) -> Path:
         for f in extra:
             if f.is_file() and f.stat().st_size < 50 << 20:
                 zf.writestr(f"app-logs/{f.name}", redact(f.read_text(encoding="utf-8", errors="replace"), pats))
+        if trace_dir().is_dir():
+            from .zluda_trace import summarize
+            zf.writestr("zluda-trace-summary.txt", redact(summarize(trace_dir()), pats))
     return z

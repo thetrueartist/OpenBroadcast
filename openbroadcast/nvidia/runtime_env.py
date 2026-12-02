@@ -127,6 +127,8 @@ def launch_spec(settings: dict) -> LaunchSpec:
     root = Path(__file__).resolve().parents[2]
     if not getattr(sys, "frozen", False):
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH", "")]))
+    logs = logs_dir()
+    env["OPENBROADCAST_NVAFX_LOG"] = str(logs / "nvafx.log")       # NVIDIA's own Audio Effects log
     vendor = gpu_vendor()
     if sys.platform != "win32" or vendor != "amd":
         # NVIDIA GPUs run the runtimes directly; ZLUDA is for AMD GPUs only
@@ -135,7 +137,6 @@ def launch_spec(settings: dict) -> LaunchSpec:
     if not zluda.is_file():
         from .worker.client import WorkerError
         raise WorkerError(f"the bundled ZLUDA is missing ({zluda}); reinstall OpenBroadcast")
-    logs = logs_dir()
     cache = translation_cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
     env.update({
@@ -153,4 +154,11 @@ def launch_spec(settings: dict) -> LaunchSpec:
     if hip is not None:
         env["HIP_PATH"] = str(hip)
         env["PATH"] = os.pathsep.join([str(hip / "bin"), os.environ.get("PATH", "")])
+    trace = settings.get("zluda_trace")
+    if trace:
+        # ZLUDA's tracer records every CUDA call and its result (the hardware test's "record CUDA
+        # calls"); its folder is summarised for the export, never shared as it is
+        Path(trace).mkdir(parents=True, exist_ok=True)
+        env["ZLUDA_LOG_DIR"] = str(trace)
+        return LaunchSpec([str(zluda), "--zluda-trace", "--", *cmd], env, str(root), via="zluda")
     return LaunchSpec([str(zluda), "--", *cmd], env, str(root), via="zluda")

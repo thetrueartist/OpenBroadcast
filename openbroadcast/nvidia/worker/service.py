@@ -88,6 +88,7 @@ class NvidiaService:
             self.via = spec.via
             client = WorkerClient(spec, self._log_path)
             self.hello = client.start()
+            log.info("NVIDIA worker started (%s): %s", spec.via, (self.hello or {}).get("cuda"))
             with self._lock:
                 self.client = client
             self._set("loading", "loading NVIDIA's models (the first time on this GPU can take minutes)")

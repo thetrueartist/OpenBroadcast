@@ -5,7 +5,7 @@ import threading
 
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QPlainTextEdit, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QPlainTextEdit, QPushButton, QVBoxLayout
 
 from ..i18n import tr
 from ..validation import runner
@@ -34,6 +34,11 @@ class ValidationDialog(QDialog):
                                "audio and video pipelines in NVIDIA only mode. It measures latency, GPU load and "
                                "memory, and writes a report. Close other GPU-heavy programs first. An interrupted "
                                "run continues where it stopped."), "Muted", wrap=True))
+        self.trace = QCheckBox(tr("Record every CUDA call NVIDIA's runtimes make (ZLUDA trace): slower, for "
+                                  "finding out why something fails. The export includes a summary of it, "
+                                  "without NVIDIA's code."))
+        self.trace.setToolTip(tr("Only on an AMD GPU. The trace itself stays on this computer."))
+        lay.addWidget(self.trace)
         self.out = QPlainTextEdit()
         self.out.setReadOnly(True)
         lay.addWidget(self.out, 1)
@@ -74,10 +79,14 @@ class ValidationDialog(QDialog):
         self._cancel = False
         for b in (self.start, self.again):
             b.setEnabled(False)
+        import shutil
         if fresh and self.root.exists():
-            import shutil
             shutil.rmtree(self.root, ignore_errors=True)
         settings = self.engine.state.settings()
+        # a trace belongs to the run that recorded it: an earlier one is removed (it can be large)
+        shutil.rmtree(runner.trace_dir(), ignore_errors=True)
+        if self.trace.isChecked():
+            settings["zluda_trace"] = str(runner.trace_dir())
 
         def work():
             # the app's own worker stays up; the test starts its own, so a crash here leaves the app running

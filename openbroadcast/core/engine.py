@@ -410,14 +410,16 @@ class Engine:
                 self.video.vcam.close()
                 self.video.vcam.backend = p["virtual_camera_backend"]
                 self.video.vcam.enabled = p["virtual_camera_backend"] != "none"
-            if ("inference_mode" in p or "nvidia_vfx_dir" in p or "nvidia_ar_dir" in p) and self.video is not None:
-                self._apply_video_engine()
+            # the worker's factories first: the video engine then comes from the worker (on an AMD
+            # GPU NVIDIA's runtimes cannot run in this process)
             if any(k in p for k in ("inference_mode", "nvidia_afx_dir", "nvidia_vfx_dir", "nvidia_ar_dir",
                                     "hip_dir", "nvdisasm_path")):
                 if any(k in p for k in ("nvidia_afx_dir", "nvidia_vfx_dir", "nvidia_ar_dir", "hip_dir",
                                         "nvdisasm_path")):
                     self.nvidia.stop()            # restart with the new runtimes
                 self._apply_nvidia()
+            if ("inference_mode" in p or "nvidia_vfx_dir" in p or "nvidia_ar_dir" in p) and self.video is not None:
+                self._apply_video_engine()
             if "inference_mode" in p or "nvidia_afx_dir" in p:
                 s = self.state.settings()
                 for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):

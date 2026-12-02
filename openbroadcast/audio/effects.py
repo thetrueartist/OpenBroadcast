@@ -246,6 +246,10 @@ def _nvidia_effect(effect_id: str, nvidia_dir: Optional[str]):
             return factory(effect_id), None
         except Exception as e:  # noqa: BLE001
             return None, f"{type(e).__name__}: {e}"
+    from ..nvidia import in_process_refused
+    why = in_process_refused("Audio Effects")
+    if why:
+        return None, why
     runtime = afx_runtime_dir(nvidia_dir)
     if runtime is None:
         from ..nvidia import runtime_problem

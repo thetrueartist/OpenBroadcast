@@ -1,0 +1,281 @@
+"""What the first run on an AMD GPU (RX 9070 XT, OpenBroadcast 1.1.6) showed, kept from coming back:
+
+- switching to an NVIDIA mode chose the video engine before the NVIDIA worker was started, so NVIDIA's
+  Video Effects and AR were loaded in the application itself, without ZLUDA, and refused (NvCV -19);
+- on a GPU that is not NVIDIA's, NVIDIA's runtimes must never be loaded in the application's process;
+- a failing NVIDIA call was repeated on every frame (auto frame logged it twenty times a second);
+- the worker's log said nothing about what it was loading, how long it took or why it failed or
+  crashed, and NVIDIA's own Audio Effects log was off;
+- there was no way to record the CUDA calls NVIDIA's loader makes, to see which one fails.
+"""
+from __future__ import annotations
+
+import threading
+import types
+import zipfile
+from multiprocessing import Pipe
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from openbroadcast import nvidia
+from openbroadcast.core import engines, modes
+
+
+def _frame():
+    return np.full((48, 64, 3), 120, np.uint8)
+
+
+# -- the worker before the video engine ---------------------------------------------------------
+
+def test_switching_to_an_nvidia_mode_hands_the_video_engine_the_workers(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path))
+    from openbroadcast.core.engine import Engine
+    from openbroadcast.core.state import StateStore
+    from openbroadcast.video.vision import VisionHub
+    st = StateStore(tmp_path / "s.json", autosave=False)
+    st.update_settings(inference_mode=modes.OPEN_ONLY)
+    e = Engine(st, enable_audio=False, enable_video=False)
+    monkeypatch.setattr(e.nvidia, "ensure_started", lambda: None)
+    monkeypatch.setattr(e.nvidia, "stop", lambda: None)
+    seen = []
+
+    def load(kind):
+        def f(engine, folder):
+            seen.append((kind, engine, nvidia.video_factory() if kind == "vfx" else nvidia.ar_factory()))
+            return None, "stand-in"
+        return f
+    monkeypatch.setattr(nvidia, "load_video_engine", load("vfx"))
+    monkeypatch.setattr(nvidia, "load_ar_engine", load("ar"))
+    e.start()
+    e.video = types.SimpleNamespace(runner=types.SimpleNamespace(hub=VisionHub(), _effects={}),
+                                    stop=lambda: None)
+    try:
+        st.update_settings(inference_mode=modes.NVIDIA_PREFERRED)
+        chosen = [(k, f) for k, eng, f in seen if eng == "nvidia"]
+        assert chosen and all(f is not None for _, f in chosen), seen      # the worker's, never None
+    finally:
+        e.video = None
+        e.stop()
+        nvidia.set_factories()
+
+
+# -- never in the application's own process on another GPU ---------------------------------------
+
+@pytest.fixture
+def runtimes(tmp_path, monkeypatch):
+    for name, env in (("afx", "OPENBROADCAST_NVIDIA_AFX"), ("vfx", "OPENBROADCAST_NVIDIA_VFX"),
+                      ("ar", "OPENBROADCAST_NVIDIA_AR")):
+        (tmp_path / name / "models").mkdir(parents=True)
+        monkeypatch.setenv(env, str(tmp_path / name))
+    nvidia.set_factories()
+    built = []
+    from openbroadcast.nvidia import afx, ar, vfx
+    monkeypatch.setattr(vfx, "MaxineVideo", lambda *a, **k: built.append("vfx") or object())
+    monkeypatch.setattr(ar, "MaxineAR", lambda *a, **k: built.append("ar") or object())
+    monkeypatch.setattr(afx, "MaxineAudioEffect", lambda *a, **k: built.append("afx") or object())
+    return built
+
+
+@pytest.mark.parametrize("vendor", ["amd", "intel"])
+def test_on_another_gpu_nvidias_runtimes_are_never_loaded_in_the_application(runtimes, monkeypatch, vendor):
+    from openbroadcast.audio import effects
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", vendor)
+    for got in (nvidia.load_video_engine("nvidia", None), nvidia.load_ar_engine("nvidia", None),
+                effects._nvidia_effect("noise_removal", None)):
+        assert got[0] is None and "only in the NVIDIA worker" in got[1], got
+    assert runtimes == []
+
+
+def test_on_an_nvidia_gpu_without_the_worker_the_runtime_may_still_load_here(runtimes, monkeypatch):
+    from openbroadcast.audio import effects
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")
+    assert nvidia.load_video_engine("nvidia", None)[0] is not None
+    assert nvidia.load_ar_engine("nvidia", None)[0] is not None
+    assert effects._nvidia_effect("noise_removal", None)[0] is not None
+    assert runtimes == ["vfx", "ar", "afx"]
+
+
+# -- a failed NVIDIA call is not repeated on every frame ------------------------------------------
+
+class _Failing:
+    def __init__(self):
+        self.calls = 0
+
+    def _fail(self, *a, **k):
+        self.calls += 1
+        raise RuntimeError("NvAR_Create(FaceBoxDetection) failed: NvCV status -19")
+
+    face_boxes = eye_contact = denoise = blur = composite = remove = _fail
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("effect_id,runtime", [("auto_frame", "ar"), ("eye_contact", "ar"),
+                                                ("video_noise_removal", "vfx"), ("background_blur", "vfx")])
+def test_a_failing_nvidia_call_is_made_once_not_on_every_frame(effect_id, runtime, monkeypatch):
+    from openbroadcast.video import effects as fx
+    from openbroadcast.video import vision
+    from openbroadcast.video.vision import VisionHub
+    hub = VisionHub()
+    monkeypatch.setattr(hub, "faces", lambda frame: [])                  # no open face model needed
+    monkeypatch.setattr(hub, "segment", lambda frame, mode=None: np.ones(frame.shape[:2], np.float32))
+    monkeypatch.setattr(vision, "refine_mask", lambda frame, m: m)
+    hub.nvidia_requested = True
+    eff = fx.create_effect(effect_id)
+    eff.configure({"strength": 0.5})
+    broken = _Failing()
+    (hub.set_maxine_ar if runtime == "ar" else hub.set_maxine)(broken)
+    if runtime == "vfx":                                                 # the matte is not under test
+        monkeypatch.setattr(vision.VisionContext, "mask", lambda self, mode=None: np.ones(self.frame.shape[:2], np.float32))
+    for _ in range(10):
+        f = _frame()
+        eff.process(f, hub.context(f))
+    assert broken.calls == 1
+    info = eff.engine_info(hub)
+    assert info["engine"] == engines.OPEN and "NvCV status -19" in info["fallback"]
+    again = _Failing()                                                   # a new engine (worker restarted)
+    (hub.set_maxine_ar if runtime == "ar" else hub.set_maxine)(again)
+    f = _frame()
+    eff.process(f, hub.context(f))
+    assert again.calls == 1
+
+
+def test_a_failing_nvidia_chain_is_tried_once_per_engine():
+    from openbroadcast.video.pipeline import EffectRunner
+
+    class Chain(_Failing):
+        def chain(self, *a, **k):
+            self.calls += 1
+            raise RuntimeError("cuLaunchKernel failed")
+
+        def denoise(self, frame, strength):
+            return frame
+    runner = EffectRunner(realtime=True)
+    runner.hub.nvidia_requested = True
+    m = Chain()
+    runner.hub.set_maxine(m)
+    from openbroadcast.video import effects as fx
+    a, b = fx.create_effect("video_noise_removal"), fx.create_effect("video_super_resolution")
+    a.configure({"strength": 0.5})
+    b.configure({"scale": 2.0})
+    group = [("video_noise_removal", a), ("video_super_resolution", b)]
+    for _ in range(5):
+        f = _frame()
+        runner._run_chain(group, runner.hub.context(f))
+    assert m.calls == 1
+
+
+# -- the worker says what it does ----------------------------------------------------------------
+
+def test_the_worker_logs_each_load_its_time_and_why_it_failed(monkeypatch, capsys):
+    from openbroadcast.nvidia.worker import protocol, server
+    monkeypatch.setenv(server.FAKE_ENV, "1")
+    a, b = Pipe()
+    t = threading.Thread(target=server.serve, args=(b,), daemon=True)
+    t.start()
+
+    def ask(msg):
+        protocol.send(a, msg)
+        return protocol.recv(a)
+    assert ask({"op": "open", "kind": "afx", "params": {"effect_id": "noise_removal", "runtime": "x"}})["ok"]
+    real = server._make
+
+    def broken(kind, params):
+        raise OSError("NvAFX_Load failed: FAILED")
+    monkeypatch.setattr(server, "_make", broken)
+    assert not ask({"op": "open", "kind": "afx", "params": {"effect_id": "noise_and_echo_removal"}})["ok"]
+    monkeypatch.setattr(server, "_make", real)
+    for _ in range(3):                                                    # once, not per frame
+        assert not ask({"op": "call", "id": 1, "method": "no_such_method"})["ok"]
+    a.close()
+    t.join(5)
+    err = capsys.readouterr().err
+    assert "loading afx noise_removal" in err and "loaded afx noise_removal in" in err
+    assert "loading afx noise_and_echo_removal failed after" in err and "NvAFX_Load failed" in err
+    assert "Traceback" in err
+    assert err.count("on object 1 failed") == 1
+
+
+def test_nvidias_audio_effects_log_is_turned_on_once_for_the_worker(monkeypatch, tmp_path):
+    from openbroadcast.nvidia import afx
+    calls = []
+
+    class Lib:
+        @staticmethod
+        def NvAFX_InitializeLogger(*args):  # noqa: N802
+            calls.append(args)
+            return 0
+    monkeypatch.setattr(afx, "_logging", False)
+    monkeypatch.delenv(afx.LOG_ENV, raising=False)
+    assert afx.nvidia_log(Lib) is None and calls == []                  # only when the worker asks
+    monkeypatch.setenv(afx.LOG_ENV, str(tmp_path / "logs" / "nvafx.log"))
+    assert afx.nvidia_log(Lib) == 0
+    assert afx.nvidia_log(Lib) is None                                   # once per process
+    (level, target, name, cb, user), = calls
+    assert (level, target, cb, user) == (2, 1, None, None) and name.endswith(b"nvafx.log")
+    assert (tmp_path / "logs").is_dir()                                  # NVIDIA's logger needs the folder
+    monkeypatch.setattr(afx, "_logging", False)
+    assert afx.nvidia_log(object()) is None                              # a runtime without the logger
+
+
+def test_the_worker_is_launched_with_nvidias_log_and_optionally_zludas_trace(monkeypatch, tmp_path):
+    import sys as _sys
+
+    from openbroadcast.nvidia import runtime_env
+    compat = tmp_path / "compat"
+    (compat / "zluda").mkdir(parents=True)
+    (compat / "zluda" / "zluda.exe").write_bytes(b"")
+    monkeypatch.setattr(_sys, "platform", "win32")
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "amd")
+    monkeypatch.setenv("OPENBROADCAST_COMPAT_DIR", str(compat))
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    spec = runtime_env.launch_spec({})
+    assert spec.command[1] == "--" and "ZLUDA_LOG_DIR" not in spec.env
+    assert spec.env["OPENBROADCAST_NVAFX_LOG"].endswith("nvafx.log")
+    trace = tmp_path / "trace"
+    spec = runtime_env.launch_spec({"zluda_trace": str(trace)})
+    assert spec.command[1:3] == ["--zluda-trace", "--"] and spec.env["ZLUDA_LOG_DIR"] == str(trace)
+    assert trace.is_dir()
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")             # NVIDIA GPUs: no ZLUDA, still the log
+    spec = runtime_env.launch_spec({"zluda_trace": str(trace)})
+    assert spec.via == "direct" and "OPENBROADCAST_NVAFX_LOG" in spec.env
+
+
+# -- ZLUDA's trace, summarised for sharing --------------------------------------------------------
+
+def _trace(folder: Path) -> None:
+    folder.mkdir(parents=True)
+    (folder / "log.txt").write_text(
+        "cuInit(0) -> CUDA_SUCCESS\n" + "cuModuleLoadData(...) -> CUDA_SUCCESS\n" * 3
+        + "cuLaunchKernel(...) -> CUDA_ERROR_LAUNCH_FAILED\nlast line\n", encoding="utf-8")
+    (folder / "module_0001.ptx").write_text(".version 7.0\n.target sm_86\nSECRET_PTX_BODY\n", encoding="utf-8")
+    (folder / "module_0002.elf").write_bytes(b"\x7fELF" + b"SECRET_SASS_BODY" * 4)
+
+
+def test_the_trace_summary_counts_calls_and_errors_and_never_includes_nvidias_code(tmp_path):
+    from openbroadcast.validation.zluda_trace import summarize
+    _trace(tmp_path / "t")
+    s = summarize(tmp_path / "t")
+    assert "SECRET" not in s
+    assert "GPU module (PTX)" in s and "GPU module (machine code)" in s
+    assert "3 cuModuleLoadData" in s and "CUDA_ERROR_LAUNCH_FAILED" in s and "last line" in s
+    assert "no ZLUDA trace" in summarize(tmp_path / "missing")
+
+
+def test_the_export_adds_the_trace_summary_not_the_trace(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    from openbroadcast.validation import runner
+    root = runner.runs_dir() / "latest"
+    root.mkdir(parents=True)
+    (root / "report.md").write_text("# report\n", encoding="utf-8")
+    _trace(runner.trace_dir())
+    z = runner.export(root)
+    with zipfile.ZipFile(z) as zf:
+        names = zf.namelist()
+        assert "zluda-trace-summary.txt" in names
+        assert not any("module_" in n for n in names)
+        assert "CUDA_ERROR_LAUNCH_FAILED" in zf.read("zluda-trace-summary.txt").decode()
+        assert all(b"SECRET" not in zf.read(n) for n in names)
