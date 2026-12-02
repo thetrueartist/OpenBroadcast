@@ -156,3 +156,26 @@ def test_report_finds_runtimes_where_nvidias_installers_put_them(tmp_path, monke
     assert r.path == "amd" and r.runtimes["afx"] == str(afx) and r.runtimes["vfx"] is None
     assert any("HIP runtime" in p for p in r.problems)
     assert any("compatibility layer is missing" in p for p in r.problems)
+
+
+# what earlier releases pinned: (kind, version, build) -> SHA-256 of the build's file list
+EARLIER_BUILDS = {
+    ("afx", "1.6.1.2", "Ampere"): "7fc95aae3db8283cb34da23061639fc8bfc0897993f7f4c86a4a6bfcd426d2f6",   # 1.1.5
+    ("afx", "1.6.1.7", "Ampere"): "309b5b9ea4a1aa39d9510d0647f2f37ad38a657f5e9fb6845896ca165f45d67d",   # 1.1.5 (NGC)
+    ("vfx", "0.7.6", "Ampere"): "e993ef5b1f172d107801682a0467edfc8ad18922cc1f6b2880a808096ca4f701",     # 1.1.5
+    ("ar", "0.8.7", "Ampere"): "857f537d1dd8b04c2bf1cbd7e960549fda09c1471977f82f814a32760c03099f",      # 1.1.5
+}
+
+
+def test_a_runtime_an_earlier_release_set_up_still_checks_out_after_an_upgrade():
+    """An upgrade keeps every NVIDIA build an earlier release pinned, with exactly the same files, so a
+    runtime that release set up (from NVIDIA's packages, NGC or an installer) is still verified and
+    used, and nothing has to be downloaded again."""
+    import hashlib
+    import json
+
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    now = {(k, b["version"], b["build"]): hashlib.sha256(json.dumps(b["files"], sort_keys=True).encode()).hexdigest()
+           for k, builds in nvrt.manifest().items() for b in builds}
+    for build, files in EARLIER_BUILDS.items():
+        assert now.get(build) == files, build

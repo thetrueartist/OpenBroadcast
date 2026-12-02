@@ -115,8 +115,9 @@ jobs:
             dist/OpenBroadcast-Setup-*.exe
             dist/OpenBroadcast-portable-win64.zip
 
-  # the installer on a clean Windows machine without developer tools: install, run, uninstall; and an
-  # upgrade from the previous release
+  # the installer on a clean Windows machine without developer tools: install, run, uninstall; upgrades
+  # from published releases; and, as a standard user, NVIDIA's Audio Effects set up from OpenBroadcast's
+  # release with NVIDIA's NGC and account services unreachable
   installer-test:
     needs: build
     runs-on: windows-latest
@@ -125,7 +126,7 @@ jobs:
         with:
           name: OpenBroadcast-windows
           path: dl
-      - name: Clean install, self-tests, uninstall; then upgrade from 1.0.0 and uninstall
+      - name: Clean install, self-tests, uninstall; then upgrades from 1.0.0 and 1.1.5, and uninstall
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -156,12 +157,74 @@ jobs:
           $v = Check-Installed
           Write-Host "installed $v"
           Uninstall
-          # 2. upgrade from the published 1.0.0
-          Invoke-WebRequest "https://github.com/thetrueartist/OpenBroadcast/releases/download/v1.0.0/OpenBroadcast-Setup-1.0.0.exe" -OutFile old.exe
-          Start-Process -Wait .\old.exe -ArgumentList $flags
-          if (-not (Test-Path "$dir\OpenBroadcast.exe")) { throw "1.0.0 did not install" }
-          Start-Process -Wait $setup -ArgumentList $flags
-          $v2 = Check-Installed
-          if ($v2 -ne $v) { throw "after the upgrade the app reports $v2, not $v" }
-          Uninstall
-          Write-Host "clean install, upgrade from 1.0.0 and uninstall: ok"
+          # 2. upgrades from published releases (their installers checked against their SHA256SUMS)
+          $earlier = @{ "1.0.0" = "4520754397ce980e182fedd03ac003f5217b94c5c3945caba8dfe5fec4c2ca08";
+                        "1.1.5" = "971cbe58c65922e01c1d2e410ad10d5b728c8fbd6f16eefdd1bf81d69fcf7a34" }
+          foreach ($old in "1.0.0", "1.1.5") {
+            Invoke-WebRequest "https://github.com/thetrueartist/OpenBroadcast/releases/download/v$old/OpenBroadcast-Setup-$old.exe" -OutFile "old-$old.exe"
+            if ((Get-FileHash "old-$old.exe" -Algorithm SHA256).Hash -ne $earlier[$old]) { throw "the $old installer is not the published one" }
+            Start-Process -Wait ".\old-$old.exe" -ArgumentList $flags
+            if (-not (Test-Path "$dir\OpenBroadcast.exe")) { throw "$old did not install" }
+            if ($old -ne "1.0.0") {
+              $was = ((& "$dir\OpenBroadcastCLI.exe" --selftest) -join "`n" | ConvertFrom-Json).version
+              if ($was -ne $old) { throw "$old reports $was" }
+            }
+            Start-Process -Wait $setup -ArgumentList $flags
+            $v2 = Check-Installed
+            if ($v2 -ne $v) { throw "after the upgrade from $old the app reports $v2, not $v" }
+            Uninstall
+            Write-Host "upgrade from $old to $v: ok"
+          }
+          Write-Host "clean install, upgrades from 1.0.0 and 1.1.5, and uninstall: ok"
+      - name: As a standard user, with NVIDIA's NGC and account services unreachable, install and set up Audio Effects
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = (Get-ChildItem dl\OpenBroadcast-Setup-*.exe | Select-Object -First 1).FullName
+          # a standard (not administrator) account with its own profile
+          $sec = ConvertTo-SecureString ("Ob1!" + [guid]::NewGuid().ToString("N")) -AsPlainText -Force
+          New-LocalUser -Name obtester -Password $sec -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group Users -Member obtester
+          if ((Get-LocalGroupMember Administrators | ForEach-Object Name) -match "obtester") { throw "obtester is an administrator" }
+          $cred = [pscredential]::new("$env:COMPUTERNAME\obtester", $sec)
+          $work = "C:\obtest"
+          New-Item -ItemType Directory $work | Out-Null
+          icacls $work /grant "obtester:(OI)(CI)M" | Out-Null
+          Copy-Item $setup "$work\setup.exe"
+          Set-Content "$work\accept.txt" "accept"
+          # the account-free route must not need NGC or an NVIDIA login
+          Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`n0.0.0.0 api.ngc.nvidia.com`n0.0.0.0 ngc.nvidia.com`n0.0.0.0 authn.nvidia.com`n0.0.0.0 login.nvgs.nvidia.com"
+          Clear-DnsClientCache
+          function As-Tester([string]$exe, [string]$argv, [string]$name, [int]$minutes) {
+            $p = Start-Process $exe -ArgumentList $argv -Credential $cred -LoadUserProfile -WorkingDirectory $work `
+                   -RedirectStandardInput "$work\accept.txt" -RedirectStandardOutput "$work\$name.out" `
+                   -RedirectStandardError "$work\$name.err" -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit($minutes * 60000)) { $p.Kill(); throw "$name did not finish in $minutes minutes" }
+            return $p.ExitCode
+          }
+          $rc = As-Tester "$work\setup.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER" "install" 10
+          if ($rc -ne 0) { throw "the installer failed for a standard user ($rc)" }
+          $profile = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\obtester*" }).LocalPath
+          $app = "$profile\AppData\Local\Programs\OpenBroadcast"
+          if (-not (Test-Path "$app\OpenBroadcastCLI.exe")) { throw "not installed in $app" }
+          $rc = As-Tester "$app\OpenBroadcastCLI.exe" "--setup-runtime afx" "setup" 30
+          $out = Get-Content "$work\setup.out" -Raw
+          ($out -split "`n" | Where-Object { $_ -notmatch "^\s*$" } | Select-Object -Last 15) -join "`n" | Write-Host
+          Get-Content "$work\setup.err" -ErrorAction SilentlyContinue | Write-Host
+          if ($rc -ne 0) { throw "Audio Effects was not set up ($rc)" }
+          if ($out -notmatch "administrator rights: no") { throw "the setup did not run as a standard user" }
+          if ($out -notmatch "Type accept") { throw "NVIDIA's licence was not shown and asked for" }
+          if ($out -match "(?i)ngc api key|nvapi-") { throw "an NGC key was asked for" }
+          $rt = "$profile\AppData\Local\OpenBroadcast\runtimes\afx"
+          if (-not (Test-Path "$rt\NVAudioEffects.dll")) { throw "no runtime in $rt" }
+          if (Get-ChildItem "$profile\AppData\Local\OpenBroadcast\downloads" -Filter *.zip* -ErrorAction SilentlyContinue) { throw "the package was not deleted" }
+          # the app finds it, and a second run neither downloads nor asks again
+          $rc = As-Tester "$app\OpenBroadcastCLI.exe" "--setup-runtime afx" "again" 5
+          if ($rc -ne 0 -or (Get-Content "$work\again.out" -Raw) -notmatch "already set up") { throw "a second run did not find the runtime" }
+          $rc = As-Tester "$app\OpenBroadcastCLI.exe" "--selftest" "selftest" 5
+          $rep = (Get-Content "$work\selftest.out" -Raw) | ConvertFrom-Json
+          $used = $rep.nvidia_engine.audio_runtime
+          Write-Host "audio runtime the app uses: $used"
+          if (-not $used -or (Resolve-Path $used).Path -ne (Resolve-Path $rt).Path) { throw "the app does not use the runtime in $rt" }
+          Write-Host "Audio Effects set up from OpenBroadcast's release by a standard user, NGC unreachable: ok"
