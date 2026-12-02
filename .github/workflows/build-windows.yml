@@ -173,7 +173,7 @@ jobs:
             $v2 = Check-Installed
             if ($v2 -ne $v) { throw "after the upgrade from $old the app reports $v2, not $v" }
             Uninstall
-            Write-Host "upgrade from $old to $v: ok"
+            Write-Host "upgrade from ${old} to ${v}: ok"
           }
           Write-Host "clean install, upgrades from 1.0.0 and 1.1.5, and uninstall: ok"
       - name: As a standard user, with NVIDIA's NGC and account services unreachable, install and set up Audio Effects
@@ -184,9 +184,11 @@ jobs:
           # a standard (not administrator) account with its own profile
           $sec = ConvertTo-SecureString ("Ob1!" + [guid]::NewGuid().ToString("N")) -AsPlainText -Force
           New-LocalUser -Name obtester -Password $sec -PasswordNeverExpires -AccountNeverExpires | Out-Null
-          Add-LocalGroupMember -Group Users -Member obtester
+          Add-LocalGroupMember -Group Users -Member obtester -ErrorAction SilentlyContinue
           if ((Get-LocalGroupMember Administrators | ForEach-Object Name) -match "obtester") { throw "obtester is an administrator" }
           $cred = [pscredential]::new("$env:COMPUTERNAME\obtester", $sec)
+          Set-Service seclogon -StartupType Manual -ErrorAction SilentlyContinue
+          Start-Service seclogon -ErrorAction SilentlyContinue
           $work = "C:\obtest"
           New-Item -ItemType Directory $work | Out-Null
           icacls $work /grant "obtester:(OI)(CI)M" | Out-Null
@@ -203,10 +205,14 @@ jobs:
             if (-not $p.WaitForExit($minutes * 60000)) { $p.Kill(); throw "$name did not finish in $minutes minutes" }
             return $p.ExitCode
           }
-          $rc = As-Tester "$work\setup.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER" "install" 10
-          if ($rc -ne 0) { throw "the installer failed for a standard user ($rc)" }
-          $profile = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\obtester*" }).LocalPath
-          $app = "$profile\AppData\Local\Programs\OpenBroadcast"
+          $rc = As-Tester "$work\setup.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /LOG=$work\install.log" "install" 10
+          if ($rc -ne 0) {
+            Get-Content "$work\install.log" -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+            throw "the installer failed for a standard user ($rc)"
+          }
+          $userdir = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\obtester*" }).LocalPath
+          if (-not $userdir) { throw "no profile for obtester" }
+          $app = "$userdir\AppData\Local\Programs\OpenBroadcast"
           if (-not (Test-Path "$app\OpenBroadcastCLI.exe")) { throw "not installed in $app" }
           $rc = As-Tester "$app\OpenBroadcastCLI.exe" "--setup-runtime afx" "setup" 30
           $out = Get-Content "$work\setup.out" -Raw
@@ -216,9 +222,9 @@ jobs:
           if ($out -notmatch "administrator rights: no") { throw "the setup did not run as a standard user" }
           if ($out -notmatch "Type accept") { throw "NVIDIA's licence was not shown and asked for" }
           if ($out -match "(?i)ngc api key|nvapi-") { throw "an NGC key was asked for" }
-          $rt = "$profile\AppData\Local\OpenBroadcast\runtimes\afx"
+          $rt = "$userdir\AppData\Local\OpenBroadcast\runtimes\afx"
           if (-not (Test-Path "$rt\NVAudioEffects.dll")) { throw "no runtime in $rt" }
-          if (Get-ChildItem "$profile\AppData\Local\OpenBroadcast\downloads" -Filter *.zip* -ErrorAction SilentlyContinue) { throw "the package was not deleted" }
+          if (Get-ChildItem "$userdir\AppData\Local\OpenBroadcast\downloads" -Filter *.zip* -ErrorAction SilentlyContinue) { throw "the package was not deleted" }
           # the app finds it, and a second run neither downloads nor asks again
           $rc = As-Tester "$app\OpenBroadcastCLI.exe" "--setup-runtime afx" "again" 5
           if ($rc -ne 0 -or (Get-Content "$work\again.out" -Raw) -notmatch "already set up") { throw "a second run did not find the runtime" }

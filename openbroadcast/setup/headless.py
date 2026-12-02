@@ -56,7 +56,12 @@ def setup_runtime(kind: str, state=None, stdin: Optional[TextIO] = None,
     """Returns OK, FAILED, UNAVAILABLE (the package cannot be had here) or DECLINED (the licence was
     not accepted)."""
     stdin = stdin or sys.stdin
-    out = out or sys.stdout
+    if out is None:
+        out = sys.stdout
+        try:
+            out.reconfigure(errors="replace")   # NVIDIA's licence, redirected to a file in any code page
+        except (AttributeError, ValueError):
+            pass
 
     def say(s: str = "") -> None:
         print(s, file=out, flush=True)
