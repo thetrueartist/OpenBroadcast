@@ -61,7 +61,8 @@ NVIDIA's licence, copy the files to `Program Files\NVIDIA Corporation\NVIDIA Vid
 uninstall entry, and run `setpaths.exe` to add the folder to the system path. The application does
 not unpack any of these installers. The developer test tools in `compat/` (`setup_amd_test.py`,
 `video_matrix.py`) do unpack them with 7-Zip, which never reaches the Audio Effects installer's
-check; they predate the question below.
+check. The owner has decided to keep them as developer and testing tools only, outside the
+application and its installer.
 
 ## nvdisasm: what the CUDA EULA says
 
@@ -128,6 +129,9 @@ user's part to what only the user can do. Three kinds of limit are kept apart:
 | nvdisasm (AMD GPUs) | Downloads NVIDIA's public archive, checks its pinned SHA-256, keeps `nvdisasm.exe` and `LICENSE` | **Licence restriction**: CUDA EULA §1.2, §2.1 (above). No technical measure is involved: the archive is a plain zip, served without an account |
 | AMD's HIP runtime | Downloads, checks and unpacks it | none (MIT family) |
 | AMD's GPU driver | Detected; installing it is AMD's own installer's job | user's act |
+
+Step-by-step instructions for each component the setup cannot acquire, Audio Effects on an AMD GPU
+in particular, are in [nvidia-runtimes.md](nvidia-runtimes.md).
 
 On an NVIDIA GPU every step is within NVIDIA's licence. On an AMD GPU the downloads and the
 installers work, but running NVIDIA's runtimes there remains outside the licence (item 3 above).

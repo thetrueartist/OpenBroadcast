@@ -79,8 +79,14 @@ file against NVIDIA's pinned builds, configures them, downloads NVIDIA's own ins
 NVIDIA's licence there. It never accepts a licence for the user, never runs an installer silently,
 and never unpacks an installer to avoid a check it makes (so NVIDIA's Audio Effects installer, which
 refuses non-RTX GPUs, is not used on them). Keep licence restrictions, technical measures and the
-user's own acts distinct in the interface and the documentation. Still open for the owner: the
-developer test tools in `compat/` unpack NVIDIA's installers with 7-Zip.
+user's own acts distinct in the interface and the documentation.
+
+The developer test tools in `compat/` that unpack NVIDIA's installers with 7-Zip stay, as
+developer and testing tools only (owner's decision, December 2026), on condition that they are
+properly licensed (`THIRD_PARTY_NOTICES.md`): never part of the application or its installer,
+never bundling 7-Zip or NVIDIA's files, and writing NVIDIA's files only to the folder the developer
+names. Instructions for the NVIDIA components the setup cannot acquire are in
+`docs/nvidia-runtimes.md`.
 
 ## Where things are
 

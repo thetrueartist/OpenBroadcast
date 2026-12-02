@@ -104,6 +104,7 @@ load and compile, not that they compute the right results on AMD.
      installer; OpenBroadcast finds and checks what they install. NVIDIA's Audio Effects installer
      refuses non-RTX GPUs and OpenBroadcast does not work around that: on an AMD GPU, a copy already
      on the computer is found and checked, otherwise its effects say they are unavailable.
+     [docs/nvidia-runtimes.md](docs/nvidia-runtimes.md) says exactly how to provide one.
    * **Check**: starts the NVIDIA worker and loads NVIDIA's models. The first start on an AMD GPU
      translates and compiles NVIDIA's GPU code (minutes); later starts use the cache.
 3. Turn on an effect on the Live page; its card says which engine runs it.

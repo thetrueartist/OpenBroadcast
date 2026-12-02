@@ -2,6 +2,8 @@
 name = "ptx_census"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+publish = false
 
 [dependencies]
 ptx_parser = { path = "../vosen_ZLUDA/ptx_parser" }

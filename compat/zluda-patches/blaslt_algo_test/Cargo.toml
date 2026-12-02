@@ -2,6 +2,8 @@
 name = "blaslt_algo_test"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+publish = false
 
 [dependencies]
 cuda_types = { path = "../vosen_ZLUDA/cuda_types" }
