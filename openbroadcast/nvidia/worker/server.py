@@ -32,7 +32,7 @@ FAKE_ENV = "OPENBROADCAST_WORKER_FAKE"
 #: what each kind of object may be asked to do
 METHODS = {
     "afx": {"configure", "process", "reset"},
-    "vfx": {"matte", "blur", "denoise", "composite", "remove"},
+    "vfx": {"matte", "blur", "denoise", "composite", "remove", "superres"},
     "ar": {"face_boxes", "eye_contact"},
 }
 
@@ -91,6 +91,11 @@ class _FakeVideo:
         out = np.empty_like(frame)
         out[:] = np.asarray(color_bgr, np.uint8)
         return out
+
+    def superres(self, frame, scale, mode=1):
+        import cv2
+        h, w = frame.shape[:2]
+        return cv2.resize(frame, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_NEAREST)
 
     def face_boxes(self, frame):
         return [(10.0, 20.0, 30.0, 40.0)]

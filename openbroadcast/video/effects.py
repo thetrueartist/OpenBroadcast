@@ -905,7 +905,7 @@ class SuperResolution(VideoEffect):
     output). Performance, or when the GPU can't keep up live: Lanczos/cubic +
     contrast-adaptive sharpening."""
     open_detail = "OpenBroadcast upscaler"
-    nvidia_none = "NVIDIA's SuperRes runs in the hardware test but is not connected to this effect yet"
+    nvidia_none = None
 
     effect_id = "video_super_resolution"
     AI_WEIGHT = 0.45
@@ -947,6 +947,20 @@ class SuperResolution(VideoEffect):
         if self._ai is not None and not self._ai.ok:
             self._ai = None  # retry after models are downloaded
 
+    def _nvidia(self, frame, size, maxine):
+        """NVIDIA's SuperRes at its supported factor closest to the requested size (at least the
+        requested size where one reaches it), then resized to exactly that size if needed."""
+        h, w = frame.shape[:2]
+        scales = getattr(maxine, "SUPERRES_SCALES", (4 / 3, 1.5, 2.0, 3.0, 4.0))
+        want = size[1] / h
+        s = min((x for x in scales if x >= want - 1e-3), default=max(scales))
+        out = maxine.superres(frame, s, 1 if self.mode == "quality" else 0)
+        detail = f"SuperRes x{s:.3g}"
+        if (out.shape[1], out.shape[0]) != size:
+            out = cv2.resize(out, size, interpolation=cv2.INTER_AREA if out.shape[0] > size[1] else cv2.INTER_LANCZOS4)
+            detail += f", resized to {size[0]}x{size[1]} by OpenBroadcast"
+        return out, detail
+
     def process(self, frame, ctx):
         h, w = frame.shape[:2]
         size = self.output_size(w, h)
@@ -954,6 +968,18 @@ class SuperResolution(VideoEffect):
             self.passthrough = True
             return frame
         self.passthrough = False
+        hub = getattr(ctx, "hub", None)
+        maxine = getattr(hub, "maxine", None)
+        err = None
+        if maxine is not None and hasattr(maxine, "superres"):
+            try:
+                out, detail = self._nvidia(frame, size, maxine)
+                self.used(engines.NVIDIA, detail)
+                return out
+            except Exception as e:  # noqa: BLE001
+                log.warning("NVIDIA SuperRes failed (%s); using OpenBroadcast's upscaler", e)
+                err = e
+        self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(hub, err))
         interp = cv2.INTER_LANCZOS4 if self.mode == "quality" else cv2.INTER_CUBIC
         up = cv2.resize(frame, size, interpolation=interp)
         if self.mode == "quality":

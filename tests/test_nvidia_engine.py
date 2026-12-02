@@ -221,7 +221,7 @@ int NvCVImage_CompositeOverConstant(const Img *src, const Img *mat, const void *
 typedef struct { char name[32]; int has_dir, has_state; unsigned mode; float strength;
                  Img *src, *src1, *dst; } Fx;
 int NvVFX_CreateEffect(const char *n, void **h) {
-  if (strcmp(n, "GreenScreen") && strcmp(n, "BackgroundBlur") && strcmp(n, "Denoising")) return 1;
+  if (strcmp(n, "GreenScreen") && strcmp(n, "BackgroundBlur") && strcmp(n, "Denoising") && strcmp(n, "SuperRes")) return 1;
   Fx *f = calloc(1, sizeof(Fx)); strncpy(f->name, n, 31); *h = f; return 0; }
 void NvVFX_DestroyEffect(void *h) { free(h); }
 int NvVFX_SetString(void *h, const char *p, const char *v) { (void)v; if (strcmp(p, "ModelDir")) return 1; ((Fx *)h)->has_dir = 1; return 0; }
@@ -243,6 +243,12 @@ int NvVFX_CudaStreamSynchronize(void *s) { (void)s; return 0; }
 static void *g_last;
 int NvVFX_Run(void *h, int async) { Fx *f = h; (void)async; Img *s = f->src, *d = f->dst;
   float shift = getenv("STUB_INTERFERE") && g_last && g_last != h ? 1.0f / 255 : 0; g_last = h;
+  if (!strcmp(f->name, "SuperRes")) {   /* nearest neighbour into the larger output; mode 1 marks red */
+    if (f->has_state || d->width <= s->width) return 1;
+    for (unsigned y = 0; y < d->height; ++y) for (unsigned x = 0; x < d->width; ++x)
+      for (int c = 0; c < 3; ++c) put(d, x, y, c, get(s, x * s->width / d->width, y * s->height / d->height, c)
+                                         + (c == 2 && f->mode == 1 ? 1.0f / 255 : 0));
+    return 0; }
   for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x) {
     if (!strcmp(f->name, "GreenScreen")) put(d, x, y, 0, get(s, x, y, 1) > 100 ? 255 : 0);
     else if (!strcmp(f->name, "BackgroundBlur")) { float m = get(f->src1, x, y, 0);
@@ -629,8 +635,8 @@ def test_video_effects_report_the_engine_of_their_last_frame():
     kl = fx.create_effect("virtual_key_light")
     assert kl.engine_info(hub)["engine"] == engines.OPEN
     assert "no runtime model" in kl.engine_info(hub)["fallback"]
-    sr = fx.create_effect("video_super_resolution")
-    assert "not connected" in sr.engine_info(hub)["fallback"]
+    sr = fx.create_effect("video_super_resolution")              # NVIDIA SuperRes is connected now
+    assert sr.nvidia_none is None and "no runtime model" not in (sr.engine_info(hub)["fallback"] or "")
 
 
 def test_engine_text_never_calls_a_fallback_nvidia():
@@ -639,3 +645,41 @@ def test_engine_text_never_calls_a_fallback_nvidia():
     assert kind == "fallback" and "NVIDIA Maxine" not in text and "no folder set" in text
     text, kind = engines.describe(engines.info(engines.NVIDIA, "denoiser_48k"))
     assert kind == "nvidia" and "NVIDIA Maxine" in text
+
+
+
+def test_nvidia_superres_upscales_at_a_supported_factor(vfx_runtime):
+    """SuperRes reads a frame and writes a larger one (f32 planar, no state object), at the
+    factors NVIDIA's model supports; other factors are refused."""
+    from openbroadcast.nvidia.vfx import MaxineVideo, NvVFXError
+    mv = MaxineVideo(vfx_runtime)
+    f = _frame(30, 40)
+    up = mv.superres(f, 2.0, mode=0)
+    assert up.shape == (60, 80, 3)
+    np.testing.assert_array_equal(up[::2, ::2], f)
+    red = mv.superres(f, 2.0, mode=1)
+    assert np.array_equal(red[..., :2], up[..., :2]) and (red[..., 2].astype(int) - up[..., 2] <= 1).all()
+    assert mv.superres(f, 1.5).shape == (45, 60, 3)
+    with pytest.raises(NvVFXError, match="does not support"):
+        mv.superres(f, 2.5)
+    mv.close()
+
+
+def test_video_super_resolution_uses_nvidia_superres(vfx_runtime):
+    """The camera's super resolution effect runs NVIDIA's SuperRes at the supported factor that
+    reaches the requested size, and says when OpenBroadcast resized its result."""
+    from openbroadcast.core import engines
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    from openbroadcast.video.pipeline import EffectRunner
+    runner = EffectRunner(realtime=True)
+    runner.hub.nvidia_requested = True
+    runner.hub.maxine = MaxineVideo(vfx_runtime)
+    runner.update({"video_super_resolution": {"outputHeight": 72, "mode": "quality"}})
+    out, _ = runner.process(_frame(36, 64))
+    info = runner.engine_info()["video_super_resolution"]
+    assert out.shape[:2] == (72, 128) and info["engine"] == engines.NVIDIA and info["detail"] == "SuperRes x2"
+    runner.update({"video_super_resolution": {"outputHeight": 60, "mode": "quality"}})
+    out, _ = runner.process(_frame(36, 64))
+    info = runner.engine_info()["video_super_resolution"]
+    assert out.shape[0] == 60 and "x2" in info["detail"] and "resized" in info["detail"]
+    runner.hub.maxine.close()

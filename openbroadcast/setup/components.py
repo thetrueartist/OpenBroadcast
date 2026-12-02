@@ -51,7 +51,7 @@ class Download:
 HIP_GFX120X = Download(
     "therock-dist-windows-gfx120X-all-7.14.0a20260612.tar.gz",
     "https://therock-nightly-tarball.s3.amazonaws.com/therock-dist-windows-gfx120X-all-7.14.0a20260612.tar.gz",
-    "", 0,
+    "ee44a4d3fee17f55350ef87f0bdfbaf48590e4ec638ce423e4bcc06b670e75a8", 3168469253,
     "MIT (TheRock); components MIT, Apache-2.0, NCSA")
 
 #: where NVIDIA's own installers put the runtimes (and the variables they set)

@@ -321,6 +321,14 @@ class VideoProxy(_FrameProxy):
                           {"color_bgr": [int(c) for c in color_bgr]}, frame)
 
 
+    SUPERRES_SCALES = (4 / 3, 1.5, 2.0, 3.0, 4.0)
+
+    def superres(self, frame, scale: float, mode: int = 1):
+        h, w = frame.shape[:2]
+        out = np.empty((int(round(h * scale)), int(round(w * scale)), 3), np.uint8)
+        return self._call("superres", [frame], {"scale": float(scale), "mode": int(mode)}, out)
+
+
 class ARProxy(_FrameProxy):
     """NVIDIA's AR features in the worker (as openbroadcast.nvidia.ar.MaxineAR)."""
     kind = "ar"

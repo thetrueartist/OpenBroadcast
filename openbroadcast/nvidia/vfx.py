@@ -143,8 +143,9 @@ class _GpuFrames:
         self.api.check(self.api.NvCVImage_Transfer(ctypes.byref(src), ctypes.byref(gpu), scale, self.stream,
                                                    ctypes.byref(self.tmp)), "NvCVImage_Transfer (upload)")
 
-    def _down(self, gpu: NvCVImage, channels: int, scale: float = 1.0) -> np.ndarray:
-        out = np.empty((self.height, self.width) if channels == 1 else (self.height, self.width, 3), np.uint8)
+    def _down(self, gpu: NvCVImage, channels: int, scale: float = 1.0, size: Optional[tuple] = None) -> np.ndarray:
+        w, h = size or (self.width, self.height)
+        out = np.empty((h, w) if channels == 1 else (h, w, 3), np.uint8)
         dst = self._wrap(out, NVCV_A if channels == 1 else NVCV_BGR)
         self.api.check(self.api.NvCVImage_Transfer(ctypes.byref(gpu), ctypes.byref(dst), scale, self.stream,
                                                    ctypes.byref(self.tmp)), "NvCVImage_Transfer (download)")
@@ -211,18 +212,21 @@ class NvVfxEffect(_GpuFrames):
     """One loaded NvVFX effect at a fixed frame size."""
 
     def __init__(self, api: NvVFX, effect: str, model_dir: Path, width: int, height: int,
-                 mode: Optional[int] = None, strength: Optional[float] = None):
+                 mode: Optional[int] = None, strength: Optional[float] = None,
+                 out_size: Optional[tuple] = None):
         super().__init__(api, width, height)
         self.effect = effect
         self.handle = ctypes.c_void_p()
         self.state = (ctypes.c_void_p * 1)()
+        #: SuperRes writes a larger image than it reads
+        self.out_size = out_size if effect == "SuperRes" else None
         c = api.check
         c(api.CreateEffect(effect.encode(), ctypes.byref(self.handle)), f"NvVFX_CreateEffect({effect})")
         try:
-            self.planar_f32 = effect == "Denoising"
+            self.planar_f32 = effect in ("Denoising", "SuperRes")
             if self.planar_f32:
                 self.src = self._gpu_image(NVCV_BGR, NVCV_F32, NVCV_PLANAR)
-                self.dst = self._gpu_image(NVCV_BGR, NVCV_F32, NVCV_PLANAR)
+                self.dst = self._gpu_image(NVCV_BGR, NVCV_F32, NVCV_PLANAR, size=self.out_size)
             elif effect == "GreenScreen":
                 self.src = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
                 self.dst = self._gpu_image(NVCV_A, NVCV_U8, NVCV_CHUNKY)
@@ -243,7 +247,7 @@ class NvVfxEffect(_GpuFrames):
             if strength is not None:
                 c(api.SetF32(self.handle, b"Strength", float(strength)), "NvVFX_SetF32(Strength)")
             c(api.Load(self.handle), "NvVFX_Load")
-            if self.planar_f32:
+            if effect == "Denoising":                  # the one effect with state across frames
                 c(api.AllocateState(self.handle, self.state), "NvVFX_AllocateState")
                 c(api.SetStateObjectHandleArray(self.handle, b"State", self.state),
                   "NvVFX_SetStateObjectHandleArray(State)")
@@ -256,7 +260,8 @@ class NvVfxEffect(_GpuFrames):
         if self.effect == "BackgroundBlur":
             self._up(np.ascontiguousarray(mask, np.uint8), NVCV_A, self.mask)
         self.api.check(self.api.Run(self.handle, 0), "NvVFX_Run")
-        return self._down(self.dst, 1 if self.effect == "GreenScreen" else 3, 255.0 if self.planar_f32 else 1.0)
+        return self._down(self.dst, 1 if self.effect == "GreenScreen" else 3, 255.0 if self.planar_f32 else 1.0,
+                          self.out_size)
 
     def close(self) -> None:
         api = self.api
@@ -290,7 +295,8 @@ class MaxineVideo:
         if fx is None:
             for old in [k for k in self._fx if k[0] == name]:
                 self._fx.pop(old).close()
-            fx = self._fx[key] = NvVfxEffect(self.api, name, self.model_dir, w, h, **params)
+            out = params.pop("out", None)
+            fx = self._fx[key] = NvVfxEffect(self.api, name, self.model_dir, w, h, out_size=out, **params)
             log.info("NVIDIA %s loaded at %dx%d %s", name, w, h, params or "")
         return fx
 
@@ -302,6 +308,18 @@ class MaxineVideo:
     def blur(self, frame: np.ndarray, matte: np.ndarray, strength: float) -> np.ndarray:
         h, w = frame.shape[:2]
         return self._effect("BackgroundBlur", w, h, strength=round(float(strength), 2)).run(frame, _matte_u8(matte))
+
+    #: the upscaling factors NVIDIA's SuperRes model supports
+    SUPERRES_SCALES = (4 / 3, 1.5, 2.0, 3.0, 4.0)
+
+    def superres(self, frame: np.ndarray, scale: float, mode: int = 1) -> np.ndarray:
+        """NVIDIA's SuperRes at one of its supported factors (mode 0 for compressed input, 1 for
+        clean input); the result is round(w * scale) x round(h * scale)."""
+        if not any(abs(scale - s) < 1e-3 for s in self.SUPERRES_SCALES):
+            raise NvVFXError(f"SuperRes does not support a factor of {scale:g}")
+        h, w = frame.shape[:2]
+        out = (int(round(w * scale)), int(round(h * scale)))
+        return self._effect("SuperRes", w, h, mode=int(mode), out=out).run(frame)
 
     def denoise(self, frame: np.ndarray, strength: float) -> np.ndarray:
         h, w = frame.shape[:2]
