@@ -27,9 +27,9 @@ Audio Effects 1.6.1.2 installer (`EULA.txt`, `nv/*.pdf`); the CUDA Toolkit EULA
 | TheRock ROCm/HIP runtime for gfx120X | yes, with notices (MIT; components MIT, Apache-2.0, NCSA) | yes | none known |
 | AMD Adrenalin driver | no (AMD's driver licence) | user installs from AMD | n/a |
 | Unity Capture virtual camera | yes (MIT, bundled with its licence) | n/a | none |
-| NVIDIA Audio/Video Effects and AR runtimes, their models and the TensorRT, cuBLAS, cuFFT and NVRTC libraries inside them | **no** (§8.5) | the files are public on NVIDIA's download server | **yes**: see below |
-| `nvdisasm` (CUDA Toolkit) | **no** (not in Attachment A; developer tools are "for your internal use only") | the archive is public on NVIDIA's server | **yes**: see below |
-| 7-Zip | yes (LGPL-2.1; the unRAR restriction does not apply to the 7z code we would use) | yes | none; only needed to unpack NVIDIA's installers, which raises the question below |
+| NVIDIA Audio/Video Effects and AR runtimes, their models and the TensorRT, cuBLAS, cuFFT and NVRTC libraries inside them | **no** (§8.5) | NVIDIA's own installers, from NVIDIA's public download server, started for the user (below) | **yes**: see below |
+| `nvdisasm` (CUDA Toolkit) | **no** (not in Attachment A; developer tools are "for your internal use only") | yes: NVIDIA's public archive, from which the setup keeps `nvdisasm.exe` and its `LICENSE` | **yes**: see below |
+| 7-Zip | not used by the application | n/a | none |
 
 ## NVIDIA's runtimes: what the licence says
 
@@ -52,10 +52,16 @@ The licence inside each runtime installer (and accepted by whoever installs or u
   applies to us.
 - **§15** Governed by Delaware and US federal law, Santa Clara County courts.
 
-The installer enforces the GPU requirement itself: `AudioFXSDK.nvi` loads `AudioFXSDKExt.dll` and
-carries the message "… is not supported on your existing GPU. An RTX enabled GPU is needed for this
-SDK to install." The hardware test does not run the installer; it unpacks the installer's archive
-with 7-Zip, which never reaches that check.
+The Audio Effects installer enforces the GPU requirement itself: `AudioFXSDK.nvi` loads
+`AudioFXSDKExt.dll` and carries the message "… is not supported on your existing GPU. An RTX enabled
+GPU is needed for this SDK to install." The Video Effects 0.7.6 and AR 0.8.7 installers are NSIS
+installers whose scripts (read from the installers' own headers) contain no GPU check: they show
+NVIDIA's licence, copy the files to `Program Files\NVIDIA Corporation\NVIDIA Video Effects` (or
+`NVIDIA AR SDK`), record `Install_Dir` under `HKLM\Software\NVIDIA Corporation\<name>` and an
+uninstall entry, and run `setpaths.exe` to add the folder to the system path. The application does
+not unpack any of these installers. The developer test tools in `compat/` (`setup_amd_test.py`,
+`video_matrix.py`) do unpack them with 7-Zip, which never reaches the Audio Effects installer's
+check; they predate the question below.
 
 ## nvdisasm: what the CUDA EULA says
 
@@ -98,5 +104,31 @@ access controls.
 4. On a system with an NVIDIA GPU, the NVIDIA backend is within the licence and none of these
    restrictions apply.
 
-How the wizard handles item 3 is the project owner's decision; see "Open decision" in `AGENTS.md`.
-Until it is made, the application does not download or unpack NVIDIA's runtimes automatically.
+## What the setup automates, and what it cannot
+
+The owner decided (December 2026) that the setup should do every permitted step itself and keep the
+user's part to what only the user can do. Three kinds of limit are kept apart:
+
+- **Licence restrictions** are terms of NVIDIA's licences. No automation, setting or consent in
+  OpenBroadcast changes them, and the setup does not pretend otherwise.
+- **Technical measures** are checks NVIDIA's software makes. OpenBroadcast does not work around
+  them, because doing so may count as circumventing a technological measure (DMCA §1201; CDPA
+  s296ZA), which the project rules forbid.
+- **The user's own acts**: accepting NVIDIA's licence and allowing an installer to change the
+  system are decisions only the user can make.
+
+| Step | What the setup does | Limit |
+|---|---|---|
+| Find NVIDIA's runtimes | Looks where NVIDIA's installers put them (registry, the variables they set, Program Files), in folders set for OpenBroadcast, in the folders the compatibility test tools lay out, and a few levels into Downloads, Desktop and Documents | none |
+| Prove they are NVIDIA's | Every library and model is compared with the SHA-256 of the file NVIDIA's pinned installer installs (`openbroadcast/setup/nvidia_runtimes.json`, hashes only); an unpinned version is accepted only with NVIDIA's valid code signature, and labelled as not validated; anything else is not used | none |
+| Configure | Saves each proven folder; nothing for the user to type | none |
+| Video Effects and AR runtimes | Downloads NVIDIA's installer from NVIDIA, checks its pinned SHA-256 and starts it, one after the other; then finds and proves what it installed | **User's act**: NVIDIA's installer shows NVIDIA's licence and asks Windows for permission; the user accepts both. The setup never runs an installer silently or accepts a licence on the user's behalf. **Licence restriction** on an AMD GPU: §8.2, §8.10, §8.11 (above) |
+| Audio Effects runtime, NVIDIA RTX GPU | As above | **User's act**, as above |
+| Audio Effects runtime, any other GPU | Finds and proves a copy already on the computer; otherwise its effects are reported as unavailable to NVIDIA's engine | **Technical measure**: NVIDIA's installer refuses the GPU, and OpenBroadcast does not unpack the installer to avoid that check. **Licence restriction**: §8.2 |
+| nvdisasm (AMD GPUs) | Downloads NVIDIA's public archive, checks its pinned SHA-256, keeps `nvdisasm.exe` and `LICENSE` | **Licence restriction**: CUDA EULA §1.2, §2.1 (above). No technical measure is involved: the archive is a plain zip, served without an account |
+| AMD's HIP runtime | Downloads, checks and unpacks it | none (MIT family) |
+| AMD's GPU driver | Detected; installing it is AMD's own installer's job | user's act |
+
+On an NVIDIA GPU every step is within NVIDIA's licence. On an AMD GPU the downloads and the
+installers work, but running NVIDIA's runtimes there remains outside the licence (item 3 above).
+The setup says so before it downloads anything, in plain terms, and leaves the decision to the user.

@@ -1,17 +1,19 @@
 """What the NVIDIA engine needs on this computer: detection, the permitted downloads, and the
-pinned versions. No user interface here (openbroadcast/ui/setup_wizard.py shows it).
+pinned versions. No user interface here (openbroadcast/ui/setup_wizard.py shows it; NVIDIA's runtimes
+are found, verified and installed by nvidia_runtimes.py).
 
 | Component | How it gets here | Why |
 |---|---|---|
 | Patched ZLUDA, translator executable | in the installer | redistributable (docs/licensing.md) |
 | AMD GPU driver | the user's (AMD Software: Adrenalin) | AMD's driver, not ours to ship |
 | HIP runtime (AMD GPUs) | downloaded here from AMD's TheRock builds, pinned by SHA-256 | MIT family, ~3 GB, so downloaded rather than bundled |
-| NVIDIA Audio/Video Effects and AR runtimes | NVIDIA's installer on NVIDIA GPUs; on AMD GPUs only copies the user already has | NVIDIA licenses them for NVIDIA platforms only and does not allow redistribution |
-| nvdisasm | an installed CUDA Toolkit the user already has | not redistributable; licensed for NVIDIA platforms |
+| NVIDIA Video Effects and AR runtimes | NVIDIA's installer, downloaded from NVIDIA (pinned SHA-256) and started for the user | NVIDIA does not allow redistribution; its installer shows its licence |
+| NVIDIA Audio Effects runtime | NVIDIA's installer on NVIDIA RTX GPUs; elsewhere only a copy already on this computer | its installer refuses other GPUs, and that check is not worked around |
+| nvdisasm (AMD GPUs) | NVIDIA's public archive, pinned by SHA-256; only nvdisasm and its licence are kept | not redistributable |
 
 Downloads resume after an interruption, are checked against their pinned SHA-256 before anything
-is unpacked, and are unpacked with path checks (tarfile's "data" filter): no archive tool, no
-environment variables and no terminal on the user's side.
+is unpacked, and are unpacked with path checks: no archive tool, no environment variables and no
+terminal on the user's side.
 """
 from __future__ import annotations
 
@@ -64,14 +66,6 @@ NVDISASM_WIN = Download(
     "cuda_nvdisasm-windows-x86_64-12.6.77-archive.zip",
     "f3e52fc4cb3bab0e097c7f5d1ee19ff90bf40f3304aef02281dfde989b5d008c", 50158269,
     "NVIDIA CUDA Toolkit EULA")
-
-#: where NVIDIA's own installers put the runtimes (and the variables they set)
-NVIDIA_DEFAULTS = {
-    "afx": ("NVAFX_SDK_DIR", r"NVIDIA Corporation\NVIDIA Audio Effects SDK"),
-    "vfx": ("NV_VIDEO_EFFECTS_PATH", r"NVIDIA Corporation\NVIDIA Video Effects"),
-    "ar": ("NV_AR_SDK_PATH", r"NVIDIA Corporation\NVIDIA AR SDK"),
-}
-
 
 def downloads_dir() -> Path:
     return data_dir() / "downloads"
@@ -132,23 +126,11 @@ def primary_gpu() -> Optional[Gpu]:
     return found[0] if found else None
 
 
-def find_nvidia_runtime(kind: str) -> Optional[Path]:
-    """A runtime NVIDIA's own installer put on this computer (its variable, else its default folder)."""
-    var, rel = NVIDIA_DEFAULTS[kind]
-    cands = [os.environ.get(var)]
-    for pf in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
-        if pf:
-            cands.append(str(Path(pf) / rel))
-    cands.append(str(data_dir() / "runtimes" / kind))
-    for c in cands:
-        if c and (Path(c) / "models").is_dir():
-            return Path(c)
-    return None
-
-
 def find_nvdisasm() -> Optional[Path]:
-    """nvdisasm from a CUDA Toolkit installed on this computer."""
+    """nvdisasm the setup installed, else one from a CUDA Toolkit installed on this computer."""
     exe = "nvdisasm.exe" if sys.platform == "win32" else "nvdisasm"
+    if (data_dir() / "tools" / "nvdisasm" / "bin" / exe).is_file():
+        return data_dir() / "tools" / "nvdisasm" / "bin" / exe
     cands = [os.environ.get("CUDA_PATH")]
     cands += [v for k, v in sorted(os.environ.items(), reverse=True) if k.startswith("CUDA_PATH_V")]
     for c in cands:
@@ -167,7 +149,7 @@ class Report:
     zluda: bool
     translator: bool
     hip: Optional[str]
-    runtimes: dict
+    runtimes: dict                   # kind -> the first folder found (not yet verified) or None
     nvdisasm: Optional[str]
     free_gb: float
     problems: list[str] = field(default_factory=list)
@@ -177,15 +159,15 @@ class Report:
 
 
 def report(settings: dict) -> Report:
-    from ..nvidia import afx_runtime_dir, ar_runtime_dir, runtime_env, vfx_runtime_dir
+    from ..nvidia import runtime_env
+    from . import nvidia_runtimes
     g = primary_gpu()
     vendor = os.environ.get("OPENBROADCAST_GPU_VENDOR", "").lower() or (g.vendor if g else "")
     path = {"nvidia": "nvidia", "amd": "amd"}.get(vendor, "unsupported")
-    runtimes = {
-        "afx": str(afx_runtime_dir(settings.get("nvidia_afx_dir") or None) or find_nvidia_runtime("afx") or "") or None,
-        "vfx": str(vfx_runtime_dir(settings.get("nvidia_vfx_dir") or None) or find_nvidia_runtime("vfx") or "") or None,
-        "ar": str(ar_runtime_dir(settings.get("nvidia_ar_dir") or None) or find_nvidia_runtime("ar") or "") or None,
-    }
+    runtimes = {}
+    for kind in nvidia_runtimes.KINDS:
+        found = nvidia_runtimes.candidates(kind, settings)
+        runtimes[kind] = str(found[0]) if found else None
     hip = runtime_env.hip_dir(settings)
     nvd = runtime_env.nvdisasm_path(settings) or find_nvdisasm()
     try:

@@ -1,0 +1,435 @@
+"""NVIDIA's Audio Effects, Video Effects and AR runtimes on this computer: finding them, proving they
+are NVIDIA's unmodified files, and getting them installed the way NVIDIA distributes them.
+
+Finding: the folders NVIDIA's installers use (their registry entries, the variables they set, their
+default folders), folders set for OpenBroadcast, folders the compatibility test tools lay out
+(`<drive>:\\maxine\\afx-ampere`, `...\\video\\vfx`, `...\\video\\ar`) and, a few levels deep, the
+user's Downloads, Desktop and Documents.
+
+Proving: every library and model is compared with the SHA-256 of the file NVIDIA's pinned installer
+installs (nvidia_runtimes.json, made by scripts/nvidia_manifest.py; hashes only). A runtime whose
+main library is not a pinned build is accepted only if Windows confirms NVIDIA's code signature on
+it, and is reported as a version OpenBroadcast has not validated. Anything else is not used.
+Results are remembered per file (size and modification time), so a runtime is hashed once.
+
+Installing: NVIDIA's own installer, downloaded from NVIDIA and checked against its pinned SHA-256,
+then started so that NVIDIA's installer shows NVIDIA's licence and installs as it always does.
+OpenBroadcast never accepts NVIDIA's licence for the user, never runs an installer silently, and
+never unpacks an installer to get around a check it makes: the Audio Effects installer refuses GPUs
+other than NVIDIA RTX ones, so on any other GPU it is not offered (docs/licensing.md).
+"""
+from __future__ import annotations
+
+import ctypes
+import functools
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+from ..core.paths import data_dir
+from . import components
+
+Progress = Callable[[str, int, int], None]
+
+KINDS = ("afx", "vfx", "ar")
+NAMES = {"afx": "Audio Effects", "vfx": "Video Effects", "ar": "AR"}
+#: the variable NVIDIA's installer sets, and OpenBroadcast's own override
+NVIDIA_ENV = {"afx": "NVAFX_SDK_DIR", "vfx": "NV_VIDEO_EFFECTS_PATH", "ar": "NV_AR_SDK_PATH"}
+APP_ENV = {"afx": "OPENBROADCAST_NVIDIA_AFX", "vfx": "OPENBROADCAST_NVIDIA_VFX", "ar": "OPENBROADCAST_NVIDIA_AR"}
+#: NVIDIA's default install folder under Program Files (from each installer's own script)
+PROGRAM_FILES = {"afx": r"NVIDIA Corporation\NVIDIA Audio Effects SDK",
+                 "vfx": r"NVIDIA Corporation\NVIDIA Video Effects",
+                 "ar": r"NVIDIA Corporation\NVIDIA AR SDK"}
+#: registry keys the Video Effects and AR installers write (Install_Dir, and their uninstall entry)
+REGISTRY = {"vfx": (r"Software\NVIDIA Corporation\NVIDIA Video Effects", "NVIDIA Video Effects"),
+            "ar": (r"Software\NVIDIA Corporation\NVIDIA AR SDK", "NVIDIA AR SDK")}
+#: folders the compatibility test tools (compat/setup_amd_test.py, compat/video_matrix.py) lay out
+TEST_LAYOUTS = {"afx": ("maxine/afx-ampere",), "vfx": ("maxine/video/vfx",), "ar": ("maxine/video/ar",)}
+#: installers that refuse to install unless the GPU is an NVIDIA RTX GPU (checked in NVIDIA's own
+#: installer extension, AudioFXSDKExt.dll: "An RTX enabled GPU is needed for this SDK to install")
+GPU_GATED = {"afx"}
+
+VERIFIED, SIGNED, MODIFIED, INCOMPLETE, UNKNOWN = "verified", "signed", "modified", "incomplete", "unknown"
+
+
+@functools.lru_cache(maxsize=1)
+def manifest() -> dict:
+    return json.loads((Path(__file__).with_name("nvidia_runtimes.json")).read_text(encoding="utf-8"))["runtimes"]
+
+
+def main_library(kind: str) -> str:
+    return manifest()[kind][0]["main"]
+
+
+def pinned(kind: str) -> dict:
+    """The pinned build the setup installs (the Ampere build: on an AMD GPU, ZLUDA presents the GPU
+    as compute capability 8.6, which is what NVIDIA's Ampere models are built for)."""
+    return manifest()[kind][0]
+
+
+def installer_download(kind: str) -> components.Download:
+    i = pinned(kind)["installer"]
+    return components.Download(i["name"], i["url"], i["sha256"], i["size"], "NVIDIA Software License Agreement")
+
+
+# -- finding ---------------------------------------------------------------------------------------
+
+def _registry_dirs(kind: str) -> list[str]:
+    if sys.platform != "win32" or kind not in REGISTRY:
+        return []
+    import winreg
+    key, uninstall = REGISTRY[kind]
+    out: list[str] = []
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            for sub, value in ((key, "Install_Dir"),
+                               (rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{uninstall}", "UninstallString")):
+                try:
+                    with winreg.OpenKey(root, sub, 0, winreg.KEY_READ | view) as k:
+                        v = str(winreg.QueryValueEx(k, value)[0]).strip().strip('"')
+                except OSError:
+                    continue
+                out.append(str(Path(v).parent) if value == "UninstallString" else v)
+    return out
+
+
+def _drives() -> list[Path]:
+    if sys.platform != "win32":
+        return [Path("/")]
+    k32 = ctypes.windll.kernel32
+    mask = k32.GetLogicalDrives()
+    roots = [f"{chr(65 + i)}:\\" for i in range(2, 26) if mask >> i & 1]
+    return [Path(r) for r in roots if k32.GetDriveTypeW(r) == 3]      # local fixed disks only
+
+
+def _user_folders() -> list[Path]:
+    home = Path.home()
+    return [home / n for n in ("Downloads", "Desktop", "Documents")]
+
+
+def _walk(root: Path, name: str, depth: int, budget: list[int]) -> Iterable[Path]:
+    """Folders under root (at most `depth` levels) that contain `name`, visiting at most budget[0]
+    folders in all; hidden, system and very large trees are skipped."""
+    stack = [(root, 0)]
+    while stack and budget[0] > 0:
+        d, lvl = stack.pop()
+        budget[0] -= 1
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        if any(e.name.lower() == name.lower() and e.is_file() for e in entries):
+            yield d
+            continue
+        if lvl < depth:
+            for e in entries:
+                if e.is_dir(follow_symlinks=False) and not e.name.startswith((".", "$")) \
+                        and e.name.lower() not in ("node_modules", "appdata", "windows", "program files",
+                                                   "program files (x86)", "programdata"):
+                    stack.append((Path(e.path), lvl + 1))
+
+
+def candidates(kind: str, settings: Optional[dict] = None, search_user_folders: bool = True) -> list[Path]:
+    """Folders that hold this runtime's main library and a models folder, best first, each once."""
+    main = main_library(kind)
+    raw: list[Optional[str]] = [(settings or {}).get(f"nvidia_{kind}_dir"), os.environ.get(APP_ENV[kind]),
+                                os.environ.get(NVIDIA_ENV[kind])]
+    raw += _registry_dirs(kind)
+    for pf in (os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles")):
+        if pf:
+            raw.append(str(Path(pf) / PROGRAM_FILES[kind]))
+    raw.append(str(data_dir() / "runtimes" / kind))
+    for drive in _drives():
+        raw += [str(drive / rel) for rel in TEST_LAYOUTS[kind]]
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def add(p: Path) -> None:
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            return
+        if key not in seen and (p / main).is_file() and (p / "models").is_dir():
+            seen.add(key)
+            found.append(p)
+
+    for c in raw:
+        if c:
+            add(Path(c))
+    if search_user_folders:
+        budget = [4000]
+        for root in _user_folders():
+            if root.is_dir():
+                for d in _walk(root, main, 4, budget):
+                    add(d)
+    return found
+
+
+# -- proving ---------------------------------------------------------------------------------------
+
+@dataclass
+class Verdict:
+    kind: str
+    path: str
+    status: str                       # VERIFIED, SIGNED, MODIFIED, INCOMPLETE or UNKNOWN
+    version: str = ""
+    build: str = ""
+    detail: str = ""
+    missing: list[str] = field(default_factory=list)          # libraries
+    missing_models: list[str] = field(default_factory=list)
+    mismatched: list[str] = field(default_factory=list)
+
+    @property
+    def usable(self) -> bool:
+        return self.status in (VERIFIED, SIGNED)
+
+    def to_dict(self) -> dict:
+        return asdict(self) | {"usable": self.usable}
+
+
+def _cache_file() -> Path:
+    return data_dir() / "runtimes" / "verified.json"
+
+
+def _stat_key(p: Path) -> Optional[list]:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _load_cache() -> dict:
+    try:
+        return json.loads(_cache_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _hash(p: Path, known: dict, progress: Optional[Progress], cancelled: Callable[[], bool], label: str) -> str:
+    """SHA-256 of p, from the cache when p's size and modification time are unchanged."""
+    key = str(p)
+    st = _stat_key(p)
+    hit = known.get(key)
+    if hit and st and hit[:2] == st:
+        return hit[2]
+    h = hashlib.sha256()
+    size, done = (st or [0])[0], 0
+    with open(p, "rb") as f:
+        while chunk := f.read(1 << 22):
+            if cancelled():
+                raise components.Cancelled()
+            h.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress(label, done, size)
+    digest = h.hexdigest()
+    if st:
+        known[key] = [*st, digest]
+    return digest
+
+
+def _nvidia_signed(p: Path) -> tuple[bool, str]:
+    """Whether Windows reports a valid Authenticode signature by NVIDIA Corporation on p."""
+    if sys.platform != "win32":
+        return False, "code signatures can only be checked on Windows"
+    cmd = ("$s = Get-AuthenticodeSignature -LiteralPath $env:OB_SIGNED_FILE; "
+           "[pscustomobject]@{Status=[string]$s.Status; Subject=[string]$s.SignerCertificate.Subject} | "
+           "ConvertTo-Json -Compress")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                           capture_output=True, text=True, timeout=60, creationflags=0x08000000,
+                           env={**os.environ, "OB_SIGNED_FILE": str(p)})
+        d = json.loads(r.stdout or "{}")
+    except Exception as e:  # noqa: BLE001
+        return False, f"signature check failed: {type(e).__name__}"
+    subject = str(d.get("Subject") or "")
+    ok = d.get("Status") == "Valid" and "O=NVIDIA Corporation" in subject
+    return ok, f"signature {d.get('Status') or 'missing'}" + (f" ({subject.split(',')[0]})" if subject else "")
+
+
+def _file_version(p: Path) -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        ver = ctypes.windll.version
+        size = ver.GetFileVersionInfoSizeW(str(p), None)
+        buf = ctypes.create_string_buffer(size)
+        ver.GetFileVersionInfoW(str(p), 0, size, buf)
+        ptr, n = ctypes.c_void_p(), ctypes.c_uint()
+        ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(n))
+        ms, ls = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32 * 4)).contents[2:4]
+        return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def verify(kind: str, folder: Path | str, progress: Optional[Progress] = None,
+           cancelled: Callable[[], bool] = lambda: False) -> Verdict:
+    folder = Path(folder)
+    main = main_library(kind)
+    if not (folder / main).is_file():
+        return Verdict(kind, str(folder), INCOMPLETE, detail=f"{main} is not in this folder", missing=[main])
+    known = _load_cache()
+    label = f"checking NVIDIA {NAMES[kind]}"
+    try:
+        digest = _hash(folder / main, known, progress, cancelled, label)
+        build = next((b for b in manifest()[kind] if b["files"][main][0] == digest), None)
+        if build is None:
+            signed, how = _nvidia_signed(folder / main)
+            v = Verdict(kind, str(folder), SIGNED if signed else UNKNOWN, version=_file_version(folder / main),
+                        detail=("signed by NVIDIA, but not a version OpenBroadcast has validated" if signed else
+                                f"not a pinned NVIDIA build and not confirmed as NVIDIA's ({how})"))
+            if signed and not (folder / "models").is_dir():
+                v.status, v.detail = INCOMPLETE, "no models folder"
+            return v
+        v = Verdict(kind, str(folder), VERIFIED, version=build["version"], build=build["build"])
+        for name, (sha, size) in build["files"].items():
+            p = folder / name
+            if not p.is_file():
+                if name.startswith("models/"):
+                    if name.endswith(".trtpkg"):
+                        v.missing_models.append(name[7:])
+                else:
+                    v.missing.append(name)
+                continue
+            if p.stat().st_size != size or _hash(p, known, progress, cancelled, label) != sha:
+                v.mismatched.append(name)
+    finally:
+        try:
+            _cache_file().parent.mkdir(parents=True, exist_ok=True)
+            _cache_file().write_text(json.dumps(known), encoding="utf-8")
+        except OSError:
+            pass
+    if v.mismatched:
+        v.status = MODIFIED
+        v.detail = f"{len(v.mismatched)} file(s) differ from NVIDIA's {v.version} build: " + ", ".join(v.mismatched[:4])
+    elif v.missing:
+        v.status = INCOMPLETE
+        v.detail = "missing " + ", ".join(v.missing[:4])
+    else:
+        v.detail = f"NVIDIA {NAMES[kind]} {v.version} ({v.build}), every file as NVIDIA ships it"
+        if v.missing_models:
+            v.detail += f"; {len(v.missing_models)} model(s) absent"
+    return v
+
+
+def best(kind: str, settings: Optional[dict] = None, progress: Optional[Progress] = None,
+         cancelled: Callable[[], bool] = lambda: False, search_user_folders: bool = True) -> Optional[Verdict]:
+    """The best runtime found: a verified one, else an NVIDIA-signed one, else the first one found
+    (unusable, so that the setup can say why)."""
+    verdicts = [verify(kind, c, progress, cancelled) for c in candidates(kind, settings, search_user_folders)]
+    for status in (VERIFIED, SIGNED):
+        for v in verdicts:
+            if v.status == status:
+                return v
+    return verdicts[0] if verdicts else None
+
+
+# -- installing ------------------------------------------------------------------------------------
+
+def installable(kind: str, gpu_vendor: str) -> tuple[bool, str]:
+    """Whether NVIDIA's installer for this runtime can install on this computer, and if not, why."""
+    if sys.platform != "win32":
+        return False, "NVIDIA's runtime installers are for Windows"
+    if kind in GPU_GATED and gpu_vendor != "nvidia":
+        return False, ("NVIDIA's Audio Effects installer checks for an NVIDIA RTX GPU and stops on any other "
+                       "GPU; OpenBroadcast does not work around that check")
+    return True, ""
+
+
+def fetch_installer(kind: str, progress: Optional[Progress] = None,
+                    cancelled: Callable[[], bool] = lambda: False) -> Path:
+    d = installer_download(kind)
+    return components.fetch(d, components.downloads_dir() / d.name, progress, cancelled)
+
+
+def run_installer(path: Path) -> int:
+    """Start NVIDIA's installer as NVIDIA ships it (it shows NVIDIA's licence and asks Windows for
+    permission to install) and wait for it to close. Returns its exit code."""
+    if sys.platform != "win32":
+        raise OSError("NVIDIA's runtime installers run on Windows only")
+    from ctypes import wintypes
+
+    class SEI(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
+                    ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                    ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
+                    ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                    ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
+
+    sei = SEI(cbSize=ctypes.sizeof(SEI), fMask=0x40, lpVerb="open", lpFile=str(path),
+              lpDirectory=str(path.parent), nShow=1)            # SEE_MASK_NOCLOSEPROCESS, SW_SHOWNORMAL
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+        raise ctypes.WinError()
+    k32 = ctypes.windll.kernel32
+    k32.WaitForSingleObject(sei.hProcess, 0xFFFFFFFF)
+    code = wintypes.DWORD()
+    k32.GetExitCodeProcess(sei.hProcess, ctypes.byref(code))
+    k32.CloseHandle(sei.hProcess)
+    return code.value
+
+
+def install(kind: str, gpu_vendor: str, progress: Optional[Progress] = None,
+            cancelled: Callable[[], bool] = lambda: False) -> Optional[Verdict]:
+    """Download NVIDIA's installer, start it, and find what it installed."""
+    ok, why = installable(kind, gpu_vendor)
+    if not ok:
+        raise RuntimeError(why)
+    exe = fetch_installer(kind, progress, cancelled)
+    if progress:
+        progress(f"NVIDIA's {NAMES[kind]} installer is open", 0, 0)
+    run_installer(exe)
+    v = best(kind, None, progress, cancelled, search_user_folders=False)
+    if v is not None and v.usable:
+        exe.unlink(missing_ok=True)               # keep it only if the install did not succeed
+    return v
+
+
+# -- nvdisasm --------------------------------------------------------------------------------------
+
+def nvdisasm_dir() -> Path:
+    return data_dir() / "tools" / "nvdisasm"
+
+
+def install_nvdisasm(progress: Optional[Progress] = None, cancelled: Callable[[], bool] = lambda: False,
+                     d: components.Download = components.NVDISASM_WIN) -> Path:
+    """NVIDIA's nvdisasm at the version the translator is validated with: the archive NVIDIA serves
+    publicly, checked against its pinned SHA-256, and only nvdisasm and its licence taken out of it."""
+    dest = nvdisasm_dir()
+    exe_name = "nvdisasm.exe"                       # the pinned archive is NVIDIA's Windows build
+    marker = dest / ".openbroadcast-source"
+    if marker.is_file() and marker.read_text().split()[:1] == [d.sha256] and (dest / "bin" / exe_name).is_file():
+        return dest / "bin" / exe_name
+    archive = components.fetch(d, components.downloads_dir() / d.name, progress, cancelled)
+    staging = dest.with_name(dest.name + ".unpacking")
+    if staging.exists():
+        shutil.rmtree(staging)
+    (staging / "bin").mkdir(parents=True)
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            parts = info.filename.split("/")
+            if len(parts) == 2 and parts[1] == "LICENSE":
+                target = staging / "LICENSE"
+            elif len(parts) == 3 and parts[1:] == ["bin", "nvdisasm.exe"]:
+                target = staging / "bin" / "nvdisasm.exe"
+            else:
+                continue
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 1 << 20)
+    if not (staging / "bin" / "nvdisasm.exe").is_file():
+        shutil.rmtree(staging, ignore_errors=True)
+        raise IOError(f"{d.name} did not contain bin/nvdisasm.exe")
+    (staging / ".openbroadcast-source").write_text(f"{d.sha256}  {d.name}\n")
+    if dest.exists():
+        shutil.rmtree(dest)
+    os.replace(staging, dest)
+    archive.unlink(missing_ok=True)
+    return dest / "bin" / "nvdisasm.exe"

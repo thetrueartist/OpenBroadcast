@@ -2,8 +2,11 @@
 
 1. This computer: GPU, driver, the bundled compatibility layer, what is already installed.
 2. Engine mode: NVIDIA preferred (recommended, experimental), NVIDIA only (strict), open models.
-3. Components: the permitted download (AMD's HIP runtime) with progress, and NVIDIA's runtimes and
-   nvdisasm where they are already on this computer, with what their licences allow.
+3. Components: finds NVIDIA's runtimes on this computer and checks every file against NVIDIA's pinned
+   builds, then, with one button, does every permitted step that is still needed: AMD's HIP runtime
+   and NVIDIA's nvdisasm (downloaded and checked), and NVIDIA's own installers for the runtimes that
+   are missing (downloaded from NVIDIA, checked, and started so NVIDIA's installer shows NVIDIA's
+   licence). What cannot be automated, and why, is said on the page.
 4. Check: starts the NVIDIA worker and loads NVIDIA's models, showing what runs.
 
 The mode is saved only when the user finishes or picks it; closing the dialog changes nothing.
@@ -21,6 +24,7 @@ from ..branding import APP_NAME
 from ..core import modes
 from ..i18n import tr
 from ..setup import components
+from ..setup import nvidia_runtimes as nvrt
 from .widgets import hline, label
 
 OK, MISSING = "✔", "✖"
@@ -38,6 +42,7 @@ def text(s: str, obj: str = "", wrap: bool = True) -> QLabel:
 class SetupWizard(QDialog):
     progress = Signal(str, int, int)
     finished_task = Signal(str, str)        # task, error ("" when it succeeded)
+    verdicts_ready = Signal(object)         # {kind: Verdict or None}
 
     def __init__(self, engine, colors, parent=None):
         super().__init__(parent)
@@ -48,6 +53,8 @@ class SetupWizard(QDialog):
         self._cancel = False
         self._busy = False
         self.report = components.report(engine.state.settings())
+        self.verdicts: dict = {}
+        self._verified = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(26, 22, 26, 18)
         self.stack = QStackedWidget()
@@ -70,6 +77,7 @@ class SetupWizard(QDialog):
         lay.addLayout(row)
         self.progress.connect(self._on_progress)
         self.finished_task.connect(self._on_task_done)
+        self.verdicts_ready.connect(self._on_verdicts)
         self._go(0)
 
     # -- pages -------------------------------------------------------------------------------------
@@ -105,10 +113,11 @@ class SetupWizard(QDialog):
             self._line(wl, r.zluda and r.translator, tr("Compatibility layer (ZLUDA, translator): bundled")
                        if r.zluda and r.translator else tr("Compatibility layer: missing from this installation"))
             self._line(wl, bool(r.hip), tr("AMD HIP runtime: {where}", where=r.hip or tr("not installed yet")))
-        for kind, name in (("afx", "Audio Effects"), ("vfx", "Video Effects"), ("ar", "AR")):
+        for kind in nvrt.KINDS:
             where = r.runtimes.get(kind)
-            self._line(wl, bool(where), tr("NVIDIA {name} runtime: {where}", name=name,
-                                           where=where or tr("not found")))
+            self._line(wl, bool(where), tr("NVIDIA {name} runtime: found in {where} (checked on the next pages)",
+                                           name=nvrt.NAMES[kind], where=where) if where else
+                       tr("NVIDIA {name} runtime: not found yet", name=nvrt.NAMES[kind]))
         wl.addWidget(text(tr("Free space: {gb} GB", gb=r.free_gb), "Faint"))
         wl.addStretch(1)
         return w
@@ -140,58 +149,66 @@ class SetupWizard(QDialog):
     def _page_components(self) -> QWidget:
         r = self.report
         w, wl = self._page(tr("Components"), "")
-        if r.path == "amd":
-            wl.addWidget(label(tr("AMD HIP runtime"), "H3"))
-            wl.addWidget(label(tr("AMD's GPU runtime and libraries that ZLUDA runs on (TheRock build for RX 9000 "
-                                  "and RX 7000, MIT licensed). About 3.2 GB, downloaded from AMD and checked "
-                                  "against its pinned SHA-256."), "Faint", wrap=True))
+        self.comp_rows: dict[str, QLabel] = {}
+
+        def comp_row(key: str, title: str, initial: str, chooser=None) -> None:
             hr = QHBoxLayout()
-            self.hip_status = text(r.hip or tr("Not installed"), "Muted")
-            hr.addWidget(self.hip_status, 1)
-            self.hip_btn = QPushButton(tr("Download and install"))
-            self.hip_btn.setEnabled(not r.hip and bool(components.HIP_GFX120X.sha256))
-            self.hip_btn.clicked.connect(self._install_hip)
-            hr.addWidget(self.hip_btn)
-            wl.addLayout(hr)
-            self.bar = QProgressBar()
-            self.bar.hide()
-            wl.addWidget(self.bar)
-            wl.addWidget(hline())
-        wl.addWidget(label(tr("NVIDIA's runtimes"), "H3"))
-        if r.path == "nvidia":
-            note = tr("Install NVIDIA's Audio Effects, Video Effects and AR runtimes with NVIDIA's own installers "
-                      "(from NVIDIA's Broadcast SDK download page); {app} finds them where they install.",
-                      app=APP_NAME)
-        else:
-            note = tr("NVIDIA licenses its runtimes for systems with NVIDIA GPUs and does not allow them to be "
-                      "redistributed, so {app} neither includes them nor downloads them for an AMD GPU. Running "
-                      "them on an AMD GPU is outside NVIDIA's licence; whether you may do so depends on your own "
-                      "licence and local law (see docs/licensing.md). If you have them on this computer, choose "
-                      "their folders here.", app=APP_NAME)
-        wl.addWidget(text(note, "Faint"))
-        self.rt_labels = {}
-        for kind, name in (("afx", "Audio Effects"), ("vfx", "Video Effects"), ("ar", "AR")):
-            hr = QHBoxLayout()
-            lb = text(f"NVIDIA {name}: " + (r.runtimes.get(kind) or tr("not found")), "Muted")
-            self.rt_labels[kind] = lb
+            name = text(title, "H3", wrap=False)
+            name.setMinimumWidth(190)
+            hr.addWidget(name)
+            lb = text(initial, "Muted")
+            lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self.comp_rows[key] = lb
             hr.addWidget(lb, 1)
-            b = QPushButton(tr("Choose folder…"))
-            b.clicked.connect(lambda _=False, k=kind: self._choose_runtime(k))
-            hr.addWidget(b)
+            if chooser:
+                b = QPushButton(tr("Choose…"))
+                b.clicked.connect(chooser)
+                hr.addWidget(b)
             wl.addLayout(hr)
+
         if r.path == "amd":
-            hr = QHBoxLayout()
-            self.nvd_label = text(tr("nvdisasm (from a CUDA Toolkit on this computer): {where}",
-                                     where=r.nvdisasm or tr("not found")), "Muted")
-            hr.addWidget(self.nvd_label, 1)
-            b = QPushButton(tr("Choose file…"))
-            b.clicked.connect(self._choose_nvdisasm)
-            hr.addWidget(b)
-            wl.addLayout(hr)
-            wl.addWidget(label(tr("The translator uses NVIDIA's nvdisasm to read GPU code that NVIDIA ships only "
-                                  "as machine code. It is part of NVIDIA's CUDA Toolkit, which may not be "
-                                  "redistributed; without it, those modules cannot be translated."),
-                               "Faint", wrap=True))
+            comp_row("hip", tr("AMD HIP runtime"), r.hip or tr("not installed"))
+            comp_row("nvdisasm", "nvdisasm", r.nvdisasm or tr("not installed"), self._choose_nvdisasm)
+        for kind in nvrt.KINDS:
+            comp_row(kind, f"NVIDIA {nvrt.NAMES[kind]}", tr("looking…"), lambda _=False, k=kind: self._choose_runtime(k))
+        wl.addWidget(hline())
+        self.plan_label = text("", "Muted")
+        wl.addWidget(self.plan_label)
+        hr = QHBoxLayout()
+        self.auto_btn = QPushButton(tr("Set up automatically"))
+        self.auto_btn.setObjectName("Primary")
+        self.auto_btn.setEnabled(False)
+        self.auto_btn.clicked.connect(self._auto_setup)
+        hr.addWidget(self.auto_btn)
+        self.status = text("", "Faint")
+        hr.addWidget(self.status, 1)
+        wl.addLayout(hr)
+        self.bar = QProgressBar()
+        self.bar.hide()
+        wl.addWidget(self.bar)
+        wl.addWidget(hline())
+        if r.path == "amd":
+            notes = [
+                tr("Licence (not something {app} can change, and not changed by accepting anything here): NVIDIA "
+                   "licenses its Audio Effects, Video Effects and AR runtimes, and nvdisasm, for systems with NVIDIA "
+                   "GPUs, and its licence prohibits replacing their CUDA libraries and translating their GPU code for "
+                   "other hardware. Running them on this AMD GPU is outside NVIDIA's licence; whether you may do it "
+                   "depends on your circumstances and local law. Details: docs/licensing.md.", app=APP_NAME),
+                tr("What the button does: downloads AMD's HIP runtime (about 3.2 GB) from AMD and nvdisasm (50 MB) from "
+                   "NVIDIA, and NVIDIA's Video Effects and AR installers from NVIDIA, each checked against its pinned "
+                   "SHA-256. NVIDIA's installers open one after the other: accept NVIDIA's licence in them yourself, "
+                   "and {app} finds and checks what they install.", app=APP_NAME),
+                tr("What cannot be automated: NVIDIA's Audio Effects installer checks for an NVIDIA RTX GPU and stops on "
+                   "this computer, and {app} does not work around that check. If NVIDIA's Audio Effects runtime is "
+                   "already on this computer, {app} finds and checks it; otherwise the audio effects are marked "
+                   "unavailable for NVIDIA's engine and say so.", app=APP_NAME),
+            ]
+        else:
+            notes = [tr("What the button does: downloads NVIDIA's installers for the runtimes that are missing from "
+                        "NVIDIA, checks each against its pinned SHA-256 and opens it. Accept NVIDIA's licence in the "
+                        "installer yourself; {app} then finds and checks what it installed.", app=APP_NAME)]
+        for n in notes:
+            wl.addWidget(text(n, "Faint"))
         wl.addStretch(1)
         return w
 
@@ -206,72 +223,182 @@ class SetupWizard(QDialog):
         return w
 
     # -- actions -----------------------------------------------------------------------------------
-    def _install_hip(self) -> None:
-        self._cancel = False
+    def _vendor(self) -> str:
+        return self.report.path if self.report.path in ("nvidia", "amd") else ""
+
+    def _verify_all(self) -> None:
+        """Find and check NVIDIA's runtimes in the background (hashing takes a while the first time;
+        later runs reuse the remembered results)."""
+        if self._busy:
+            return
         self._busy = True
-        self.hip_btn.setEnabled(False)
-        self.bar.show()
+        self.status.setText(tr("Checking NVIDIA's runtimes on this computer…"))
+        settings = self.engine.state.settings()
 
         def work():
-            try:
-                dest = components.install_hip(lambda what, n, t: self.progress.emit(what, n, t),
-                                              lambda: self._cancel)
-                self.engine.state.update_settings(hip_dir=str(dest))
-                self.finished_task.emit("hip", "")
-            except components.Cancelled:
-                self.finished_task.emit("hip", tr("cancelled; it resumes where it stopped next time"))
-            except Exception as e:  # noqa: BLE001
-                self.finished_task.emit("hip", f"{type(e).__name__}: {e}")
-        threading.Thread(target=work, name="setup-hip", daemon=True).start()
+            out = {}
+            for kind in nvrt.KINDS:
+                try:
+                    out[kind] = nvrt.best(kind, settings, lambda what, n, t: self.progress.emit(what, n, t),
+                                          lambda: self._cancel)
+                except Exception as e:  # noqa: BLE001
+                    out[kind] = nvrt.Verdict(kind, "", nvrt.UNKNOWN, detail=f"{type(e).__name__}: {e}")
+            self.verdicts_ready.emit(out)
+        threading.Thread(target=work, name="setup-verify", daemon=True).start()
+
+    def _on_verdicts(self, out: dict) -> None:
+        self._busy = False
+        self._verified = True
+        self.bar.hide()
+        self.status.setText("")
+        self.verdicts.update(out)
+        self._apply_verdicts()
+        self._refresh_rows()
+
+    def _apply_verdicts(self) -> None:
+        """Use every runtime that proved genuine. A folder the user set that did not prove genuine is
+        replaced only by one that did; it is never cleared silently."""
+        s = {}
+        for kind, v in self.verdicts.items():
+            if v is not None and v.usable and self.engine.state.setting(f"nvidia_{kind}_dir") != v.path:
+                s[f"nvidia_{kind}_dir"] = v.path
+        if s:
+            self.engine.state.update_settings(**s)
+
+    def _verdict_text(self, kind: str) -> str:
+        v = self.verdicts.get(kind)
+        if v is None:
+            if kind in nvrt.GPU_GATED and self._vendor() != "nvidia":
+                return tr("not on this computer; NVIDIA's installer for it only installs on NVIDIA RTX GPUs")
+            return tr("not on this computer")
+        if v.status == nvrt.VERIFIED:
+            line = f"{OK} " + tr("{version} ({build}), every file verified: {path}", version=v.version,
+                                 build=v.build, path=v.path)
+            if v.missing_models:
+                line += "\n" + tr("Models missing from it: {names}", names=", ".join(v.missing_models))
+            return line
+        if v.status == nvrt.SIGNED:
+            return f"{OK} " + tr("signed by NVIDIA, version {version} not validated with {app}: {path}",
+                                 version=v.version or "?", app=APP_NAME, path=v.path)
+        return f"{MISSING} " + tr("not used: {detail} ({path})", detail=v.detail, path=v.path)
+
+    def _plan(self) -> list[str]:
+        r, steps = self.report, []
+        if r.path == "amd":
+            if not r.hip:
+                steps.append("hip")
+            if not r.nvdisasm:
+                steps.append("nvdisasm")
+        if r.path in ("amd", "nvidia"):
+            for kind in nvrt.KINDS:
+                v = self.verdicts.get(kind)
+                if not (v and v.usable) and nvrt.installable(kind, self._vendor())[0]:
+                    steps.append(kind)
+        return steps
+
+    def _refresh_rows(self) -> None:
+        r = self.report
+        if "hip" in self.comp_rows:
+            self.comp_rows["hip"].setText(f"{OK} {r.hip}" if r.hip else tr("not installed"))
+        if "nvdisasm" in self.comp_rows:
+            self.comp_rows["nvdisasm"].setText(f"{OK} {r.nvdisasm}" if r.nvdisasm else tr("not installed"))
+        for kind in nvrt.KINDS:
+            self.comp_rows[kind].setText(self._verdict_text(kind) if self._verified else tr("looking…"))
+        steps = self._plan()
+        names = {"hip": tr("AMD HIP runtime"), "nvdisasm": "nvdisasm",
+                 **{k: tr("NVIDIA {name} installer", name=nvrt.NAMES[k]) for k in nvrt.KINDS}}
+        if not self._verified:
+            self.plan_label.setText("")
+        elif steps:
+            self.plan_label.setText(tr("Still needed: {items}", items=", ".join(names[x] for x in steps)))
+        else:
+            self.plan_label.setText(tr("Nothing else can be set up automatically on this computer."))
+        self.auto_btn.setEnabled(self._verified and bool(steps) and not self._busy)
+
+    def _auto_setup(self) -> None:
+        steps = self._plan()
+        if not steps:
+            return
+        self._cancel = False
+        self._busy = True
+        self.auto_btn.setEnabled(False)
+        self.bar.show()
+        vendor = self._vendor()
+        emit = lambda what, n, t: self.progress.emit(what, n, t)   # noqa: E731
+
+        def work():
+            errors = []
+            for step in steps:
+                try:
+                    if step == "hip":
+                        dest = components.install_hip(emit, lambda: self._cancel)
+                        self.engine.state.update_settings(hip_dir=str(dest))
+                    elif step == "nvdisasm":
+                        exe = nvrt.install_nvdisasm(emit, lambda: self._cancel)
+                        self.engine.state.update_settings(nvdisasm_path=str(exe))
+                    else:
+                        self.progress.emit(tr("Downloading NVIDIA's {name} installer", name=nvrt.NAMES[step]), 0, 0)
+                        v = nvrt.install(step, vendor, emit, lambda: self._cancel)
+                        if v is None or not v.usable:
+                            errors.append(tr("NVIDIA {name}: the installer closed without installing it",
+                                             name=nvrt.NAMES[step]))
+                except components.Cancelled:
+                    errors.append(tr("cancelled; downloads resume where they stopped next time"))
+                    break
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"{step}: {type(e).__name__}: {e}")
+            self.finished_task.emit("auto", "; ".join(errors))
+        threading.Thread(target=work, name="setup-auto", daemon=True).start()
 
     def _on_progress(self, what: str, n: int, total: int) -> None:
         if total:
             self.bar.setRange(0, 1000)
             self.bar.setValue(int(1000 * n / total))
-            self.hip_status.setText(f"{what}: {n / 1e9:.2f} / {total / 1e9:.2f} GB")
+            self.status.setText(f"{what}: {n / 1e6:,.0f} / {total / 1e6:,.0f} MB")
         else:
             self.bar.setRange(0, 0)
-            self.hip_status.setText(f"{what}: {n}")
+            self.status.setText(what if not n else f"{what}: {n}")
+        if not self.bar.isVisible():
+            self.bar.show()
 
     def _on_task_done(self, task: str, error: str) -> None:
         self._busy = False
-        if task == "hip":
-            self.bar.hide()
-            self.report = components.report(self.engine.state.settings())
-            self.hip_status.setText(error or (self.report.hip or ""))
-            self.hip_btn.setEnabled(bool(error))
+        self.bar.hide()
+        self.report = components.report(self.engine.state.settings())
+        self.status.setText(error or tr("Done."))
+        self._verified = False
+        self._verify_all()
 
     def _choose_runtime(self, kind: str) -> None:
-        from .. import nvidia
+        if self._busy:
+            return
         d = QFileDialog.getExistingDirectory(self, tr("Choose the folder"))
         if not d:
             return
-        check = {"afx": nvidia.afx_runtime_dir, "vfx": nvidia.vfx_runtime_dir, "ar": nvidia.ar_runtime_dir}[kind]
-        if check(d) is None:
-            self.rt_labels[kind].setText(tr("That folder has no models folder; choose the runtime's own folder."))
-            return
-        self.engine.state.update_settings(**{f"nvidia_{kind}_dir": d})
-        self.rt_labels[kind].setText(d)
+        v = nvrt.verify(kind, d)
+        if v.usable:
+            self.engine.state.update_settings(**{f"nvidia_{kind}_dir": v.path})
+        self.verdicts[kind] = v
+        self._verified = True
+        self._refresh_rows()
 
     def _choose_nvdisasm(self) -> None:
         f, _ = QFileDialog.getOpenFileName(self, tr("Choose nvdisasm"), "", "nvdisasm (nvdisasm*)")
         if f:
             self.engine.state.update_settings(nvdisasm_path=f)
-            self.nvd_label.setText(f)
+            self.report = components.report(self.engine.state.settings())
+            self._refresh_rows()
 
     def _chosen_mode(self) -> str:
         b = self.mode_group.checkedButton()
         return b.property("mode") if b else modes.NVIDIA_PREFERRED
 
     def _start_check(self) -> None:
-        """Save what was found, apply the mode and watch the worker come up."""
-        s = {}
-        for kind, path in self.report.runtimes.items():
-            if path and not self.engine.state.setting(f"nvidia_{kind}_dir"):
-                s[f"nvidia_{kind}_dir"] = path
+        """Save the mode (runtimes and tools were saved as they were verified or installed) and watch
+        the worker come up."""
+        s = {"inference_mode": self._chosen_mode()}
         if self.report.nvdisasm and not self.engine.state.setting("nvdisasm_path"):
             s["nvdisasm_path"] = self.report.nvdisasm
-        s["inference_mode"] = self._chosen_mode()
         self.engine.state.update_settings(**s)
         self._check_started = time.monotonic()
         self._poll_check()
@@ -315,6 +442,8 @@ class SetupWizard(QDialog):
             return
         i = max(0, i)
         self.stack.setCurrentIndex(i)
+        if i == 2 and not self._verified:
+            self._verify_all()
         if i == 3:
             self._start_check()
         self.back.setEnabled(i > 0)

@@ -9,7 +9,8 @@ an AMD GPU, and the in-app hardware test is how it gets validated.
 ### NVIDIA engine
 
 * **Bundled compatibility layer:** the installer carries the patched ZLUDA and the SASS translator as
-  an executable (NvidiaTranslator, pinned at a revision that passed its validation gates). No
+  an executable (NvidiaTranslator's own CI build at commit 66c73eb, which passed its validation
+  gates; OpenBroadcast keeps no copy of the translator's source). No
   Python, Git, Rust or terminal is needed to use it.
 * **NVIDIA worker process:** NVIDIA's runtimes run in a separate process, under ZLUDA on AMD GPUs,
   configured by the app (translator hook, translation cache, nvdisasm, HIP runtime). A crash or hang
@@ -18,9 +19,13 @@ an AMD GPU, and the in-app hardware test is how it gets validated.
 * **Modes:** NVIDIA preferred, NVIDIA only (strict: never an open model, failures shown with their
   reason) and open models only, chosen in the setup and in Settings. Profiles from 1.0 that chose
   NVIDIA's engine keep NVIDIA first; others are asked.
-* **First-launch setup:** detects the GPU and driver, downloads AMD's HIP runtime (pinned by
-  SHA-256), finds NVIDIA's runtimes and nvdisasm where they are installed, and checks the engine.
-  NVIDIA's files are neither included nor downloaded for AMD GPUs (docs/licensing.md).
+* **First-launch setup:** detects the GPU and driver; finds NVIDIA's runtimes (NVIDIA's install
+  folders and registry entries, test layouts, Downloads/Desktop/Documents) and proves every library
+  and model against NVIDIA's pinned builds by SHA-256; then, with one button, downloads AMD's HIP
+  runtime and nvdisasm (pinned by SHA-256) and NVIDIA's own installers for missing runtimes, which
+  it opens so the user accepts NVIDIA's licence there; and checks the engine. NVIDIA's Audio Effects
+  installer refuses non-RTX GPUs and is not worked around. What cannot be automated, and why, is in
+  docs/licensing.md.
 * **In-app hardware test** (Settings › Effects engine): GPU and CUDA driver, the translator's test
   kernels on the GPU, each NVIDIA model (audio scored against a clean reference), the app's
   pipelines in NVIDIA only mode, GPU load and memory, resumable, with a redacted export.

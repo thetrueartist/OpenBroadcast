@@ -122,8 +122,14 @@ def test_report_finds_runtimes_where_nvidias_installers_put_them(tmp_path, monke
     monkeypatch.setenv("OPENBROADCAST_COMPAT_DIR", str(tmp_path / "compat"))
     afx = tmp_path / "pf" / "NVIDIA Corporation" / "NVIDIA Audio Effects SDK"
     (afx / "models").mkdir(parents=True)
+    (afx / "NVAudioEffects.dll").write_bytes(b"stand-in")         # a runtime: its library and models
+    (tmp_path / "elsewhere" / "models").mkdir(parents=True)          # models alone are not a runtime
+    monkeypatch.setenv("NV_VIDEO_EFFECTS_PATH", str(tmp_path / "elsewhere"))
     monkeypatch.setenv("NVAFX_SDK_DIR", str(afx))
-    for v in ("NV_VIDEO_EFFECTS_PATH", "NV_AR_SDK_PATH", "HIP_PATH", "CUDA_PATH"):
+    from openbroadcast.setup import nvidia_runtimes
+    monkeypatch.setattr(nvidia_runtimes, "_user_folders", lambda: [])
+    for v in ("NV_AR_SDK_PATH", "HIP_PATH", "CUDA_PATH", "OPENBROADCAST_NVIDIA_AFX",
+              "OPENBROADCAST_NVIDIA_VFX", "OPENBROADCAST_NVIDIA_AR"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setattr(c, "gpus", lambda: [c.Gpu("AMD Radeon RX 9070 XT", "amd", "32.0.21013.1000")])
     r = c.report({})

@@ -70,14 +70,17 @@ model is producing the output: per-effect reporting names the engine that actual
   names; never generated ones.
 - **Releases.** Through the Release workflow (`.github/workflows/release.yml`).
 
-## Open decision (owner)
+## Owner decision: acquiring NVIDIA's runtimes (December 2026)
 
-`docs/licensing.md` records that NVIDIA's runtime licence limits its software to NVIDIA platforms
-(§8.2) and prohibits the translation and library substitution the AMD path relies on (§8.10,
-§8.11; for `nvdisasm`, CUDA EULA §1.2 and §2.1), and that NVIDIA's installer refuses non-RTX GPUs.
-Whether, and how, the setup wizard acquires NVIDIA's runtimes on AMD systems is the owner's call.
-Until the owner decides, do not add automatic download or unpacking of NVIDIA's runtimes or
-`nvdisasm` to the application; build everything else.
+The setup does every permitted step itself, with the user's part kept to what only the user can do
+(see "What the setup automates" in `docs/licensing.md`). It finds NVIDIA's runtimes, proves every
+file against NVIDIA's pinned builds, configures them, downloads NVIDIA's own installers and
+`nvdisasm` from NVIDIA (pinned by SHA-256), and starts NVIDIA's installers so that the user accepts
+NVIDIA's licence there. It never accepts a licence for the user, never runs an installer silently,
+and never unpacks an installer to avoid a check it makes (so NVIDIA's Audio Effects installer, which
+refuses non-RTX GPUs, is not used on them). Keep licence restrictions, technical measures and the
+user's own acts distinct in the interface and the documentation. Still open for the owner: the
+developer test tools in `compat/` unpack NVIDIA's installers with 7-Zip.
 
 ## Where things are
 

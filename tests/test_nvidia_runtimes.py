@@ -1,0 +1,226 @@
+"""Finding, verifying and installing NVIDIA's runtimes (openbroadcast/setup/nvidia_runtimes.py), with
+stand-in files: no NVIDIA file is used or needed."""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import io
+import json
+import os
+import sys
+import threading
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from openbroadcast.setup import components
+from openbroadcast.setup import nvidia_runtimes as nvrt
+
+ROOT = Path(__file__).resolve().parents[1]
+FILES = {"NVVideoEffects.dll": b"main library v1", "NVCVImage.dll": b"image library",
+         "models/SR_2x_con_86.engine.trtpkg": b"model a", "models/AR-con-86.engine.trtpkg": b"model b"}
+
+
+def _sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+@pytest.fixture
+def fake(monkeypatch, tmp_path):
+    """A manifest for a made-up Video Effects build, and a private data folder."""
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    man = {"vfx": [{"version": "9.9.9", "build": "Ampere", "main": "NVVideoEffects.dll",
+                    "installer": {"name": "vfx.exe", "url": "http://127.0.0.1:9/vfx.exe", "size": 1, "sha256": "0" * 64},
+                    "files": {k: [_sha(v), len(v)] for k, v in FILES.items()}}],
+           "afx": [{"version": "1", "build": "Ampere", "main": "NVAudioEffects.dll", "installer": {}, "files": {}}],
+           "ar": [{"version": "1", "build": "Ampere", "main": "nvARPose.dll", "installer": {}, "files": {}}]}
+    monkeypatch.setattr(nvrt, "manifest", lambda: man)
+    monkeypatch.setattr(nvrt, "_user_folders", lambda: [tmp_path / "user" / "Downloads"])
+    monkeypatch.setattr(nvrt, "_drives", lambda: [tmp_path / "drive"])
+    for v in list(nvrt.NVIDIA_ENV.values()) + list(nvrt.APP_ENV.values()) + ["ProgramFiles", "ProgramW6432"]:
+        monkeypatch.delenv(v, raising=False)
+    return man
+
+
+def _runtime(folder: Path, files=FILES) -> Path:
+    for name, data in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(data)
+    return folder
+
+
+def test_a_complete_pinned_runtime_is_verified(fake, tmp_path):
+    v = nvrt.verify("vfx", _runtime(tmp_path / "rt"))
+    assert v.status == nvrt.VERIFIED and v.usable and v.version == "9.9.9" and v.build == "Ampere"
+    assert not v.missing and not v.missing_models and not v.mismatched
+
+
+def test_a_missing_model_leaves_it_verified_but_says_so(fake, tmp_path):
+    rt = _runtime(tmp_path / "rt")
+    (rt / "models" / "AR-con-86.engine.trtpkg").unlink()
+    v = nvrt.verify("vfx", rt)
+    assert v.status == nvrt.VERIFIED and v.missing_models == ["AR-con-86.engine.trtpkg"]
+
+
+def test_a_changed_file_is_reported_as_modified_and_not_used(fake, tmp_path):
+    rt = _runtime(tmp_path / "rt")
+    (rt / "models" / "SR_2x_con_86.engine.trtpkg").write_bytes(b"model A")     # same size, other bytes
+    v = nvrt.verify("vfx", rt)
+    assert v.status == nvrt.MODIFIED and not v.usable
+    assert v.mismatched == ["models/SR_2x_con_86.engine.trtpkg"] and "differ" in v.detail
+
+
+def test_a_missing_library_makes_it_incomplete(fake, tmp_path):
+    rt = _runtime(tmp_path / "rt")
+    (rt / "NVCVImage.dll").unlink()
+    v = nvrt.verify("vfx", rt)
+    assert v.status == nvrt.INCOMPLETE and v.missing == ["NVCVImage.dll"] and not v.usable
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="checks the non-Windows answer")
+def test_an_unknown_build_is_not_used_without_nvidias_signature(fake, tmp_path):
+    rt = _runtime(tmp_path / "rt", {**FILES, "NVVideoEffects.dll": b"some other build"})
+    v = nvrt.verify("vfx", rt)
+    assert v.status == nvrt.UNKNOWN and not v.usable and "not a pinned NVIDIA build" in v.detail
+
+
+def test_an_unknown_build_signed_by_nvidia_is_usable_and_labelled(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(nvrt, "_nvidia_signed", lambda p: (True, "signature Valid"))
+    rt = _runtime(tmp_path / "rt", {**FILES, "NVVideoEffects.dll": b"a newer build"})
+    v = nvrt.verify("vfx", rt)
+    assert v.status == nvrt.SIGNED and v.usable and "not a version OpenBroadcast has validated" in v.detail
+
+
+def test_hashes_are_remembered_until_a_file_changes(fake, tmp_path):
+    rt = _runtime(tmp_path / "rt")
+    calls = []
+    nvrt.verify("vfx", rt, progress=lambda w, n, t: calls.append(w))
+    first = len(calls)
+    assert first >= len(FILES)
+    calls.clear()
+    assert nvrt.verify("vfx", rt, progress=lambda w, n, t: calls.append(w)).status == nvrt.VERIFIED
+    assert calls == []                                       # nothing hashed again
+    p = rt / "NVCVImage.dll"
+    p.write_bytes(b"image librarx")                          # same size; the modification time moves
+    os.utime(p, ns=(p.stat().st_atime_ns, p.stat().st_mtime_ns + 10_000_000))
+    v = nvrt.verify("vfx", rt, progress=lambda w, n, t: calls.append(w))
+    assert v.status == nvrt.MODIFIED and v.mismatched == ["NVCVImage.dll"] and calls
+
+
+def test_candidates_cover_settings_variables_test_layouts_and_user_folders(fake, tmp_path, monkeypatch):
+    chosen = _runtime(tmp_path / "chosen")
+    env = _runtime(tmp_path / "env")
+    layout = _runtime(tmp_path / "drive" / "maxine" / "video" / "vfx")
+    deep = _runtime(tmp_path / "user" / "Downloads" / "nvidia" / "vfx-0.7.6")
+    (tmp_path / "user" / "Downloads" / "empty" / "models").mkdir(parents=True)   # no library: not a runtime
+    monkeypatch.setenv("NV_VIDEO_EFFECTS_PATH", str(env))
+    monkeypatch.setenv("OPENBROADCAST_NVIDIA_VFX", str(env))                    # the same folder twice
+    found = nvrt.candidates("vfx", {"nvidia_vfx_dir": str(chosen)})
+    assert found == [chosen, env, layout, deep]
+    assert nvrt.candidates("vfx", {}, search_user_folders=False) == [env, layout]
+
+
+def test_best_prefers_a_verified_runtime_over_a_modified_one(fake, tmp_path, monkeypatch):
+    bad = _runtime(tmp_path / "bad", {**FILES, "NVCVImage.dll": b"image librarY"})
+    good = _runtime(tmp_path / "drive" / "maxine" / "video" / "vfx")
+    v = nvrt.best("vfx", {"nvidia_vfx_dir": str(bad)})
+    assert v.status == nvrt.VERIFIED and Path(v.path) == good
+    assert nvrt.best("ar", {}) is None
+
+
+def test_the_audio_effects_installer_is_not_offered_on_other_gpus(monkeypatch):
+    monkeypatch.setattr(nvrt.sys, "platform", "win32")
+    assert nvrt.installable("afx", "nvidia") == (True, "")
+    ok, why = nvrt.installable("afx", "amd")
+    assert not ok and "RTX" in why and "does not work around" in why
+    assert nvrt.installable("vfx", "amd")[0] and nvrt.installable("ar", "amd")[0]
+
+
+def test_install_refuses_a_gated_installer_without_downloading(monkeypatch):
+    monkeypatch.setattr(nvrt.sys, "platform", "win32")
+    monkeypatch.setattr(nvrt, "fetch_installer", lambda *a, **k: pytest.fail("downloaded"))
+    with pytest.raises(RuntimeError, match="RTX"):
+        nvrt.install("afx", "amd")
+
+
+def test_install_runs_nvidias_installer_then_finds_what_it_installed(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(nvrt.sys, "platform", "win32")
+    exe = tmp_path / "dl" / "vfx.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"installer")
+    pf = tmp_path / "pf"
+    ran = []
+
+    def run(path):                       # stands in for NVIDIA's installer: puts the files in place
+        ran.append(path)
+        _runtime(pf / nvrt.PROGRAM_FILES["vfx"])
+        return 0
+    monkeypatch.setattr(nvrt, "fetch_installer", lambda *a, **k: exe)
+    monkeypatch.setattr(nvrt, "run_installer", run)
+    monkeypatch.setattr(nvrt, "_registry_dirs", lambda kind: [])      # the stand-in writes no registry
+    monkeypatch.setenv("ProgramW6432", str(pf))
+    v = nvrt.install("vfx", "amd")
+    assert ran == [exe] and v.status == nvrt.VERIFIED
+    assert Path(v.path) == pf / nvrt.PROGRAM_FILES["vfx"]
+    assert not exe.exists()                                  # installed: the installer is not kept
+
+
+class _Zip(http.server.BaseHTTPRequestHandler):
+    payload = b""
+    hits = 0
+
+    def do_GET(self):  # noqa: N802
+        _Zip.hits += 1
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(_Zip.payload)))
+        self.end_headers()
+        self.wfile.write(_Zip.payload)
+
+    def log_message(self, *a):
+        pass
+
+
+def test_nvdisasm_is_downloaded_checked_and_only_its_tool_and_licence_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    bio = io.BytesIO()
+    top = "cuda_nvdisasm-windows-x86_64-12.6.77-archive"
+    with zipfile.ZipFile(bio, "w") as z:
+        z.writestr(f"{top}/LICENSE", "CUDA EULA")
+        z.writestr(f"{top}/bin/nvdisasm.exe", "MZ tool")
+        z.writestr(f"{top}/bin/other.dll", "not wanted")
+        z.writestr("../escape.txt", "never written")
+    _Zip.payload, _Zip.hits = bio.getvalue(), 0
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Zip)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        d = components.Download("nvd.zip", f"http://127.0.0.1:{srv.server_address[1]}/nvd.zip",
+                                _sha(_Zip.payload), len(_Zip.payload), "CUDA EULA")
+        exe = nvrt.install_nvdisasm(d=d)
+        assert exe.read_text() == "MZ tool" and (exe.parent.parent / "LICENSE").read_text() == "CUDA EULA"
+        assert sorted(p.name for p in nvrt.nvdisasm_dir().rglob("*") if p.is_file()) == \
+            [".openbroadcast-source", "LICENSE", "nvdisasm.exe"]
+        assert not (tmp_path / "escape.txt").exists() and not (components.downloads_dir() / "nvd.zip").exists()
+        assert nvrt.install_nvdisasm(d=d) == exe and _Zip.hits == 1          # already there
+        from openbroadcast.nvidia import runtime_env
+        if sys.platform == "win32":
+            assert runtime_env.nvdisasm_path({}) == exe
+    finally:
+        srv.shutdown()
+
+
+def test_the_shipped_manifest_matches_the_pinned_installers():
+    sys.path.insert(0, str(ROOT / "compat"))
+    import pins
+    data = json.loads((ROOT / "openbroadcast" / "setup" / "nvidia_runtimes.json").read_text(encoding="utf-8"))
+    assert set(data["runtimes"]) == {"afx", "vfx", "ar"}
+    for kind, builds in data["runtimes"].items():
+        for b in builds:
+            assert b["main"] in b["files"]
+            inst = b["installer"]
+            assert pins.INSTALLERS[inst["name"]] == (inst["url"], inst["size"], inst["sha256"])
+            assert inst["url"].startswith("https://international.download.nvidia.com/")
+            for name, (sha, size) in b["files"].items():
+                assert len(sha) == 64 and int(sha, 16) >= 0 and size > 0 and ".." not in name
+            assert any(n.startswith("models/") for n in b["files"])
+    assert not list((ROOT / "openbroadcast").rglob("*.trtpkg"))           # hashes only, no NVIDIA files

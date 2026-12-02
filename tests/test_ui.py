@@ -105,3 +105,70 @@ def test_validation_dialog_builds(app, engine, tmp_path, monkeypatch):
     d = ValidationDialog(engine, theme.palette("dark"))
     assert d.start.isEnabled() and not d.report.isEnabled()
     d.reject()
+
+
+def _wait(app, cond, timeout=20.0):
+    import time
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.01)
+    assert cond()
+
+
+def test_setup_components_verify_configure_and_set_up_in_one_pass(app, engine, monkeypatch, tmp_path):
+    """On an AMD GPU the components page proves the runtime it finds and saves it, says why the
+    Audio Effects installer is not offered, and one button installs the rest."""
+    import hashlib
+    from openbroadcast.setup import components
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "amd")
+    monkeypatch.setenv("OPENBROADCAST_COMPAT_DIR", str(tmp_path / "compat"))
+    for v in ("HIP_PATH", "CUDA_PATH", "NVAFX_SDK_DIR", "NV_VIDEO_EFFECTS_PATH", "NV_AR_SDK_PATH",
+              "OPENBROADCAST_NVIDIA_AFX", "OPENBROADCAST_NVIDIA_VFX", "OPENBROADCAST_NVIDIA_AR"):
+        monkeypatch.delenv(v, raising=False)
+    files = {"NVVideoEffects.dll": b"lib", "models/SR_2x_con_86.engine.trtpkg": b"model"}
+    man = {k: [{"version": "0.7.6", "build": "Ampere", "main": main, "installer": {},
+                "files": ({n: [hashlib.sha256(b).hexdigest(), len(b)] for n, b in files.items()}
+                          if k == "vfx" else {})}]
+           for k, main in (("afx", "NVAudioEffects.dll"), ("vfx", "NVVideoEffects.dll"), ("ar", "nvARPose.dll"))}
+    monkeypatch.setattr(nvrt, "manifest", lambda: man)
+    monkeypatch.setattr(nvrt, "_user_folders", lambda: [])
+    monkeypatch.setattr(nvrt, "_drives", lambda: [tmp_path / "drive"])
+    vfx = tmp_path / "drive" / "maxine" / "video" / "vfx"
+    for n, b in files.items():
+        (vfx / n).parent.mkdir(parents=True, exist_ok=True)
+        (vfx / n).write_bytes(b)
+    calls = []
+
+    def fake_hip(progress=None, cancelled=None):
+        calls.append("hip")
+        d = tmp_path / "home" / "runtimes" / "hip"
+        (d / "bin").mkdir(parents=True, exist_ok=True)
+        return d
+
+    def fake_nvdisasm(progress=None, cancelled=None):
+        calls.append("nvdisasm")
+        exe = tmp_path / "home" / "tools" / "nvdisasm" / "bin" / "nvdisasm.exe"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ")
+        return exe
+    monkeypatch.setattr(components, "install_hip", fake_hip)
+    monkeypatch.setattr(nvrt, "install_nvdisasm", fake_nvdisasm)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    w._go(1)
+    w._go(1)
+    assert w.stack.currentIndex() == 2
+    _wait(app, lambda: w._verified and not w._busy)
+    assert engine.state.setting("nvidia_vfx_dir") == str(vfx)                  # proven, then saved
+    assert "every file verified" in w.comp_rows["vfx"].text()
+    assert "RTX" in w.comp_rows["afx"].text()                                  # not offered, and why
+    assert w._plan()[:2] == ["hip", "nvdisasm"] and "afx" not in w._plan()
+    assert w.auto_btn.isEnabled()
+    w._auto_setup()
+    _wait(app, lambda: calls[:2] == ["hip", "nvdisasm"] and w._verified and not w._busy)
+    assert engine.state.setting("hip_dir") and engine.state.setting("nvdisasm_path").endswith("nvdisasm.exe")
+    w.reject()

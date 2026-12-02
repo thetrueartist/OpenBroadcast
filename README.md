@@ -18,8 +18,10 @@ counted as NVIDIA's.
 
 > **Licensing.** NVIDIA licenses its runtimes for systems with NVIDIA GPUs only and does not allow
 > them to be redistributed; translating NVIDIA's GPU code for another platform is also restricted by
-> NVIDIA's licences. OpenBroadcast therefore ships none of NVIDIA's files and does not download them
-> for an AMD GPU. Whether you may run them on yours depends on your licence and local law. Details:
+> NVIDIA's licences. OpenBroadcast ships none of NVIDIA's files: the setup downloads NVIDIA's own
+> installers from NVIDIA and opens them, and you accept NVIDIA's licence there. Running NVIDIA's
+> runtimes on an AMD GPU is outside that licence; whether you may do so depends on your
+> circumstances and local law. Details, including exactly what the setup cannot automate and why:
 > [docs/licensing.md](docs/licensing.md). On an NVIDIA GPU none of this applies.
 
 | | what it is |
@@ -94,9 +96,14 @@ load and compile, not that they compute the right results on AMD.
 2. Start OpenBroadcast. The setup opens once:
    * **This computer**: your GPU and driver, and what is already installed.
    * **Engine mode**: NVIDIA preferred (recommended), NVIDIA only, or open models.
-   * **Components**: on an AMD GPU, AMD's HIP runtime (a 3.2 GB download from AMD, checked by
-     SHA-256 and unpacked for you). NVIDIA's runtimes and nvdisasm are found where NVIDIA's own
-     installers put them, or you choose their folders; see the licensing note above.
+   * **Components**: finds NVIDIA's runtimes on the computer and checks every file against NVIDIA's
+     pinned builds. **Set up automatically** then does the rest: on an AMD GPU, AMD's HIP runtime
+     (3.2 GB from AMD) and nvdisasm (50 MB from NVIDIA), each checked by SHA-256 and unpacked for
+     you; NVIDIA's Video Effects and AR installers (and, on an NVIDIA RTX GPU, Audio Effects),
+     downloaded from NVIDIA, checked and opened one after the other. Accept NVIDIA's licence in each
+     installer; OpenBroadcast finds and checks what they install. NVIDIA's Audio Effects installer
+     refuses non-RTX GPUs and OpenBroadcast does not work around that: on an AMD GPU, a copy already
+     on the computer is found and checked, otherwise its effects say they are unavailable.
    * **Check**: starts the NVIDIA worker and loads NVIDIA's models. The first start on an AMD GPU
      translates and compiles NVIDIA's GPU code (minutes); later starts use the cache.
 3. Turn on an effect on the Live page; its card says which engine runs it.
@@ -242,8 +249,10 @@ considerations: [docs/compat-research.md](docs/compat-research.md).
 * Studio Voice, virtual key light, vignette and frame generation have no public NVIDIA runtime and
   always use OpenBroadcast's models (in NVIDIA only mode they do not run). Files are always processed
   with OpenBroadcast's models, and the Files page says so.
-* The translator needs NVIDIA's nvdisasm, which may not be redistributed; without it, NVIDIA modules
-  that carry only machine code cannot be translated.
+* The translator needs NVIDIA's nvdisasm, which may not be redistributed; the setup downloads it from
+  NVIDIA. Without it, NVIDIA modules that carry only machine code cannot be translated.
+* NVIDIA's Audio Effects installer refuses non-RTX GPUs, so on an AMD GPU the setup can use only a
+  copy that is already on the computer.
 * The original Broadcast application itself cannot run on AMD (its installer requires an NVIDIA GPU,
   and its models arrive through the NVIDIA driver's NGX service); this project does not try.
 
@@ -255,8 +264,8 @@ python -m pytest -q
 
 | workflow | what it does |
 |---|---|
-| CI | test suite on Ubuntu and Windows, and the pinned translator's own tests |
-| Build Windows | builds the patched ZLUDA (cached) and the translator executable from the pinned revision (checked against its source), then the PyInstaller app with both bundled, the Inno Setup installer and portable zip; the smoke test checks the bundle and runs the translator; built for each release by the Release workflow |
+| CI | test suite on Ubuntu and Windows |
+| Build Windows | builds the patched ZLUDA (cached), takes the pinned translator build from `translator/` (checked against `PIN.json`), builds the PyInstaller app with both bundled, the Inno Setup installer and portable zip; the smoke test checks the bundle and runs the translator; the installer test installs, upgrades from 1.0.0 and uninstalls on a clean runner; built for each release by the Release workflow |
 | ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; built for each release by the Release workflow |
 | Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; built for each release by the Release workflow |
 | Release | runs the three builds above and publishes a release with all their files and `SHA256SUMS` |
