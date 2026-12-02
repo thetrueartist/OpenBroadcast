@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.3 (experimental, in progress)
+
+### NVIDIA only mode is strict everywhere
+
+* No OpenBroadcast model runs in NVIDIA only mode, whatever fails. OpenBroadcast's segmentation,
+  face detection and face landmarks refuse to run in it, whichever path asks for them: before, a
+  failing NVIDIA GreenScreen call quietly brought in OpenBroadcast's segmentation. Frame generation
+  (which has no NVIDIA runtime) does not run, and says so; the Files page, which uses OpenBroadcast's
+  models only, refuses jobs and says why.
+* If the list of NVIDIA's builds is missing from the installation, the setup says so and asks for a
+  reinstall instead of failing.
+* Regression tests: every open-model entry point is a trap in NVIDIA only mode, with the worker
+  failing to start, NVIDIA's runtime failing every call, and the build list missing.
+
+### Which engine runs, in plain view
+
+* Every effect card on the Live page shows a badge: **NVIDIA**, **OPEN MODEL** (with why NVIDIA's is
+  not running when it was chosen), **NOT RUNNING** (NVIDIA only mode, with the reason) or **OFF**.
+* The Live page and the navigation bar show the NVIDIA engine's state: running (with ZLUDA and the
+  GPU), starting, failed (with the reason) or off.
+
 ## 1.1.2 (experimental)
 
 ### Fixes

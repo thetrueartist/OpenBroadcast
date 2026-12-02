@@ -105,7 +105,18 @@ class FilesPage(QWidget):
     def _update_engine_note(self) -> None:
         st = self.engine.state
         from ..core import modes
-        self.engine_note.setVisible(modes.wants_nvidia(modes.mode(st.settings())))
+        m = modes.mode(st.settings())
+        if m == modes.NVIDIA_ONLY:
+            self.engine_note.setText(tr("NVIDIA only mode: files would be processed with OpenBroadcast's own models, "
+                                        "so file processing does not run in this mode."))
+            self.engine_note.setObjectName("EngineFailed")
+        else:
+            self.engine_note.setText(tr("Files are processed with OpenBroadcast's own models. NVIDIA's engine, "
+                                        "chosen in Settings, applies to live effects only."))
+            self.engine_note.setObjectName("EngineFallback")
+        self.engine_note.style().unpolish(self.engine_note)
+        self.engine_note.style().polish(self.engine_note)
+        self.engine_note.setVisible(modes.wants_nvidia(m))
 
     def showEvent(self, e):  # noqa: N802
         self._update_engine_note()

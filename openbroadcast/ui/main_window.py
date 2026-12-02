@@ -88,6 +88,11 @@ class MainWindow(QMainWindow):
         self.gpu_label.setAlignment(Qt.AlignCenter)
         self.gpu_label.setWordWrap(True)
         nl.addWidget(self.gpu_label)
+        self.nvidia_label = QLabel("")
+        self.nvidia_label.setObjectName("NvidiaOff")
+        self.nvidia_label.setAlignment(Qt.AlignCenter)
+        self.nvidia_label.setWordWrap(True)
+        nl.addWidget(self.nvidia_label)
         hl.addWidget(nav)
         content = QVBoxLayout()
         content.setContentsMargins(0, 0, 0, 0)
@@ -118,9 +123,26 @@ class MainWindow(QMainWindow):
             self._show_notice(n)
         from ..core import inference
         self.gpu_label.setText(inference.describe_backend())
+        self._nvidia_timer = QTimer(self)
+        self._nvidia_timer.timeout.connect(self._show_nvidia)
+        self._nvidia_timer.start(1000)
+        self._show_nvidia()
         if not start_minimized:
             self.show()
             QTimer.singleShot(400, self._first_run)
+
+    def _show_nvidia(self) -> None:
+        """The NVIDIA engine's state under the navigation, on every page."""
+        from .widgets import nvidia_engine_status
+        short, full, kind = nvidia_engine_status(self.engine)
+        obj = {"ready": "NvidiaReady", "busy": "NvidiaBusy", "failed": "NvidiaFailed"}.get(kind, "NvidiaOff")
+        if (short, obj) != getattr(self, "_nvidia_shown", None):
+            self._nvidia_shown = (short, obj)
+            self.nvidia_label.setText(short)
+            self.nvidia_label.setObjectName(obj)
+            self.nvidia_label.style().unpolish(self.nvidia_label)
+            self.nvidia_label.style().polish(self.nvidia_label)
+        self.nvidia_label.setToolTip(full)
 
     def _open_validation(self) -> None:
         from .validation_dialog import ValidationDialog

@@ -46,6 +46,21 @@ QLabel#EngineNvidia {{ color: {c['ok']}; font-size: 12px; font-weight: 600; }}
 QLabel#EngineFallback {{ color: {c['warn']}; font-size: 12px; }}
 QLabel#EngineFailed {{ color: {c['err']}; font-size: 12px; font-weight: 600; }}
 QLabel#EngineOpen {{ color: {c['text3']}; font-size: 12px; }}
+QLabel#EngineBadgeNvidia {{ background: {c['ok']}; color: #0b0d12; border-radius: 8px; padding: 2px 8px;
+     font-size: 10px; font-weight: 700; }}
+QLabel#EngineBadgeOpen {{ background: {c['warn']}; color: #0b0d12; border-radius: 8px; padding: 2px 8px;
+     font-size: 10px; font-weight: 700; }}
+QLabel#EngineBadgeFailed {{ background: {c['err']}; color: #ffffff; border-radius: 8px; padding: 2px 8px;
+     font-size: 10px; font-weight: 700; }}
+QLabel#EngineBadgeOff {{ background: {c['track']}; color: {c['text2']}; border-radius: 8px; padding: 2px 8px;
+     font-size: 10px; font-weight: 600; }}
+QLabel#NvidiaReady {{ border: 1px solid {c['ok']}; color: {c['ok']}; border-radius: 10px; padding: 3px 10px;
+     font-weight: 600; }}
+QLabel#NvidiaBusy {{ border: 1px solid {c['warn']}; color: {c['warn']}; border-radius: 10px; padding: 3px 10px;
+     font-weight: 600; }}
+QLabel#NvidiaFailed {{ border: 1px solid {c['err']}; color: {c['err']}; border-radius: 10px; padding: 3px 10px;
+     font-weight: 600; }}
+QLabel#NvidiaOff {{ border: 1px solid {c['border']}; color: {c['text2']}; border-radius: 10px; padding: 3px 10px; }}
 QLabel#Badge {{ background: {c['track']}; color: {c['text']}; border-radius: 8px; padding: 1px 7px;
      font-size: 10px; font-weight: 600; }}
 QLabel#BadgeAccent {{ background: {c['accent']}; color: {c['accent_text']}; border-radius: 8px; padding: 1px 7px;

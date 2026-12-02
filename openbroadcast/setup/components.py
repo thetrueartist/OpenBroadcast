@@ -159,6 +159,8 @@ class Report:
     nvdisasm: Optional[str]
     free_gb: float
     problems: list[str] = field(default_factory=list)
+    #: why NVIDIA's runtimes cannot be checked at all (the installation lacks the list of builds)
+    manifest_error: Optional[str] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -170,9 +172,12 @@ def report(settings: dict) -> Report:
     g = primary_gpu()
     vendor = os.environ.get("OPENBROADCAST_GPU_VENDOR", "").lower() or (g.vendor if g else "")
     path = {"nvidia": "nvidia", "amd": "amd"}.get(vendor, "unsupported")
-    runtimes = {}
+    runtimes, missing_list = {}, None
     for kind in nvidia_runtimes.KINDS:
-        found = nvidia_runtimes.candidates(kind, settings)
+        try:
+            found = nvidia_runtimes.candidates(kind, settings)
+        except nvidia_runtimes.ManifestMissing as e:      # a broken installation: say so, do not crash
+            found, missing_list = [], str(e)
         runtimes[kind] = str(found[0]) if found else None
     hip = runtime_env.hip_dir(settings)
     nvd = runtime_env.nvdisasm_path(settings) or find_nvdisasm()
@@ -190,7 +195,10 @@ def report(settings: dict) -> Report:
             r.problems.append("the compatibility layer is missing from this installation; reinstall OpenBroadcast")
         if not r.hip:
             r.problems.append("AMD's HIP runtime is not installed yet (the setup downloads it)")
-    if not any(runtimes.values()):
+    if missing_list:
+        r.manifest_error = missing_list
+        r.problems.append(missing_list)
+    elif not any(runtimes.values()):
         r.problems.append("no NVIDIA effect runtime found")
     return r
 

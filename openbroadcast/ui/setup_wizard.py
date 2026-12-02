@@ -118,6 +118,8 @@ class SetupWizard(QDialog):
             self._line(wl, bool(where), tr("NVIDIA {name} runtime: found in {where} (checked on the next pages)",
                                            name=nvrt.NAMES[kind], where=where) if where else
                        tr("NVIDIA {name} runtime: not found yet", name=nvrt.NAMES[kind]))
+        if r.manifest_error:                       # a broken installation: nothing NVIDIA's can be checked
+            self._line(wl, False, r.manifest_error)
         wl.addWidget(text(tr("Free space: {gb} GB", gb=r.free_gb), "Faint"))
         wl.addStretch(1)
         return w

@@ -8,7 +8,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from ..core import models
+from ..core import engines, models
 from ..core.inference import create_session
 from ..core.log import get_logger
 
@@ -275,9 +275,13 @@ class VisionContext:
                     self._mask = maxine.matte(self.frame, 1 if mode == "performance" else 0)
                     return self._mask
                 except Exception as e:  # noqa: BLE001
-                    log.warning("NVIDIA GreenScreen failed (%s); using OpenBroadcast's segmentation", e)
+                    why = f"NVIDIA GreenScreen failed: {type(e).__name__}: {e}"
                     self.hub.set_maxine(None)
-                    self.hub.maxine_unavailable = f"NVIDIA GreenScreen failed: {type(e).__name__}: {e}"
+                    self.hub.maxine_unavailable = why
+                    if engines.strict(self.hub):     # NVIDIA only: no open segmentation instead
+                        log.warning("%s; NVIDIA only mode, so no matte", why)
+                        raise engines.StrictRefusal(why)
+                    log.warning("%s; using OpenBroadcast's segmentation", why)
             low = self.hub.segment(self.frame, mode)
             self._mask = refine_mask(self.frame, low) if low is not None else None
         return self._mask
@@ -347,7 +351,13 @@ class VisionHub:
             old.close()
         return VisionContext(self, frame)
 
+    def _refuse_in_strict(self, what: str) -> None:
+        """OpenBroadcast's own models never run in NVIDIA only mode, whichever path asks for them."""
+        if engines.strict(self):
+            raise engines.StrictRefusal(f"NVIDIA only mode: OpenBroadcast's {what} does not run")
+
     def segment(self, frame: np.ndarray, mode: Optional[str]) -> Optional[np.ndarray]:
+        self._refuse_in_strict("person segmentation")
         with self._lock:
             if self._seg is None:
                 self._seg = Segmenter(mode or "quality")
@@ -360,6 +370,7 @@ class VisionHub:
         return self._seg.backend if self._seg else "not loaded"
 
     def faces(self, frame: np.ndarray) -> list[Face]:
+        self._refuse_in_strict("face detection")
         with self._lock:
             if self._det is None:
                 self._det = FaceDetector()
@@ -370,6 +381,7 @@ class VisionHub:
         return [Face(f.box.copy(), f.landmarks5.copy(), f.score) for f in self._face_cache]
 
     def mesh(self, frame: np.ndarray, face: Face) -> Optional[np.ndarray]:
+        self._refuse_in_strict("face landmarks")
         with self._lock:
             if self._mesh is None:
                 self._mesh = FaceMesh()

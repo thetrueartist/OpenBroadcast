@@ -20,6 +20,16 @@ OPEN = "openbroadcast"
 FAILED = "failed"
 
 
+class StrictRefusal(Exception):
+    """NVIDIA only mode: an open model was about to run; it does not, and the effect reports this
+    reason as its failure instead."""
+
+
+def strict(hub) -> bool:
+    """Whether NVIDIA only mode is in force for a vision hub (or anything with the same flags)."""
+    return bool(getattr(hub, "strict", False) and getattr(hub, "nvidia_requested", False))
+
+
 def info(engine: str, detail: str = "", fallback: Optional[str] = None, error: Optional[str] = None) -> dict:
     return {"engine": engine, "detail": detail, "fallback": fallback or None, "error": error or None}
 

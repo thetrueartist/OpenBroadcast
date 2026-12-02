@@ -11,7 +11,7 @@
  "A ready-made skill describing every tool and effect.": "Ein fertiger Skill, der alle Tools und Effekte beschreibt.",
  "A shortcut must include a non-modifier key. Add a letter, digit, symbol or function key.": "Ein Tastenkürzel braucht eine normale Taste. Füge einen Buchstaben, eine Ziffer, ein Symbol oder eine Funktionstaste hinzu.",
  "AI Agent resources": "Ressourcen für KI-Agenten",
- "AI backend: {backend}": "KI-Backend: {backend}",
+ "Open models: {backend}": "Offene Modelle: {backend}",
  "AI models": "KI-Modelle",
  "AI models ready.": "KI-Modelle sind bereit.",
  "AI processing": "KI-Verarbeitung",
@@ -389,5 +389,17 @@
  "Set by the setup, which checks every file against NVIDIA's own build. Click to open the setup.": "Wird von der Einrichtung festgelegt, die jede Datei mit NVIDIAs eigenem Build abgleicht. Klicken, um die Einrichtung zu öffnen.",
  "Listen": "Anhören",
  "Stop listening": "Anhören beenden",
- "Listening live. Wear headphones: through speakers the microphone hears itself and feeds back.": "Live-Wiedergabe. Tragen Sie Kopfhörer: Über Lautsprecher nimmt das Mikrofon sich selbst auf und es entsteht eine Rückkopplung."
+ "Listening live. Wear headphones: through speakers the microphone hears itself and feeds back.": "Live-Wiedergabe. Tragen Sie Kopfhörer: Über Lautsprecher nimmt das Mikrofon sich selbst auf und es entsteht eine Rückkopplung.",
+ "NVIDIA engine failed: {reason}": "NVIDIA-Engine fehlgeschlagen: {reason}",
+ "NVIDIA engine running": "NVIDIA-Engine läuft",
+ "NVIDIA engine: failed": "NVIDIA-Engine: fehlgeschlagen",
+ "NVIDIA engine: not running": "NVIDIA-Engine: läuft nicht",
+ "NVIDIA engine: off": "NVIDIA-Engine: aus",
+ "NVIDIA engine: running": "NVIDIA-Engine: läuft",
+ "NVIDIA engine: starting": "NVIDIA-Engine: startet",
+ "NVIDIA only": "Nur NVIDIA",
+ "NVIDIA only mode: files would be processed with OpenBroadcast's own models, so file processing does not run in this mode.": "Modus „Nur NVIDIA“: Dateien würden mit den eigenen Modellen von OpenBroadcast verarbeitet, daher läuft die Dateiverarbeitung in diesem Modus nicht.",
+ "NVIDIA preferred": "NVIDIA bevorzugt",
+ "OPEN MODEL": "OFFENES MODELL",
+ "WAITING": "WARTET"
 }

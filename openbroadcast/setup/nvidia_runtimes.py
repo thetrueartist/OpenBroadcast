@@ -67,9 +67,25 @@ GPU_GATED = {"afx"}
 VERIFIED, SIGNED, MODIFIED, INCOMPLETE, UNKNOWN = "verified", "signed", "modified", "incomplete", "unknown"
 
 
+#: the SHA-256 of every file of NVIDIA's pinned builds, shipped with the app (openbroadcast.spec)
+MANIFEST_PATH = Path(__file__).with_name("nvidia_runtimes.json")
+
+
+class ManifestMissing(RuntimeError):
+    """The installation lacks the list of NVIDIA's builds, so no runtime can be checked."""
+
+
 @functools.lru_cache(maxsize=1)
 def manifest() -> dict:
-    return json.loads((Path(__file__).with_name("nvidia_runtimes.json")).read_text(encoding="utf-8"))["runtimes"]
+    try:
+        data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["runtimes"]
+        if not all(data.get(k) for k in KINDS):
+            raise ValueError("a runtime has no builds")
+        return data
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise ManifestMissing(f"OpenBroadcast's list of NVIDIA's runtime builds ({MANIFEST_PATH.name}) is missing "
+                              f"or damaged, so NVIDIA's runtimes cannot be checked: reinstall OpenBroadcast "
+                              f"({type(e).__name__})") from e
 
 
 def main_library(kind: str) -> str:

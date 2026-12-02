@@ -40,8 +40,7 @@ def smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3 - 2 * t)
 
 
-class StrictRefusal(Exception):
-    """NVIDIA only mode: the effect would have run an open model; it does not process instead."""
+StrictRefusal = engines.StrictRefusal          # NVIDIA only mode: an open model would have run
 
 
 class VideoEffect:

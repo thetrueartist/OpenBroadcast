@@ -181,7 +181,7 @@ class VideoPipeline:
         self.runner = EffectRunner(hub)
         self.vcam = vcam or VirtualCamera()
         self.interp = fx.FrameInterpolator()
-        self.framegen: Optional[dict] = None
+        self._framegen: Optional[dict] = None
         self.bypass = False  # camera section master switch off -> raw frames
         self.preview_callbacks: list[FrameCallback] = []
         self._thread: Optional[threading.Thread] = None
@@ -197,6 +197,31 @@ class VideoPipeline:
         self.placeholder_size = (1280, 720)
 
     # ------------------------------------------------------------ control
+    #: frame generation is OpenBroadcast's own (NVIDIA publishes no runtime for it)
+    FRAMEGEN_STRICT = ("NVIDIA publishes no frame generation runtime; in NVIDIA only mode OpenBroadcast's "
+                       "does not run")
+
+    @property
+    def framegen(self) -> Optional[dict]:
+        """Frame generation's settings while it runs; None when it is off or in NVIDIA only mode."""
+        if self._framegen and engines.strict(self.runner.hub):
+            return None
+        return self._framegen
+
+    @framegen.setter
+    def framegen(self, value: Optional[dict]) -> None:
+        self._framegen = value
+
+    def framegen_engine_info(self) -> Optional[dict]:
+        """Which engine runs frame generation (None when it is off)."""
+        if not self._framegen:
+            return None
+        hub = self.runner.hub
+        if engines.strict(hub):
+            return engines.failed(self.FRAMEGEN_STRICT)
+        why = "NVIDIA publishes no runtime model for this effect" if getattr(hub, "nvidia_requested", False) else None
+        return engines.info(engines.OPEN, "OpenBroadcast frame interpolation (optical flow)", why)
+
     def set_effects(self, enabled: dict[str, dict], section_on: bool = True) -> None:
         self.bypass = not section_on
         self.runner.update(enabled if section_on else {})

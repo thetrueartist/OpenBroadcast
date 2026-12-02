@@ -13,7 +13,7 @@ from ..core import backgrounds, catalog
 from ..i18n import tr
 from . import icons
 from .widgets import (BackgroundPicker, EffectCard, LevelMeter, PreviewWidget, Segmented, ToggleSwitch,
-                      fit_combo_popup, hline, label, panel_combo)
+                      fit_combo_popup, hline, label, nvidia_engine_status, panel_combo)
 
 VB_MODES = [("off", "Off"), ("background_blur", "Blur"), ("background_replace", "Replace"),
             ("background_remove", "Remove")]
@@ -65,6 +65,10 @@ class LivePage(QWidget):
         left.setSpacing(10)
         top = QHBoxLayout()
         top.addWidget(label("Live", "H1"))
+        top.addSpacing(12)
+        self.nvidia_chip = QLabel("")
+        self.nvidia_chip.setObjectName("NvidiaOff")
+        top.addWidget(self.nvidia_chip)
         top.addStretch(1)
         self.status_chip = label("", "Faint")
         top.addWidget(self.status_chip)
@@ -575,8 +579,22 @@ class LivePage(QWidget):
                 e.notify(tr("No higher resolution available: the camera already matches or exceeds the selected "
                             "Video super resolution output."), "info", "VSR_PASSTHROUGH")
         self._show_engines()
+        self._show_nvidia()
         from ..core import inference
-        self.status_chip.setText(tr("AI backend: {backend}", backend=inference.describe_backend()))
+        self.status_chip.setText(tr("Open models: {backend}", backend=inference.describe_backend()))
+
+    def _show_nvidia(self) -> None:
+        """Whether NVIDIA's engine is running, in view at all times on this page."""
+        short, full, kind = nvidia_engine_status(self.engine)
+        text = full if len(full) <= 110 else full[:107] + "…"
+        obj = {"ready": "NvidiaReady", "busy": "NvidiaBusy", "failed": "NvidiaFailed"}.get(kind, "NvidiaOff")
+        if (text, obj) != getattr(self, "_nvidia_shown", None):
+            self._nvidia_shown = (text, obj)
+            self.nvidia_chip.setText(text)
+            self.nvidia_chip.setToolTip(full)
+            self.nvidia_chip.setObjectName(obj)
+            self.nvidia_chip.style().unpolish(self.nvidia_chip)
+            self.nvidia_chip.style().polish(self.nvidia_chip)
 
     def _show_engines(self):
         """Each enabled effect's card says which engine processed it (NVIDIA's original model or
@@ -593,6 +611,9 @@ class LivePage(QWidget):
         if e.video is not None:
             try:
                 found.update(e.video.runner.engine_info())
+                fg = e.video.framegen_engine_info()
+                if fg:
+                    found["video_frame_generation"] = fg
             except Exception:  # noqa: BLE001
                 pass
         for eid, card in list(self.cards.items()) + list(getattr(self, "vb_cards", {}).items()):

@@ -11,7 +11,7 @@
  "A ready-made skill describing every tool and effect.": "Una skill lista para usar que describe cada herramienta y efecto.",
  "A shortcut must include a non-modifier key. Add a letter, digit, symbol or function key.": "Un atajo debe incluir una tecla que no sea modificadora. Añade una letra, un dígito, un símbolo o una tecla de función.",
  "AI Agent resources": "Recursos para agentes de IA",
- "AI backend: {backend}": "Motor de IA: {backend}",
+ "Open models: {backend}": "Modelos abiertos: {backend}",
  "AI models": "Modelos de IA",
  "AI models ready.": "Modelos de IA listos.",
  "AI processing": "Procesamiento de IA",
@@ -389,5 +389,17 @@
  "Set by the setup, which checks every file against NVIDIA's own build. Click to open the setup.": "Lo establece la configuración, que compara cada archivo con la compilación de NVIDIA. Haga clic para abrir la configuración.",
  "Listen": "Escuchar",
  "Stop listening": "Dejar de escuchar",
- "Listening live. Wear headphones: through speakers the microphone hears itself and feeds back.": "Escuchando en directo. Use auriculares: con altavoces el micrófono se capta a sí mismo y se acopla."
+ "Listening live. Wear headphones: through speakers the microphone hears itself and feeds back.": "Escuchando en directo. Use auriculares: con altavoces el micrófono se capta a sí mismo y se acopla.",
+ "NVIDIA engine failed: {reason}": "El motor de NVIDIA falló: {reason}",
+ "NVIDIA engine running": "Motor de NVIDIA en marcha",
+ "NVIDIA engine: failed": "Motor de NVIDIA: falló",
+ "NVIDIA engine: not running": "Motor de NVIDIA: no está en marcha",
+ "NVIDIA engine: off": "Motor de NVIDIA: apagado",
+ "NVIDIA engine: running": "Motor de NVIDIA: en marcha",
+ "NVIDIA engine: starting": "Motor de NVIDIA: iniciando",
+ "NVIDIA only": "Solo NVIDIA",
+ "NVIDIA only mode: files would be processed with OpenBroadcast's own models, so file processing does not run in this mode.": "Modo solo NVIDIA: los archivos se procesarían con los modelos propios de OpenBroadcast, así que el procesamiento de archivos no se ejecuta en este modo.",
+ "NVIDIA preferred": "NVIDIA preferido",
+ "OPEN MODEL": "MODELO ABIERTO",
+ "WAITING": "EN ESPERA"
 }

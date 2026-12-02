@@ -75,6 +75,29 @@ class ToggleSwitch(QAbstractButton):
         p.drawEllipse(QRectF(x, 3, d, d))
 
 
+def nvidia_engine_status(engine) -> tuple[str, str, str]:
+    """(short text, full text, kind) of the NVIDIA engine for the interface; kind is "ready",
+    "busy", "failed" or "off" (the style names NvidiaReady, NvidiaBusy, NvidiaFailed, NvidiaOff)."""
+    from ..core import modes
+    m = modes.mode(engine.state.settings())
+    if not modes.wants_nvidia(m):
+        return tr("NVIDIA engine: off"), tr("Open models only: NVIDIA's engine is not used."), "off"
+    mode_text = tr("NVIDIA only") if m == modes.NVIDIA_ONLY else tr("NVIDIA preferred")
+    st = engine.nvidia.status()
+    state, detail = st.get("state"), st.get("detail") or ""
+    if state == "ready":
+        where = " · ".join(x for x in ({"zluda": "ZLUDA"}.get(st.get("via") or "", ""),
+                                       (st.get("device") or {}).get("name") or "") if x)
+        full = tr("NVIDIA engine running") + (f" ({where})" if where else "")
+        return tr("NVIDIA engine: running"), f"{mode_text} · {full}", "ready"
+    if state in ("starting", "loading"):
+        return tr("NVIDIA engine: starting"), f"{mode_text} · {detail}", "busy"
+    if state == "failed":
+        return (tr("NVIDIA engine: failed"),
+                f"{mode_text} · " + tr("NVIDIA engine failed: {reason}", reason=detail), "failed")
+    return tr("NVIDIA engine: not running"), f"{mode_text} · {detail}", "failed"
+
+
 def panel_combo() -> QComboBox:
     """A drop-down for a fixed-width panel: it never asks for more width than the panel has (a long
     device name is shortened in the box; the opened list shows it in full, see fit_combo_popup)."""
@@ -270,6 +293,11 @@ class EffectCard(QFrame):
         head.addWidget(title)
         for b in spec.badges:
             head.addWidget(label(tr(b).upper() if len(b) < 6 else tr(b), "Badge"))
+        # which engine runs the effect, always in view on the Live page (see set_engine)
+        self.engine_badge = QLabel("")
+        self.engine_badge.setObjectName("EngineBadgeOff")
+        self.engine_badge.hide()
+        head.addWidget(self.engine_badge)
         head.addStretch(1)
         self.switch = ToggleSwitch(accent=colors["accent"], track=colors["track"])
         self.switch.setChecked(bool(values.get("enabled")))
@@ -288,7 +316,7 @@ class EffectCard(QFrame):
         self.engine_label = label("", "EngineOpen", wrap=True)
         self.engine_label.hide()
         lay.addWidget(self.engine_label)
-        self._engine_key = None
+        self._engine_key: object = "unset"
         self.params_box = QWidget()
         pl = QVBoxLayout(self.params_box)
         pl.setContentsMargins(0, 4, 0, 0)
@@ -313,21 +341,32 @@ class EffectCard(QFrame):
         """Show which engine runs this effect: NVIDIA's original model, OpenBroadcast's, or
         OpenBroadcast's because NVIDIA's could not run (with the reason)."""
         from ..core import engines
-        key = None if not info else (info.get("engine"), info.get("detail"), info.get("fallback"),
-                                     info.get("error"))
+        on = self.switch.isChecked()
+        key = ("none", on) if not info else (info.get("engine"), info.get("detail"), info.get("fallback"),
+                                             info.get("error"))
         if key == self._engine_key:
             return
         self._engine_key = key
         if not info:
+            self._badge(tr("WAITING") if on else tr("OFF"), "EngineBadgeOff")
             self.engine_label.hide()
             return
         text, kind = engines.describe(info)
+        self._badge({"nvidia": "NVIDIA", "failed": tr("NOT RUNNING")}.get(kind, tr("OPEN MODEL")),
+                    {"nvidia": "EngineBadgeNvidia", "failed": "EngineBadgeFailed"}.get(kind, "EngineBadgeOpen"))
         self.engine_label.setObjectName({"nvidia": "EngineNvidia", "fallback": "EngineFallback",
                                          "failed": "EngineFailed"}.get(kind, "EngineOpen"))
         self.engine_label.setText(text)
         self.engine_label.style().unpolish(self.engine_label)
         self.engine_label.style().polish(self.engine_label)
         self.engine_label.show()
+
+    def _badge(self, text: str, obj: str) -> None:
+        self.engine_badge.setText(text)
+        self.engine_badge.setObjectName(obj)
+        self.engine_badge.style().unpolish(self.engine_badge)
+        self.engine_badge.style().polish(self.engine_badge)
+        self.engine_badge.show()
 
     def _refresh_active(self):
         self.setProperty("active", "true" if self.switch.isChecked() else "false")

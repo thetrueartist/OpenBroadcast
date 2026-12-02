@@ -218,8 +218,17 @@ class FileProcessor:
             params[eid] = p
         return applied, params, skipped
 
+    STRICT_MESSAGE = ("NVIDIA only mode: file processing uses OpenBroadcast's own models, so it does not run "
+                      "in this mode. Choose NVIDIA preferred or Open models only in Settings to process files.")
+
+    def _refuse_in_strict(self) -> None:
+        from ..core import modes
+        if self.engine is not None and modes.mode(self.engine.state.settings()) == modes.NVIDIA_ONLY:
+            raise FileError(-33004, self.STRICT_MESSAGE)
+
     def submit(self, input_path: str, effects: list[dict], batch_id: Optional[str] = None,
                output_folder: Optional[str] = None, output_path: Optional[str] = None) -> Job:
+        self._refuse_in_strict()
         _local_path(input_path, "inputPath")
         for name, value in (("outputFolder", output_folder), ("outputPath", output_path)):
             if value:
@@ -442,6 +451,7 @@ class FileProcessor:
             self._emit("files:job", job.public())
             self._suspend_live()
             try:
+                self._refuse_in_strict()               # the mode may have changed since it was queued
                 self._process(job)
                 job.status = "completed"
                 job.progress = 1.0
