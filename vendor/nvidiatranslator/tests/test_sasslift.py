@@ -2857,3 +2857,51 @@ def test_frozen_build_records_the_same_source_digest(tmp_path):
     assert info["source_digest"] == cache.compute_source_digest(Path(sasslift.__file__).parent)
     assert (tmp_path / "sasslift" / "_build.py").read_text().count(info["source_digest"]) == 1
     assert cache.compute_source_digest(tmp_path / "sasslift") == info["source_digest"]
+
+
+
+def test_driver_output_is_byte_exact(tmp_path):
+    """The hook reads PTX from standard output: the bytes must be the translation's, with LF line
+    endings, on every OS (text-mode output turned them into CRLF on Windows)."""
+    import subprocess
+    from sasslift import toolchain
+    from sasslift.translate_module import translate
+    tc = toolchain.Toolchain(fetch_missing=False)
+    if not tc.available():
+        pytest.skip("pinned NVIDIA tools not present")
+    img = _selftest_image()
+    r = subprocess.run([sys.executable, "-m", "sasslift", "translate", "--stdin", "--nvdisasm", str(tc.nvdisasm)],
+                       input=img, capture_output=True)
+    assert r.returncode == 0, r.stderr[-300:]
+    assert r.stdout == translate(img, tc.nvdisasm).ptx.encode("utf-8")
+    assert b"\r\n" not in r.stdout
+    out = tmp_path / "m.ptx"
+    subprocess.run([sys.executable, "-m", "sasslift", "translate", str(tmp_path / "x.cubin")], capture_output=True)
+    (tmp_path / "x.cubin").write_bytes(img)
+    subprocess.run([sys.executable, "-m", "sasslift", "translate", str(tmp_path / "x.cubin"), "--out", str(out),
+                    "--nvdisasm", str(tc.nvdisasm)], check=True, capture_output=True)
+    assert b"\r\n" not in out.read_bytes()
+
+
+def test_frozen_build_does_not_take_another_repositorys_commit(tmp_path, monkeypatch):
+    """Built from a copy inside another repository, the executable must not claim that
+    repository's commit; an explicit --commit is recorded as given."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "build_exe", Path(__file__).resolve().parents[1] / "packaging" / "build_exe.py")
+    build_exe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_exe)
+    monkeypatch.setattr(build_exe, "own_checkout", lambda: False)
+    assert build_exe.stage(tmp_path / "a")["commit"] == "unknown"
+    info = build_exe.stage(tmp_path / "b", commit="9" * 40)
+    assert info["commit"] == "9" * 40 and info["dirty"] is False
+
+
+def test_subcommands_run_from_the_frozen_executable(monkeypatch):
+    """The self-contained executable has no `-m`: per-kernel hardware-test subprocesses must call
+    it with the command name."""
+    from sasslift._env import tool_command
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert tool_command("hw-validate")[1:] == ["-m", "sasslift", "hw-validate"]
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert tool_command("hw-validate") == [sys.executable, "hw-validate"]

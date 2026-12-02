@@ -1,8 +1,17 @@
-"""Environment for running sibling modules as `python -m sasslift.<module>`."""
+"""Environment for running this package's commands as subprocesses."""
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+
+def tool_command(command: str) -> list[str]:
+    """The command line that runs `sasslift <command>` in a subprocess: the self-contained
+    executable runs commands itself (it has no `-m`); a Python install uses `python -m sasslift`."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, command]
+    return [sys.executable, "-m", "sasslift", command]
 
 
 def package_env(base: dict | None = None) -> dict:

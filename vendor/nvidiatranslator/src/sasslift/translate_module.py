@@ -398,6 +398,14 @@ def _translate(image: bytes, nvdisasm: Path | None, only: set[str] | None) -> Tr
     return tr
 
 
+def write_stdout(text: str) -> None:
+    """PTX to standard output as UTF-8 bytes with the line endings it has. Text-mode output would
+    turn every newline into CRLF on Windows, so a driver hook would receive different bytes there
+    than everywhere else."""
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
 def _rewrite_ptx(text: str, out: str, report_path: str) -> int:
     t0 = time.perf_counter()
     try:
@@ -417,10 +425,9 @@ def _rewrite_ptx(text: str, out: str, report_path: str) -> int:
         Path(report_path).write_text(json.dumps(report, indent=1))
     if new:
         if out:
-            Path(out).write_text(new)
+            Path(out).write_bytes(new.encode("utf-8"))
         else:
-            sys.stdout.write(new)
-            sys.stdout.flush()
+            write_stdout(new)
     return code
 
 
@@ -454,10 +461,9 @@ def main() -> int:
         Path(a.report).write_text(json.dumps(report, indent=1))
     if tr.ptx:
         if a.out:
-            Path(a.out).write_text(tr.ptx)
+            Path(a.out).write_bytes(tr.ptx.encode("utf-8"))
         else:
-            sys.stdout.write(tr.ptx)
-            sys.stdout.flush()
+            write_stdout(tr.ptx)
     return tr.exit_code
 
 

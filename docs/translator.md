@@ -30,7 +30,7 @@ mismatch and no more refusals; every corpus kernel still compiling for gfx1201; 
 its validated status; the corpus and its expected outputs unchanged; speed and code size within
 review thresholds.
 
-The current pin (`9860fbd`) passed all of them: 211 tests, 60/60 kernels validated, 41/41 saved
+The current pin (`2169a96`) passed all of them: 214 tests, 60/60 kernels validated, 41/41 saved
 regressions, 395 of 400 fuzzed kernels translated with 0 mismatches and 5 refusals (as the
 baseline), 90/90 kernels compiled for gfx1201, 87 of 169 Ampere mnemonics validated.
 

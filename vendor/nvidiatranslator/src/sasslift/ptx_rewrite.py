@@ -472,9 +472,10 @@ def main() -> int:
     print(json.dumps({"status": "rewritten" if counts else "unchanged", "rewritten": dict(counts)}),
           file=sys.stderr)
     if a.out:
-        Path(a.out).write_text(new)
+        Path(a.out).write_bytes(new.encode("utf-8"))
     else:
-        sys.stdout.write(new)
+        sys.stdout.buffer.write(new.encode("utf-8"))      # LF on every OS, like translate
+        sys.stdout.buffer.flush()
     return 0
 
 

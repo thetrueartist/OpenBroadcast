@@ -36,14 +36,25 @@ def git(*args: str) -> str:
         return ""
 
 
-def stage(dest: Path) -> dict:
+def own_checkout() -> bool:
+    """Whether ROOT is this project's own git checkout (not a copy inside another repository,
+    whose commit would say nothing about this source)."""
+    top = git("rev-parse", "--show-toplevel")
+    return bool(top) and Path(top).resolve() == ROOT.resolve()
+
+
+def stage(dest: Path, commit: str = "") -> dict:
+    """Copy the package to dest with _build.py. `commit` names the revision when building from a
+    copy without this project's git metadata (an exported or vendored tree)."""
     sys.path.insert(0, str(ROOT / "src"))
     from sasslift import __version__
     from sasslift.cache import compute_source_digest
     shutil.copytree(PKG, dest / "sasslift", ignore=shutil.ignore_patterns("__pycache__", "_build.py"))
+    mine = own_checkout()
     info = {"version": __version__, "source_digest": compute_source_digest(PKG),
-            "commit": git("rev-parse", "HEAD"),
-            "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
+            "commit": commit or (git("rev-parse", "HEAD") if mine else "unknown"),
+            "dirty": bool(git("status", "--porcelain", "--untracked-files=no", "--", ".")) if mine and not commit
+            else False}
     (dest / "sasslift" / "_build.py").write_text(
         '"""Written by packaging/build_exe.py."""\n'
         f"SOURCE_DIGEST = {info['source_digest']!r}\nCOMMIT = {info['commit']!r}\nDIRTY = {info['dirty']!r}\n",
@@ -51,10 +62,10 @@ def stage(dest: Path) -> dict:
     return info
 
 
-def build(out: Path, work: Path) -> Path:
+def build(out: Path, work: Path, commit: str = "") -> Path:
     import PyInstaller.__main__
     staging = work / "staging"
-    info = stage(staging)
+    info = stage(staging, commit)
     sep = ";" if sys.platform == "win32" else ":"
     data = staging / "sasslift"
     args = [str(ROOT / "packaging" / "entry.py"), "--name", "sasslift", "--onedir", "--console",
@@ -86,8 +97,12 @@ def smoke(exe: Path, nvdisasm: str | None) -> None:
     sys.path.insert(0, str(ROOT / "src"))
     from sasslift.translate_module import translate
     ref = translate(image, Path(nvdisasm))
-    if frozen.stdout.decode() != ref.ptx:
-        sys.exit("the frozen translator's PTX differs from the source translator's")
+    got, want = frozen.stdout, ref.ptx.encode("utf-8")
+    if got != want:
+        n = next((i for i, (x, y) in enumerate(zip(got, want)) if x != y), min(len(got), len(want)))
+        crlf = got.replace(b"\r\n", b"\n") == want
+        sys.exit("the frozen translator's PTX differs from the source translator's"
+                 + (" only in line endings" if crlf else f" at byte {n}: {got[n:n + 60]!r} vs {want[n:n + 60]!r}"))
     print(f"frozen translation of the self-test module matches the source ({len(ref.ptx)} bytes of PTX)")
 
 
@@ -96,9 +111,11 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=ROOT / "dist")
     ap.add_argument("--work", type=Path, default=None)
     ap.add_argument("--smoke-nvdisasm", default="", help="also check a translation against the source")
+    ap.add_argument("--commit", default="", help="the revision being built, when this is not a git checkout "
+                                                  "of this project (e.g. a vendored copy)")
     a = ap.parse_args()
     work = a.work or Path(tempfile.mkdtemp(prefix="sasslift-build-"))
-    exe = build(a.out.resolve(), work.resolve())
+    exe = build(a.out.resolve(), work.resolve(), a.commit)
     smoke(exe, a.smoke_nvdisasm or None)
     print(exe)
     return 0

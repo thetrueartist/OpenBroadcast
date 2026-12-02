@@ -36,7 +36,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from ._env import package_env  # noqa: E402
+from ._env import package_env, tool_command  # noqa: E402
 HERE = Path(__file__).resolve().parent
 
 SMOKE_PTX = """
@@ -442,7 +442,7 @@ def main() -> int:
             if entry.get("rewritten_variant"):
                 runs.append((entry, entry["name"] + "@rewritten"))
         for entry, name in runs:
-            cmd = [sys.executable, "-m", "sasslift.hw_validate", "--run-one", name,
+            cmd = [*tool_command("hw-validate"), "--run-one", name,
                    "--corpus", str(corpus), "--device", str(a.device),
                    "--iterations", str(a.iterations)]
             if library:

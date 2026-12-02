@@ -26,7 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ._env import package_env  # noqa: E402
+from ._env import package_env, tool_command  # noqa: E402
 HERE = Path(__file__).resolve().parent
 #: ZLUDA's build script, in a source checkout of this repository (zluda/build_windows.py)
 BUILD_ZLUDA = HERE.parents[1] / "zluda" / "build_windows.py"
@@ -116,7 +116,7 @@ def main() -> int:
             print(f"  {'ok  ' if exe else '--  '} {tool}{' at ' + exe if exe else ' not on PATH'}")
 
     print("\nstep 4: running the corpus")
-    cmd = [sys.executable, "-m", "sasslift.hw_validate", "--corpus", corpus, "--out", results,
+    cmd = [*tool_command("hw-validate"), "--corpus", corpus, "--out", results,
            "--iterations", str(a.iterations), "--device", str(a.device)]
     if a.simulate:
         cmd.append("--simulate")

@@ -1,7 +1,7 @@
 {
  "repository": "thetrueartist/NvidiaTranslator (private)",
- "commit": "9860fbdcc6118e81050472f6a257ee06e2029cc0",
- "vendored": "2026-12-01",
+ "commit": "2169a96a2c693f42cfbdebdafaedf6fda2fac277",
+ "vendored": "2026-12-02",
  "gates": {
   "result": "pass",
   "baseline": "docs/baseline/2026-12-01",
