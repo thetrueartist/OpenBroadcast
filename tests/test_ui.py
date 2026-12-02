@@ -157,6 +157,9 @@ def test_setup_components_verify_configure_and_set_up_in_one_pass(app, engine, m
         return exe
     monkeypatch.setattr(components, "install_hip", fake_hip)
     monkeypatch.setattr(nvrt, "install_nvdisasm", fake_nvdisasm)
+    # the same on every platform: NVIDIA's installers are not offered here (this made-up build list
+    # has none; they are test_setup_installs_video_effects_and_ar_with_no_click's subject)
+    monkeypatch.setattr(nvrt, "installable", lambda kind, vendor: (False, "not in this test"))
     from openbroadcast.ui import theme
     from openbroadcast.ui.setup_wizard import SetupWizard
     w = SetupWizard(engine, theme.palette("dark"))
@@ -309,7 +312,7 @@ def test_stop_ends_the_setup_and_it_does_not_restart_by_itself(app, engine, monk
     w = SetupWizard(engine, theme.palette("dark"))
     w._go(1)
     w._go(1)
-    _wait(app, lambda: ("download", "hip") in log)
+    _wait(app, lambda: ("download", "hip") in log and ("open", "ar") in log)     # both installers ran
     assert w.auto_btn.text() == "Stop" and w.auto_btn.isEnabled()
     w.auto_btn.click()
     _wait(app, lambda: not w._running and w._verified and not w._busy)
