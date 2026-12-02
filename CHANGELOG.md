@@ -15,12 +15,14 @@
   prompt is said plainly, and one press opens the installer again.
 * After an update, a setup finished by 1.1.2 or older in an NVIDIA mode without NVIDIA's Video
   Effects or AR runtime opens once more by itself (1.1.0 and 1.1.1 could not check any runtime).
+* NVIDIA's libraries import Microsoft's C++ runtime (`msvcp140.dll`); the app's own redistributable
+  copy is loaded for them when Windows has none. The Windows build checks that it is bundled.
 * Audio Effects on an AMD GPU: a copy brought over from a PC with an NVIDIA RTX GPU is also found on
   a USB drive or at the root of a drive, with nothing to choose. NVIDIA documents no way to install
   the pinned 1.6.1.2 runtime without an NVIDIA RTX GPU; `docs/nvidia-runtimes.md` records what was
   checked (NVIDIA's documentation, its installer framework, NGC and the licence texts).
 
-## 1.1.2 (experimental)
+## 1.1.2 (built, not published: its changes were released in 1.1.3)
 
 ### NVIDIA only mode is strict everywhere
 
