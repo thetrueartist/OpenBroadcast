@@ -177,3 +177,59 @@ def test_setup_components_verify_configure_and_set_up_in_one_pass(app, engine, m
     _wait(app, lambda: calls[:2] == ["hip", "nvdisasm"] and w._verified and not w._busy)
     assert engine.state.setting("hip_dir") and engine.state.setting("nvdisasm_path").endswith("nvdisasm.exe")
     w.reject()
+
+
+def test_mic_test_listens_live_and_the_effects_switch_chooses_what_is_heard(app, engine, monkeypatch):
+    from types import SimpleNamespace
+    from openbroadcast.audio import engine as audio_engine
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.dialogs import MicTestDialog
+    opened = []
+
+    class _Stream:
+        def stop(self):
+            opened.append("stopped")
+
+        def close(self):
+            pass
+    monkeypatch.setattr(audio_engine, "open_stream", lambda kind, dev, cb, ch: opened.append(kind) or _Stream())
+    route = SimpleNamespace(running=True, taps=[], chain=SimpleNamespace(active_ids=[], latency=0))
+    monkeypatch.setattr(engine, "mic_route", route, raising=False)
+    d = MicTestDialog(engine, theme.palette("dark"))
+    assert d.listen.isEnabled() and d.monitor.tap in route.taps
+    d._toggle_listen()
+    assert opened == ["output"] and d.monitor.active and "headphones" in d.listen_note.text()
+    d.fx.setChecked(False)
+    assert d.monitor.use_processed is False
+    d._toggle_listen()
+    assert not d.monitor.active and d.listen_note.text() == ""
+    d.close()
+    assert d.monitor.tap not in route.taps and d.recorder.tap not in route.taps
+    d.deleteLater()
+
+
+def test_a_long_device_name_does_not_push_the_live_panel_off_screen(app, engine, monkeypatch):
+    """A Windows device name such as "Speakers (Realtek(R) Audio) - Digital Output (...)" made the
+    drop-down ask for more width than the fixed-width panel has, which cut off its right side (the
+    Effects switch and every effect's toggle)."""
+    from types import SimpleNamespace
+    from openbroadcast.audio import devices as ad
+    from openbroadcast.core import catalog
+    long_name = "Speakers (Realtek(R) Audio) - Digital Output (High Definition Audio Device) " * 2
+    dev = SimpleNamespace(name=long_name, is_virtual=False, is_default=True, id="dev1")
+    monkeypatch.setattr(ad, "list_devices", lambda kind: [dev])
+    monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
+    from openbroadcast.ui.main_window import MainWindow
+    engine.state.update_settings(show_walkthrough=False, gateway_enabled=False, setup_completed=True)
+    w = MainWindow(engine, start_minimized=True)
+    try:
+        for combo in (w.live.spk_combo, w.live.mic_combo):
+            assert combo.minimumSizeHint().width() < 300
+            assert combo.itemData(0, 3) == combo.itemText(0)            # the full name as a tooltip
+        panel = w.live.panels[catalog.SPEAKER]
+        assert panel.minimumSizeHint().width() <= 440
+    finally:
+        w.quitting = True
+        w.hotkeys.stop()
+        w.close()
+        w.deleteLater()

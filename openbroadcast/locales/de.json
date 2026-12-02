@@ -196,7 +196,7 @@
  "Quit": "Beenden",
  "Ready": "Bereit",
  "Record": "Aufnehmen",
- "Record a sample to test how {app} improves recorded audio. Speak normally, then play it back with and without effects.": "Nimm ein Beispiel auf, um zu testen, wie {app} deine Aufnahme verbessert. Sprich normal und spiele es dann mit und ohne Effekte ab.",
+ "Listen to yourself live, or record a sample and play it back, with and without {app}'s effects. Speak normally.": "Hören Sie sich live an oder nehmen Sie eine Probe auf und spielen Sie sie ab, mit und ohne die Effekte von {app}. Sprechen Sie normal.",
  "Record again": "Erneut aufnehmen",
  "Redirects your gaze toward the camera": "Lenkt deinen Blick in Richtung Kamera",
  "Reduces background noise": "Reduziert Hintergrundgeräusche",
@@ -386,5 +386,8 @@
  "not used: {detail} ({path})": "nicht verwendet: {detail} ({path})",
  "{version} ({build}), every file verified: {path}": "{version} ({build}), jede Datei geprüft: {path}",
  "Not set up": "Nicht eingerichtet",
- "Set by the setup, which checks every file against NVIDIA's own build. Click to open the setup.": "Wird von der Einrichtung festgelegt, die jede Datei mit NVIDIAs eigenem Build abgleicht. Klicken, um die Einrichtung zu öffnen."
+ "Set by the setup, which checks every file against NVIDIA's own build. Click to open the setup.": "Wird von der Einrichtung festgelegt, die jede Datei mit NVIDIAs eigenem Build abgleicht. Klicken, um die Einrichtung zu öffnen.",
+ "Listen": "Anhören",
+ "Stop listening": "Anhören beenden",
+ "Listening live. Wear headphones: through speakers the microphone hears itself and feeds back.": "Live-Wiedergabe. Tragen Sie Kopfhörer: Über Lautsprecher nimmt das Mikrofon sich selbst auf und es entsteht eine Rückkopplung."
 }

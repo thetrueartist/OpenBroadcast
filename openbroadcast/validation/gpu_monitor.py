@@ -20,6 +20,7 @@ import csv
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -52,7 +53,8 @@ class GpuSampler:
             self.proc = subprocess.Popen(
                 [_system32("typeperf.exe"), *COUNTERS, "-si", str(self.interval_s), "-f", "CSV", "-o",
                  str(self.csv_path), "-y"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=0x08000000 if sys.platform == "win32" else 0)       # no console window
         except OSError as e:
             self.error = f"typeperf could not start: {e}"
         return self

@@ -521,6 +521,72 @@ class Player:
         self.playing = False
 
 
+class LiveMonitor:
+    """Plays a route's audio to an output device as it is processed (the mic test's "Listen"): the
+    route's tap feeds a short queue that the output stream drains. When the output falls behind,
+    the oldest audio is dropped rather than letting the delay grow."""
+
+    def __init__(self, max_ms: float = 200.0):
+        self.use_processed = True
+        self._max = int(SR * max_ms / 1000)
+        self._q: deque = deque()
+        self._pending = np.zeros(0, np.float32)
+        self._queued = 0
+        self._lock = threading.Lock()
+        self._stream = None
+
+    @property
+    def active(self) -> bool:
+        return self._stream is not None
+
+    def tap(self, raw: np.ndarray, proc: np.ndarray) -> None:
+        if self._stream is None:
+            return
+        x = np.asarray(proc if self.use_processed else raw, np.float32).copy()
+        with self._lock:
+            self._q.append(x)
+            self._queued += len(x)
+            while self._queued > self._max and self._q:
+                self._queued -= len(self._q.popleft())
+
+    def fill(self, frames: int) -> np.ndarray:
+        """The next `frames` samples (silence where none have arrived)."""
+        out = np.zeros(frames, np.float32)
+        i = 0
+        with self._lock:
+            while i < frames:
+                if not len(self._pending):
+                    if not self._q:
+                        break
+                    self._pending = self._q.popleft()
+                    self._queued -= len(self._pending)
+                take = min(frames - i, len(self._pending))
+                out[i:i + take] = self._pending[:take]
+                self._pending = self._pending[take:]
+                i += take
+        return out
+
+    def start(self, device: Optional[devmod.AudioDevice] = None) -> None:
+        self.stop()
+
+        def cb(outdata, frames, t, status):
+            outdata[:, 0] = self.fill(frames)
+        self._stream = open_stream("output", device, cb, 1)
+
+    def stop(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._stream = None
+        with self._lock:
+            self._q.clear()
+            self._pending = np.zeros(0, np.float32)
+            self._queued = 0
+
+
 class BufferInjector:
     """Feeds a buffer through a route in place of live input (speaker test)."""
 

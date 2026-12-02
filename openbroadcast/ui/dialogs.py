@@ -80,8 +80,8 @@ class MicTestDialog(QDialog):
         lay.setContentsMargins(22, 20, 22, 20)
         lay.setSpacing(12)
         lay.addWidget(label("Test your microphone", "H2"))
-        lay.addWidget(label(tr("Record a sample to test how {app} improves recorded audio. Speak normally, "
-                               "then play it back with and without effects.", app=APP_NAME), "Muted", wrap=True))
+        lay.addWidget(label(tr("Listen to yourself live, or record a sample and play it back, with and without "
+                               "{app}'s effects. Speak normally.", app=APP_NAME), "Muted", wrap=True))
         self.time = label("00:00 / 00:30", "Faint")
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
@@ -95,17 +95,23 @@ class MicTestDialog(QDialog):
         self.play.setIcon(icons.icon("play", colors["text"], 14))
         self.play.setEnabled(False)
         self.play.clicked.connect(self._toggle_play)
+        self.listen = QPushButton("  " + tr("Listen"))
+        self.listen.setIcon(icons.icon("speaker", colors["text"], 14))
+        self.listen.clicked.connect(self._toggle_listen)
         row.addWidget(self.rec)
         row.addWidget(self.play)
+        row.addWidget(self.listen)
         row.addStretch(1)
         row.addWidget(label("Effects", "Muted"))
         self.fx = ToggleSwitch(accent=colors["accent"], track=colors["track"])
         self.fx.setChecked(True)
-        self.fx.toggled.connect(lambda on: self.ab and self.ab.switch(on))
+        self.fx.toggled.connect(self._effects_toggled)
         row.addWidget(self.fx)
         lay.addLayout(row)
         lay.addWidget(self.bar)
         lay.addWidget(self.time)
+        self.listen_note = label("", "Faint", wrap=True)
+        lay.addWidget(self.listen_note)
         self.active_fx = label("", "Faint", wrap=True)
         lay.addWidget(self.active_fx)
         lay.addWidget(hline())
@@ -121,21 +127,47 @@ class MicTestDialog(QDialog):
         lay.addLayout(bottom)
         self.ab = None
         self.raw = self.proc = None
-        from ..audio.engine import Recorder
+        from ..audio.engine import LiveMonitor, Recorder
         self.recorder = Recorder(self.MAX_S)
+        self.monitor = LiveMonitor()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(50)
         route = engine.mic_route
         if route is None or not route.running:
             self.rec.setEnabled(False)
+            self.listen.setEnabled(False)
             self.active_fx.setText(tr("Unable to load microphone for testing audio."))
         else:
             route.taps.append(self.recorder.tap)
+            route.taps.append(self.monitor.tap)
             ids = route.chain.active_ids
             self.active_fx.setText(tr("Active effects: {effects}", effects=(
                 ", ".join(tr(catalog.BY_ID[i].label) for i in ids) if ids
                 else tr("none — turn on a microphone effect"))))
+
+    def _effects_toggled(self, on: bool) -> None:
+        self.monitor.use_processed = on
+        if self.ab:
+            self.ab.switch(on)
+
+    def _toggle_listen(self):
+        """Hear the microphone live, with or without effects (the Effects switch)."""
+        if self.monitor.active:
+            self.monitor.stop()
+        else:
+            if self.ab:
+                self.ab.stop()                       # one thing at a time on the speakers
+            self.monitor.use_processed = self.fx.isChecked()
+            try:
+                self.monitor.start(_speaker_device(self.engine))
+            except Exception as e:  # noqa: BLE001
+                self.active_fx.setText(tr("Playback failed: {error}", error=e))
+        on = self.monitor.active
+        self.listen.setText("  " + (tr("Stop listening") if on else tr("Listen")))
+        self.listen.setIcon(icons.icon("stop" if on else "speaker", self.c["text"], 14))
+        self.listen_note.setText(tr("Listening live. Wear headphones: through speakers the microphone hears "
+                                    "itself and feeds back.") if on else "")
 
     def _toggle_record(self):
         if self.recorder.active:
@@ -167,6 +199,8 @@ class MicTestDialog(QDialog):
         if self.ab.player.playing:
             self.ab.stop()
         else:
+            if self.monitor.active:
+                self._toggle_listen()                # stop listening before playing back
             try:
                 self.ab.play(0)
             except Exception as e:  # noqa: BLE001
@@ -200,8 +234,11 @@ class MicTestDialog(QDialog):
         self.engine.notify(tr("Saved audio samples to {folder}", folder=folder), "info")
 
     def closeEvent(self, e):  # noqa: N802
-        if self.engine.mic_route and self.recorder.tap in self.engine.mic_route.taps:
-            self.engine.mic_route.taps.remove(self.recorder.tap)
+        self.monitor.stop()
+        if self.engine.mic_route:
+            for tap in (self.recorder.tap, self.monitor.tap):
+                if tap in self.engine.mic_route.taps:
+                    self.engine.mic_route.taps.remove(tap)
         if self.ab:
             self.ab.stop()
         super().closeEvent(e)

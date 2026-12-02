@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.2 (experimental, in progress)
+
+### Fixes
+
+* The installed app now carries `nvidia_runtimes.json`, the SHA-256 list of NVIDIA's pinned runtime
+  builds. 1.1.0 and 1.1.1 left it out of the build, so the setup could not check NVIDIA's runtimes
+  and the hardware test's environment stage failed. A test now checks that every data file of the
+  package is in the build, and the Windows build's self-test reads the list.
+* The hardware test no longer opens empty console windows for the translator and the GPU counters.
+* The Live page's panel keeps its width with long device names (a long speaker or microphone name
+  cut off its right side, including the effect toggles).
+
+### New
+
+* Microphone test: **Listen** plays your microphone live through your speakers or headphones, with or
+  without effects (the Effects switch), next to recording and playing back a sample.
+
 ## 1.1.1 (experimental)
 
 ### Security

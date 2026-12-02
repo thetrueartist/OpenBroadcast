@@ -12,8 +12,8 @@ from ..branding import APP_NAME
 from ..core import backgrounds, catalog
 from ..i18n import tr
 from . import icons
-from .widgets import (BackgroundPicker, EffectCard, LevelMeter, PreviewWidget, Segmented, ToggleSwitch, hline,
-                      label)
+from .widgets import (BackgroundPicker, EffectCard, LevelMeter, PreviewWidget, Segmented, ToggleSwitch,
+                      fit_combo_popup, hline, label, panel_combo)
 
 VB_MODES = [("off", "Off"), ("background_blur", "Blur"), ("background_replace", "Replace"),
             ("background_remove", "Remove")]
@@ -214,9 +214,9 @@ class LivePage(QWidget):
         panel = SectionPanel()
         self.panels[catalog.CAMERA] = panel
         self.cam_master = self._section_header(panel, catalog.CAMERA, "Camera")
-        self.cam_combo = QComboBox()
+        self.cam_combo = panel_combo()
         self.cam_combo.currentIndexChanged.connect(self._cam_selected)
-        self.res_combo = QComboBox()
+        self.res_combo = panel_combo()
         self.res_combo.currentIndexChanged.connect(self._res_selected)
         dev = QWidget()
         dl = QVBoxLayout(dev)
@@ -309,7 +309,7 @@ class LivePage(QWidget):
         hl = QHBoxLayout(w)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.addWidget(label("Output resolution", "Muted"))
-        self.vsr_combo = QComboBox()
+        self.vsr_combo = panel_combo()
         for h in (1080, 1440, 2160):
             self.vsr_combo.addItem({1080: "1080p", 1440: "1440p", 2160: "4K (2160p)"}[h], h)
         cur = int(card.values.get("outputHeight", 1440) or 1440)
@@ -331,6 +331,7 @@ class LivePage(QWidget):
             self.cam_combo.addItem(c.name, c.id)
         idx = self.cam_combo.findData(sel)
         self.cam_combo.setCurrentIndex(max(0, idx))
+        fit_combo_popup(self.cam_combo)
         self._building = False
         self._fill_resolutions()
 
@@ -421,7 +422,7 @@ class LivePage(QWidget):
             self.mic_master = sw
         else:
             self.spk_master = sw
-        combo = QComboBox()
+        combo = panel_combo()
         combo.currentIndexChanged.connect(lambda i, s=section, c=combo: self._audio_selected(s, c))
         box = QWidget()
         bl = QVBoxLayout(box)
@@ -475,6 +476,7 @@ class LivePage(QWidget):
             combo.addItem(d.name + (f"  ({tr('default')})" if d.is_default else ""), d.id)
         sel = self.engine.state.section(section)["device"]
         combo.setCurrentIndex(max(0, combo.findData(sel)))
+        fit_combo_popup(combo)
         self._building = False
 
     def _audio_selected(self, section: str, combo: QComboBox):

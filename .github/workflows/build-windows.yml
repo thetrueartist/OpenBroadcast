@@ -96,6 +96,7 @@ jobs:
           if (-not $c.zluda) { throw "zluda.exe is not in the bundle" }
           if (-not $c.translator) { throw "sasslift.exe is not in the bundle" }
           if ($c.translator_version -notmatch "^0\.") { throw "the bundled translator did not run: $($c.translator_version)" }
+          if (-not ($c.nvidia_builds -is [int] -or $c.nvidia_builds -is [long]) -or $c.nvidia_builds -lt 3) { throw "the NVIDIA build list is not usable in the bundle: $($c.nvidia_builds)" }
       - name: Installer (Inno Setup)
         shell: pwsh
         run: |
@@ -136,6 +137,7 @@ jobs:
             $c = $rep.compatibility_layer
             if (-not ($c.zluda -and $c.translator)) { throw "compatibility layer missing after install" }
             if ($c.translator_version -notmatch "^0\.") { throw "installed translator did not run: $($c.translator_version)" }
+            if (-not ($c.nvidia_builds -is [int] -or $c.nvidia_builds -is [long]) -or $c.nvidia_builds -lt 3) { throw "the NVIDIA build list is not usable after install: $($c.nvidia_builds)" }
             $w = & "$dir\OpenBroadcastCLI.exe" --worker-selftest
             Write-Host ($w -join "`n")
             if ($LASTEXITCODE -ne 0) { throw "the installed app could not start its worker" }

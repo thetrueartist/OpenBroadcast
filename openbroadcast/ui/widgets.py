@@ -75,6 +75,25 @@ class ToggleSwitch(QAbstractButton):
         p.drawEllipse(QRectF(x, 3, d, d))
 
 
+def panel_combo() -> QComboBox:
+    """A drop-down for a fixed-width panel: it never asks for more width than the panel has (a long
+    device name is shortened in the box; the opened list shows it in full, see fit_combo_popup)."""
+    c = QComboBox()
+    c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+    c.setMinimumContentsLength(8)
+    c.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    return c
+
+
+def fit_combo_popup(c: QComboBox, max_width: int = 640) -> None:
+    """After filling: make the opened list wide enough to show every item in full."""
+    v = c.view()
+    want = v.sizeHintForColumn(0) + v.verticalScrollBar().sizeHint().width() + 16
+    v.setMinimumWidth(min(max_width, max(c.width(), want)))
+    for i in range(c.count()):
+        c.setItemData(i, c.itemText(i), Qt.ToolTipRole)
+
+
 def hline() -> QFrame:
     f = QFrame()
     f.setObjectName("Divider")

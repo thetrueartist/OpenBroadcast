@@ -40,6 +40,10 @@ STAGES = ("environment", "gpu", "translator", "inference", "combined", "report")
 Log = Callable[[str], None]
 
 
+#: no console window for the tools the test runs (the translator, ZLUDA): their output is captured
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
 def runs_dir() -> Path:
     return data_dir() / "hardware-test"
 
@@ -126,7 +130,8 @@ class Run:
         tr = runtime_env.translator_exe()
         version = ""
         if tr.is_file():
-            r = subprocess.run([str(tr), "version"], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([str(tr), "version"], capture_output=True, text=True, timeout=60,
+                               creationflags=_NO_WINDOW)
             version = (r.stdout or r.stderr).strip()[-200:]
         stamp = runtime_env.zluda_dir() / "_build.txt"
         env = {"os": platform.platform(), "python": platform.python_version(), "report": rep,
@@ -180,7 +185,8 @@ class Run:
             cmd += ["--zluda", str(runtime_env.zluda_dir())]
         cmd += ["--out", str(out)]
         with open(self.root / "translator.log", "w", encoding="utf-8", errors="replace") as f:
-            rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env, timeout=6 * 3600).returncode
+            rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env, timeout=6 * 3600,
+                                creationflags=_NO_WINDOW).returncode
         res = out / "results.json"
         if not res.is_file():
             return {"status": "error", "summary": f"the translator's hardware test wrote no results (exit {rc})"}

@@ -58,10 +58,16 @@ def _selftest() -> int:
     if tr.is_file():
         import subprocess
         try:
-            r = subprocess.run([str(tr), "version"], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([str(tr), "version"], capture_output=True, text=True, timeout=60,
+                               creationflags=0x08000000 if sys.platform == "win32" else 0)
             comp["translator_version"] = r.stdout.strip() or r.stderr.strip()[-200:]
         except Exception as e:  # noqa: BLE001
             comp["translator_version"] = f"failed: {type(e).__name__}: {e}"
+    try:                                     # the pinned NVIDIA builds the setup checks runtimes against
+        from .setup import nvidia_runtimes
+        comp["nvidia_builds"] = sum(len(v) for v in nvidia_runtimes.manifest().values())
+    except Exception as e:  # noqa: BLE001
+        comp["nvidia_builds"] = f"failed: {type(e).__name__}: {e}"
     rep["compatibility_layer"] = comp
     print(json.dumps(rep, indent=2))
     return 0

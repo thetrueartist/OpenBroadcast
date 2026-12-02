@@ -76,3 +76,24 @@ def test_samples():
     for s in SCENES:
         a = make_scene(s, 1.0)
         assert a.size == SR and np.abs(a).max() <= 1.0
+
+
+def test_live_monitor_plays_what_the_route_produces_in_order_and_never_lags_far():
+    import numpy as np
+    from openbroadcast.audio.engine import SR, LiveMonitor
+    m = LiveMonitor(max_ms=20)                       # 960 samples at most in the queue
+    raw, proc = np.full(480, 0.1, np.float32), np.full(480, 0.5, np.float32)
+    m.tap(raw, proc)
+    assert not m.fill(480).any()                     # not listening: nothing queued
+    m._stream = object()                             # listening (stream stand-in)
+    m.tap(raw, proc)
+    m.use_processed = False
+    m.tap(raw, proc)
+    out = m.fill(1000)
+    assert np.allclose(out[:480], 0.5) and np.allclose(out[480:960], 0.1) and not out[960:].any()
+    for _ in range(10):                              # the output stalled: keep only the newest audio
+        m.tap(raw, proc)
+    assert m._queued <= int(SR * 0.020)
+    m._stream = None
+    m.stop()
+    assert not m.fill(480).any()
