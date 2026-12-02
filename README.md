@@ -106,7 +106,10 @@ load and compile, not that they compute the right results on AMD.
        packages. No installer runs and nothing asks for administrator rights.
      * Meanwhile, on an AMD GPU, nvdisasm (50 MB from NVIDIA) and, if missing, AMD's HIP runtime
        (3.2 GB from AMD) download, are checked by SHA-256 and unpacked.
-     * On an NVIDIA RTX GPU, NVIDIA's Audio Effects installer opens.
+     * Audio Effects, on any GPU, comes from NVIDIA's NGC catalog: the setup asks once for your NGC
+       API key (a free NVIDIA Developer Program account works) and fetches NVIDIA's package and
+       models with it, again with no installer or admin. The key goes only to NVIDIA and is never
+       saved.
 
      **Stop** pauses; downloads resume where they stopped. NVIDIA's Audio Effects installer refuses non-RTX GPUs and OpenBroadcast
      does not work around that: on an AMD GPU, a copy already on the computer (or on a USB drive) is

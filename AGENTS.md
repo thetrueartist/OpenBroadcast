@@ -90,6 +90,18 @@ hardware check, the setup does not run NVIDIA's installer. It:
   at its recorded place, bounded and hashed) into the user's own protected folder;
 - verifies every file, configures the runtime and deletes the package.
 
+Audio Effects comes from NVIDIA's NGC catalog, where NVIDIA distributes it as a ZIP plus model files
+with no installer and no GPU check (owner's decision, December 2026):
+- the user's own NGC API key is asked for once, sent only to `api.ngc.nvidia.com` (`setup/ngc.py`)
+  and never saved or logged;
+- NVIDIA's signed file links are fetched without it;
+- every file is pinned (the 1.6.1.7 build, whose libraries and models are byte-identical to
+  1.6.1.2's except `NVAudioEffects.dll`).
+
+A newer NGC version is pinned and validated separately before it is used: a mock-driver census of
+the modules it loads, translation and gfx1201 compiles. Never request an NGC key for anything else,
+and never put one in the repository or a build.
+
 Downloads are deleted once they are unpacked. NVIDIA's licences permit redistribution only within
 conditions OpenBroadcast does not meet (platform scope, public repository, §1.7 obligations;
 `docs/licensing.md`), so nothing of NVIDIA's goes into the repository, a release or the installer

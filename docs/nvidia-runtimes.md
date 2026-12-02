@@ -13,7 +13,7 @@ limit exists is in [licensing.md](licensing.md) ("What the setup automates, and 
 | nvdisasm | not needed | downloaded from NVIDIA; `nvdisasm.exe` and its licence kept |
 | Video Effects 0.7.6 | NVIDIA's package downloaded, NVIDIA's licence shown, runtime unpacked | the same |
 | AR 0.8.7 | NVIDIA's package downloaded, NVIDIA's licence shown, runtime unpacked | the same |
-| Audio Effects 1.6.1.2 | NVIDIA's installer downloaded and opened | **not possible**: see below |
+| Audio Effects | NVIDIA's 1.6.1.2 installer downloaded and opened (or, with your NGC key, as on an AMD GPU) | from NVIDIA's NGC catalog with your NGC API key: package and models downloaded, licence shown, runtime unpacked (see below) |
 
 **Video Effects and AR: no installer, no administrator rights.**
 1. The setup downloads NVIDIA's own packages (2.1 GB) and checks their SHA-256.
@@ -36,15 +36,76 @@ or AR runtime is not set up yet.
 
 ## Audio Effects on an AMD GPU
 
-NVIDIA's Audio Effects installer checks for an NVIDIA RTX GPU and stops on any other GPU.
-OpenBroadcast does not work around that check. It does use the Audio Effects runtime if a copy is
-already on the computer: it finds the copy, checks every file against NVIDIA's 1.6.1.2 Ampere build
-and saves the folder. On an AMD GPU it must be the **Ampere** build: ZLUDA presents the GPU to
-NVIDIA's runtime as compute capability 8.6, which is what the Ampere models are built for.
+NVIDIA's Audio Effects installer checks for an NVIDIA RTX GPU and stops on any other GPU, and
+OpenBroadcast does not work around that check. NVIDIA also distributes Audio Effects through its
+**NGC catalog**, as a ZIP and model files with no installer and no GPU check, to signed-in NVIDIA
+accounts. The setup uses that channel.
 
-Running NVIDIA's runtimes on an AMD GPU is outside NVIDIA's licence (§8.2 of the licence in the
-installer), whichever way the files arrive. Whether you do it is your decision; nothing in
-OpenBroadcast changes the licence.
+### What you do
+
+1. Sign in at https://ngc.nvidia.com with an NVIDIA account. A free NVIDIA Developer Program account
+   is enough for the effects OpenBroadcast uses.
+2. Open Setup (or Account Settings) › API Keys and choose **Generate Personal Key**, with the NGC
+   Catalog service.
+3. When OpenBroadcast's setup asks for it (once, before anything downloads), paste the key.
+4. Accept NVIDIA's licence when it is shown. Video Effects, AR and Audio Effects carry the same
+   agreement, so you accept it once.
+
+### What the setup then does
+
+1. Downloads NVIDIA's package (`2025-01-21_NVIDIA_AFX_SDK_Win_v1.6.1.7-GA.zip`, 697 MB) from NGC and
+   checks its SHA-256.
+2. Takes only the runtime's libraries and NVIDIA's licence documents out of it.
+3. Downloads the three Ampere models OpenBroadcast uses (denoiser, dereverb, dereverb+denoiser,
+   48 kHz) from NGC's model files.
+4. Checks every file against its pinned SHA-256, puts the runtime in
+   `%LOCALAPPDATA%\openbroadcast\runtimes\afx` and deletes the package.
+
+There is no installer, no administrator prompt and nothing machine-wide. The key goes only to NVIDIA
+(`api.ngc.nvidia.com`); the files themselves come from NVIDIA's file servers through short-lived
+signed links, without the key. It is used for that setup only and never saved.
+
+**Why 1.6.1.7.** It is NVIDIA's NGC build of the same release as the pinned installer build
+(1.6.1.2, both dated 2025-01-21), and everything the translator works on is unchanged:
+- All six CUDA and TensorRT libraries and all three models are **byte-identical** to 1.6.1.2's.
+  NGC lists the same SHA-256 for the models.
+- Only `NVAudioEffects.dll` differs. Its API is the same (same exports and imports).
+- Its one SASS-only GPU module, the translator's part, is byte-identical to 1.6.1.2's. All its other
+  GPU code ships as PTX, which ZLUDA compiles itself.
+
+### What was checked offline (no GPU)
+
+1. **Mock driver.** NVIDIA's 1.6.1.7 runtime ran under the mock CUDA driver for denoiser, dereverb
+   and dereverb+denoiser at 48 kHz. Each loaded its model and processed the whole sample.
+2. **ZLUDA PTX compile.** Every module those runs loaded and used: 34 PTX modules compiled with
+   ZLUDA's compiler for gfx1201.
+3. **Translator.** 102 SASS-only modules translated fully by the pinned translator, then compiled
+   for gfx1201.
+4. **The `%envreg` modules.** Two new PTX modules in 1.6.1.7 (`audioNormKernel`, `CrossFadeKernel`)
+   use `%envreg`, cooperative-groups grid sync that ZLUDA does not support yet. None of the three
+   effects loads or launches them.
+5. **Not covered:** the new `denoiser_v2` model did not load in NVIDIA's demo. It probably needs its
+   own effect setting, and it is not set up.
+
+This is offline evidence. It is not validation on an AMD GPU.
+
+**Studio Voice.** NGC refuses its models to an account without NVIDIA AI Enterprise (HTTP 402,
+"Payment Required"), so it is not set up.
+
+**Licence and terms.** The package's licence is NVIDIA's Software License Agreement (v. June 5,
+2024) with the Product-Specific Terms for NVIDIA AI Products (v. June 13, 2024). That is the same
+agreement, and the same PDF byte for byte, as the Video Effects and AR packages carry. Software
+NVIDIA provides through its Developer Program is licensed "solely for internal evaluation,
+development or test purposes" and not for production (§1.2.6 of the Product-Specific Terms). NVIDIA
+AI Enterprise covers production use. Running NVIDIA's runtimes on an AMD GPU is outside the licence
+(§8.2), whichever way the files arrive; whether you do it is your decision.
+
+### Without an NGC account
+
+The setup also uses an Audio Effects runtime already on the computer. It finds the copy, checks every
+file against either pinned build (1.6.1.2 from the installer, or 1.6.1.7 from NGC) and saves the
+folder. On an AMD GPU it must be the **Ampere** build: ZLUDA presents the GPU to NVIDIA's runtime as
+compute capability 8.6, which is what the Ampere models are built for.
 
 ### Option A: install it on a PC with an NVIDIA RTX GPU, then copy the folder
 
@@ -140,51 +201,21 @@ with 12.6.77.
 
 ## Is there an NVIDIA-supported way without an NVIDIA GPU?
 
-Investigated December 2026, from NVIDIA's public documentation and the pinned installer itself. For
-the pinned 1.6.1.2 runtime, **no**:
+Yes, through NGC; see "Audio Effects on an AMD GPU" above. NVIDIA's 1.6.1.2 installer has no
+supported way around its GPU check: NVIDIA documents no option for it, and the installer options
+NVIDIA does document (`-s`, `-n`, extracting with 7-Zip) are for the CUDA Toolkit and the display
+driver. But NVIDIA's NGC catalog (`nvidia/maxine/maxine_windows_audio_effects_sdk`) carries every
+Windows Audio Effects release from 1.6.0 to 3.0.0 as a ZIP, with models as separate NGC model files.
+Downloading them needs an NGC API key and an entitled account, not a GPU: the documentation says
+"The machine used for downloading features does not require GPUs".
 
-- **The SDK's own documentation** (Audio Effects SDK programming guide,
-  https://docs.nvidia.com/deeplearning/maxine/audio-effects-sdk/index.html) says "The SDK is
-  supported on NVIDIA GPUs with Tensor Cores" and describes one way to deploy the runtime: "the
-  redistributable package installer helps install the necessary runtime components… Sets the
-  NVAFX_SDK_DIR environment variable", with "separate installers for each GPU architecture". It
-  documents no command-line option for that installer (silent, extract, download-only, offline
-  layout) and nothing about installing on a computer without an NVIDIA GPU.
-- **NVIDIA's Broadcast SDK resources page** (https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/),
-  where the pinned installer is linked, tells end users to install the redistributable there and
-  lists an NVIDIA RTX GPU as a requirement.
-- **The installer framework.** The installer is NVIDIA's package launcher around an NVI2 setup (the
-  framework of NVIDIA's display driver and CUDA Toolkit installers). Its configuration lists
-  constraints that stop setup (no packages, missing files, another installer running, a pending
-  reboot), and its Audio Effects extension refuses non-RTX GPUs. NVIDIA documents command-line
-  options (`-s`, `-n`, logging) and, "for enterprise-level deployment", extracting the package with
-  7-Zip, but only for the CUDA Toolkit and the display driver, not for Audio Effects; and on an AMD
-  GPU any of them would serve only to get past the Audio Effects installer's check, which
-  OpenBroadcast does not do (owner decision, [licensing.md](licensing.md)).
-- **NGC** (NVIDIA's catalog) carries the newer Windows Audio Effects SDK (2.x, 3.x), not 1.6.x. Its
-  installation guide (https://docs.nvidia.com/maxine/afx/latest/WindowsAFXSDK/InstallTheAFXSDK.html)
-  does document a GPU-free step: features are downloaded with a script, and "The machine used for
-  downloading features does not require GPUs". But it needs an NGC API key, NGC access needs NVIDIA
-  AI Enterprise or the NVIDIA Developer Program, Developer Program software is "solely for internal
-  evaluation, development or testing for non-production purposes", and those builds still require
-  "a supported discrete NVIDIA GPU" to run. It is a different runtime from the one pinned and
-  validated here: using it would mean a new pin, a new file list, and translator and ZLUDA
-  validation of its GPU code, and it would not change the licence position.
-- **The licence texts** that could be read tie use to NVIDIA GPUs: NVIDIA's Maxine evaluation licence
-  (for early-access releases) grants use "only for development, test and evaluation purposes in
-  systems with NVIDIA GPUs", and NVIDIA's product-specific terms for AI products (§8.15) say its SDKs
-  are "licensed solely to run on systems with NVIDIA Platforms". The licence of the 1.6.1.2
-  installer itself is covered in [licensing.md](licensing.md) (§8.2).
+| NGC version | Package | Status in OpenBroadcast |
+|---|---|---|
+| 1.6.1 | `..._v1.6.1.7-GA.zip`, 697 MB | **used**; libraries and models identical to the pinned 1.6.1.2 build except `NVAudioEffects.dll` (above) |
+| 1.7.0, 2.0.0, 2.1.0 | about 1 GB each | not assessed yet |
+| 3.0.0 | `..._Core_v3.0.0.51_x64.zip`, 1.0 GB; models renamed per feature | not assessed yet; adds Studio Voice Low Latency and Speaker Focus, drops echo cancellation |
 
-So the least manual route for an AMD PC remains option A: NVIDIA's installer, unchanged, on a PC
-with an NVIDIA RTX GPU, and the folder brought over on a USB drive, which the setup then finds,
-checks and copies by itself.
+A newer version would be pinned and validated separately before use: its own file list, a mock-driver
+census of every module it loads, translation and gfx1201 compiles. Studio Voice in any version needs
+an account entitled to it (NGC answers 402 otherwise).
 
-## Why OpenBroadcast does not fetch Audio Effects some other way
-
-- **NVIDIA Broadcast** (the application) does not contain the Audio Effects runtime: its models
-  arrive through the NVIDIA driver's NGX service, which needs an NVIDIA GPU and driver.
-- **A cloud machine or CI runner** without an NVIDIA RTX GPU meets the same installer check, and
-  unpacking the installer there is the same act as unpacking it locally.
-- **Hosting the files** anywhere OpenBroadcast or its CI can reach them (a release, an artifact, a
-  mirror) would redistribute NVIDIA's software, which NVIDIA's licence does not allow (§8.5).

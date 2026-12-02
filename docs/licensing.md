@@ -138,6 +138,26 @@ federal law (§15).
   inside its own process. OpenBroadcast never decrypts, extracts or reads the models' contents; it
   copies or unpacks them only as the encrypted files NVIDIA ships.
 
+### Acquisition conditions (who may download what)
+
+A third kind of restriction is separate from both the licence's scope and technical measures: what
+an account may download.
+- NVIDIA's Broadcast SDK resources page serves the installers without an account.
+- NGC serves the Maxine packages only to accounts entitled to them. The catalog names "NVIDIA AI
+  Enterprise" and the "NVIDIA Developer Program"; NGC answers HTTP 402 to an account without the
+  entitlement.
+- A free Developer Program account could download the Audio Effects 1.6.1 package and the denoiser,
+  dereverb and dereverb+denoiser models (checked December 2026). It could not download the Studio
+  Voice models.
+
+The NGC package carries the same licence as the Video Effects and AR packages (`NVAIE_license.pdf`,
+byte-identical to their `NVIDIA Maxine EULA.pdf`). The Product-Specific Terms limit software
+obtained through the Developer Program: "a personal use license to exercise only the grant in
+Section 1.1.1 ... solely for internal evaluation, development or test purposes ... not for use,
+distribution or deployment in production" (§1.2.6). The setup says so where it asks for the key.
+OpenBroadcast never stores the key or downloads anything with it on the user's behalf beyond that
+one setup.
+
 ### What the application does, and the developer tools
 
 - **The application** unpacks only the Video Effects and AR packages, and only after the user
@@ -218,8 +238,9 @@ only ever run as NVIDIA ships it, and only on NVIDIA GPUs.
 | Prove they are NVIDIA's | Every library and model is compared with the SHA-256 of the file NVIDIA's pinned installer installs (`openbroadcast/setup/nvidia_runtimes.json`, hashes only); only a build that matches file by file is used | none |
 | Configure | Saves each proven folder; nothing for the user to type. NVIDIA's DLLs are loaded only from a folder no other user can change (Program Files, or the user's own OpenBroadcast folder): a proven runtime anywhere else is copied there, file by file from the pinned list and hashed again while it is copied, and the copy is used | none |
 | Video Effects and AR runtimes | Starts by itself on the Components page (the page before says what it will download and what NVIDIA's licence says). Downloads NVIDIA's packages from NVIDIA and checks their pinned SHA-256; shows the licence they carry (the text NVIDIA's installer shows, checked against its pinned SHA-256); once the user accepts, reads only the runtime's libraries, models and licence documents out of the package into the user's own OpenBroadcast folder (each at its recorded place, bounded, hashed), checks every file, saves the folder and deletes the package. No installer runs, no administrator rights, nothing outside the user's profile | **User's act**: accepting NVIDIA's licence; declining sets nothing up. The setup never accepts a licence on the user's behalf. **Licence restriction** on an AMD GPU: §8.2, §8.10, §8.11 (above) |
-| Audio Effects runtime, NVIDIA RTX GPU | Downloads NVIDIA's installer, checks its pinned SHA-256 (again just before it starts) and starts it; then finds, proves and saves what it installed | **User's act**: NVIDIA's installer shows NVIDIA's licence and asks Windows for permission; the user accepts both. The setup never runs an installer silently |
-| Audio Effects runtime, any other GPU | Finds and proves a copy already on the computer or on a USB drive; otherwise its effects are reported as unavailable to NVIDIA's engine. NVIDIA documents no way to install the pinned 1.6.1.2 build without an NVIDIA RTX GPU ([nvidia-runtimes.md](nvidia-runtimes.md#is-there-an-nvidia-supported-way-without-an-nvidia-gpu)) | **Technical measure**: NVIDIA's installer refuses the GPU, and OpenBroadcast does not unpack the installer to avoid that check. **Licence restriction**: §8.2 |
+| Audio Effects runtime, any GPU, from NGC | Asks once (before anything downloads) for the user's NGC API key, sent only to `api.ngc.nvidia.com` and never saved. Downloads NVIDIA's 1.6.1.7 package from NGC and checks its pinned SHA-256; shows the licence it carries (NVIDIA's PDF, checked against its pinned SHA-256); once the user accepts, takes the runtime's libraries out of the package and the models from NGC's model files (each against its pinned SHA-256, which NGC's own listing must also match) into the user's own folder; deletes the package. No installer, no administrator rights ([nvidia-runtimes.md](nvidia-runtimes.md#audio-effects-on-an-amd-gpu)) | **Acquisition condition**: an NGC account entitled to NVIDIA's Maxine resources (a free NVIDIA Developer Program account was entitled to the runtime and the models used, December 2026; Studio Voice models answer 402 without NVIDIA AI Enterprise). **User's act**: the key, and accepting NVIDIA's licence. **Licence restrictions**: §8.2; Developer Program use is for evaluation, development and testing (Product-Specific Terms §1.2.6). No technical measure is involved: NGC's packages make no GPU check |
+| Audio Effects runtime, NVIDIA RTX GPU, without an NGC key | Downloads NVIDIA's installer, checks its pinned SHA-256 (again just before it starts) and starts it; then finds, proves and saves what it installed | **User's act**: NVIDIA's installer shows NVIDIA's licence and asks Windows for permission; the user accepts both. The setup never runs an installer silently |
+| Audio Effects runtime, any other GPU, without an NGC key | Finds and proves a copy already on the computer or on a USB drive; otherwise its effects are reported as unavailable to NVIDIA's engine | **Technical measure**: NVIDIA's 1.6.1.2 installer refuses the GPU, and OpenBroadcast does not unpack the installer to avoid that check. **Licence restriction**: §8.2 |
 | nvdisasm (AMD GPUs) | Downloads NVIDIA's public archive, checks its pinned SHA-256, keeps `nvdisasm.exe` and `LICENSE` | **Licence restriction**: CUDA EULA §1.2, §2.1 (above). No technical measure is involved: the archive is a plain zip, served without an account |
 | AMD's HIP runtime | Downloads, checks and unpacks it | none (MIT family) |
 | AMD's GPU driver | Detected; installing it is AMD's own installer's job | user's act |
