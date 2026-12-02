@@ -10,12 +10,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _package_data() -> list[str]:
+def _spec_list(name: str) -> list[str]:
     tree = ast.parse((ROOT / "openbroadcast.spec").read_text(encoding="utf-8"))
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "PACKAGE_DATA" for t in node.targets):
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == name for t in node.targets):
             return ast.literal_eval(node.value)
-    raise AssertionError("openbroadcast.spec has no PACKAGE_DATA list")
+    raise AssertionError(f"openbroadcast.spec has no {name} list")
+
+
+def _package_data() -> list[str]:
+    return _spec_list("PACKAGE_DATA")
 
 
 def test_every_non_python_file_of_the_package_is_bundled():
@@ -26,4 +30,7 @@ def test_every_non_python_file_of_the_package_is_bundled():
     assert data, "git ls-files found no package data"
     missing = [f for f in data if not any(f == p or f.startswith(p.rstrip("/") + "/") for p in listed)]
     assert not missing, f"not bundled by openbroadcast.spec: {missing}"
-    assert all((ROOT / p).exists() for p in listed)
+    optional = _spec_list("OPTIONAL_PACKAGE_DATA")
+    required = [p for p in listed if p not in optional]
+    assert "openbroadcast/setup/nvidia_runtimes.json" in required
+    assert all((ROOT / p).exists() for p in required), [p for p in required if not (ROOT / p).exists()]

@@ -21,13 +21,15 @@ if os.path.isdir("models"):
 # out): images and the bundled echo model, translations, and the SHA-256 of every file of NVIDIA's
 # pinned runtime builds, which the setup and the hardware test check runtimes against
 PACKAGE_DATA = ["openbroadcast/assets", "openbroadcast/locales", "openbroadcast/setup/nvidia_runtimes.json"]
+#: present only where optional models were downloaded, never in a fresh checkout
+OPTIONAL_PACKAGE_DATA = ["openbroadcast/assets"]
 for item in PACKAGE_DATA:
     if os.path.isdir(item):
         datas.append((item, item))
     elif os.path.isfile(item):
         datas.append((item, os.path.dirname(item)))
-    else:
-        raise SystemExit(f"{item} is missing")
+    elif item not in OPTIONAL_PACKAGE_DATA:
+        raise SystemExit(f"{item} is missing: the installed app needs it")
 if os.path.isdir("vcam"):
     datas.append(("vcam", "vcam"))
 if os.path.isdir("skills"):
