@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.3 (experimental, in progress)
+## 1.1.2 (experimental)
 
 ### NVIDIA only mode is strict everywhere
 
@@ -20,8 +20,6 @@
   not running when it was chosen), **NOT RUNNING** (NVIDIA only mode, with the reason) or **OFF**.
 * The Live page and the navigation bar show the NVIDIA engine's state: running (with ZLUDA and the
   GPU), starting, failed (with the reason) or off.
-
-## 1.1.2 (experimental)
 
 ### Fixes
 
