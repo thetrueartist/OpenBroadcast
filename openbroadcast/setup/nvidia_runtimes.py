@@ -7,10 +7,17 @@ default folders), folders set for OpenBroadcast, folders the compatibility test 
 user's Downloads, Desktop and Documents.
 
 Proving: every library and model is compared with the SHA-256 of the file NVIDIA's pinned installer
-installs (nvidia_runtimes.json, made by scripts/nvidia_manifest.py; hashes only). A runtime whose
-main library is not a pinned build is accepted only if Windows confirms NVIDIA's code signature on
-it, and is reported as a version OpenBroadcast has not validated. Anything else is not used.
-Results are remembered per file (size and modification time), so a runtime is hashed once.
+installs (nvidia_runtimes.json, made by scripts/nvidia_manifest.py; hashes only). Only a runtime
+that matches a pinned build file by file is used. Another build is reported (with whether Windows
+confirms NVIDIA's code signature on its main library) and not used: its other libraries cannot be
+checked. Results are remembered per file (size and modification time), so a runtime is hashed once.
+
+Securing: NVIDIA's DLLs are loaded only from folders no other standard user can change
+(openbroadcast.nvidia.trusted_location: Program Files, or this user's OpenBroadcast data folder). A
+verified runtime anywhere else (a folder at the root of a drive, which every user may change by
+default, or the user's Downloads) is copied into the data folder, file by file from the pinned list
+and hashed again as it is copied, and the copy is what OpenBroadcast uses. A file planted or swapped
+in the original folder therefore never reaches the worker.
 
 Installing: NVIDIA's own installer, downloaded from NVIDIA and checked against its pinned SHA-256,
 then started so that NVIDIA's installer shows NVIDIA's licence and installs as it always does.
@@ -34,6 +41,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from ..core.paths import data_dir
+from ..nvidia import trusted_location
 from . import components
 
 Progress = Callable[[str, int, int], None]
@@ -44,9 +52,9 @@ NAMES = {"afx": "Audio Effects", "vfx": "Video Effects", "ar": "AR"}
 NVIDIA_ENV = {"afx": "NVAFX_SDK_DIR", "vfx": "NV_VIDEO_EFFECTS_PATH", "ar": "NV_AR_SDK_PATH"}
 APP_ENV = {"afx": "OPENBROADCAST_NVIDIA_AFX", "vfx": "OPENBROADCAST_NVIDIA_VFX", "ar": "OPENBROADCAST_NVIDIA_AR"}
 #: NVIDIA's default install folder under Program Files (from each installer's own script)
-PROGRAM_FILES = {"afx": r"NVIDIA Corporation\NVIDIA Audio Effects SDK",
-                 "vfx": r"NVIDIA Corporation\NVIDIA Video Effects",
-                 "ar": r"NVIDIA Corporation\NVIDIA AR SDK"}
+PROGRAM_FILES = {"afx": "NVIDIA Corporation/NVIDIA Audio Effects SDK",
+                 "vfx": "NVIDIA Corporation/NVIDIA Video Effects",
+                 "ar": "NVIDIA Corporation/NVIDIA AR SDK"}
 #: registry keys the Video Effects and AR installers write (Install_Dir, and their uninstall entry)
 REGISTRY = {"vfx": (r"Software\NVIDIA Corporation\NVIDIA Video Effects", "NVIDIA Video Effects"),
             "ar": (r"Software\NVIDIA Corporation\NVIDIA AR SDK", "NVIDIA AR SDK")}
@@ -188,7 +196,8 @@ class Verdict:
 
     @property
     def usable(self) -> bool:
-        return self.status in (VERIFIED, SIGNED)
+        """Only a runtime proven file by file against a pinned build."""
+        return self.status == VERIFIED
 
     def to_dict(self) -> dict:
         return asdict(self) | {"usable": self.usable}
@@ -284,12 +293,10 @@ def verify(kind: str, folder: Path | str, progress: Optional[Progress] = None,
         build = next((b for b in manifest()[kind] if b["files"][main][0] == digest), None)
         if build is None:
             signed, how = _nvidia_signed(folder / main)
-            v = Verdict(kind, str(folder), SIGNED if signed else UNKNOWN, version=_file_version(folder / main),
-                        detail=("signed by NVIDIA, but not a version OpenBroadcast has validated" if signed else
-                                f"not a pinned NVIDIA build and not confirmed as NVIDIA's ({how})"))
-            if signed and not (folder / "models").is_dir():
-                v.status, v.detail = INCOMPLETE, "no models folder"
-            return v
+            return Verdict(kind, str(folder), SIGNED if signed else UNKNOWN, version=_file_version(folder / main),
+                           detail=("signed by NVIDIA, but not one of the NVIDIA builds OpenBroadcast checks "
+                                   "file by file" if signed else
+                                   f"not a pinned NVIDIA build and not confirmed as NVIDIA's ({how})"))
         v = Verdict(kind, str(folder), VERIFIED, version=build["version"], build=build["build"])
         for name, (sha, size) in build["files"].items():
             p = folder / name
@@ -323,14 +330,88 @@ def verify(kind: str, folder: Path | str, progress: Optional[Progress] = None,
 
 def best(kind: str, settings: Optional[dict] = None, progress: Optional[Progress] = None,
          cancelled: Callable[[], bool] = lambda: False, search_user_folders: bool = True) -> Optional[Verdict]:
-    """The best runtime found: a verified one, else an NVIDIA-signed one, else the first one found
-    (unusable, so that the setup can say why)."""
+    """The best runtime found: a verified one, else the first one found (not usable, so that the
+    setup can say why), preferring an NVIDIA-signed one for that message."""
     verdicts = [verify(kind, c, progress, cancelled) for c in candidates(kind, settings, search_user_folders)]
     for status in (VERIFIED, SIGNED):
         for v in verdicts:
             if v.status == status:
                 return v
     return verdicts[0] if verdicts else None
+
+
+# -- securing --------------------------------------------------------------------------------------
+
+#: NVIDIA's licence documents, copied with a runtime when present (never loaded or executed)
+LICENCE_FILES = ("ThirdPartyLicenses.txt", "EULA.txt", "NVIDIA Maxine EULA.pdf",
+                 "NVIDIA-Software-License-Agreement-2024.06.05.pdf",
+                 "Product-Specific-Terms-for-AI-Product-2024.06.13.pdf")
+
+
+def private_dir(kind: str) -> Path:
+    return data_dir() / "runtimes" / kind
+
+
+def secure(kind: str, v: Verdict, progress: Optional[Progress] = None,
+           cancelled: Callable[[], bool] = lambda: False) -> Verdict:
+    """A verified runtime in a folder no other standard user can change: `v` itself when it is in
+    one already, otherwise a copy in this user's data folder of exactly the files of NVIDIA's pinned
+    build, each hashed again while it is copied (so nothing changed or added in the original folder
+    after it was checked is ever copied). Returns the verdict for the folder to use."""
+    if not v.usable or trusted_location(v.path):
+        return v
+    build = next(b for b in manifest()[kind] if b["version"] == v.version and b["build"] == v.build)
+    src = Path(v.path)
+    present = {n: (sha, size) for n, (sha, size) in build["files"].items() if (src / n).is_file()}
+    need = sum(size for _, size in present.values())
+    dest = private_dir(kind)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(dest.parent).free < need + (256 << 20):
+        raise IOError(f"copying NVIDIA {NAMES[kind]} into OpenBroadcast's folder needs {need / 1e9:.1f} GB free "
+                      f"on that drive")
+    staging = dest.with_name(dest.name + ".copying")
+    if staging.exists():
+        shutil.rmtree(staging)
+    label = f"copying NVIDIA {NAMES[kind]} to a private folder"
+    done, digests = 0, {}
+    try:
+        for name, (sha, size) in present.items():
+            out = staging / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            h = hashlib.sha256()
+            with open(src / name, "rb") as fin, open(out, "wb") as fout:
+                while chunk := fin.read(1 << 22):
+                    if cancelled():
+                        raise components.Cancelled()
+                    h.update(chunk)
+                    fout.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(label, done, need)
+            if h.hexdigest() != sha or out.stat().st_size != size:
+                raise IOError(f"{name} in {src} changed after it was checked; nothing was copied")
+            digests[name] = sha
+        for name in LICENCE_FILES:
+            if (src / name).is_file() and not (src / name).is_symlink():
+                shutil.copyfile(src / name, staging / name)
+        (staging / ".openbroadcast-source").write_text(
+            json.dumps({"version": v.version, "build": v.build, "copied_from": str(src)}), encoding="utf-8")
+        if dest.exists():
+            shutil.rmtree(dest)
+        os.replace(staging, dest)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    known = _load_cache()                          # the copy is known good: no need to hash it again
+    for name, sha in digests.items():
+        st = _stat_key(dest / name)
+        if st:
+            known[str(dest / name)] = [*st, sha]
+    try:
+        _cache_file().write_text(json.dumps(known), encoding="utf-8")
+    except OSError:
+        pass
+    return verify(kind, dest)
 
 
 # -- installing ------------------------------------------------------------------------------------
@@ -389,6 +470,7 @@ def install(kind: str, gpu_vendor: str, progress: Optional[Progress] = None,
     run_installer(exe)
     v = best(kind, None, progress, cancelled, search_user_folders=False)
     if v is not None and v.usable:
+        v = secure(kind, v, progress, cancelled)
         exe.unlink(missing_ok=True)               # keep it only if the install did not succeed
     return v
 

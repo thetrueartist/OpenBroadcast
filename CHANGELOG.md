@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.1 (experimental)
+
+### Security
+
+* NVIDIA's runtime DLLs are now loaded only from folders no other user of the computer can change:
+  Program Files, or the user's own OpenBroadcast folder. Before, the setup could save a runtime folder
+  it found at the root of a drive (`C:\maxine\...`), which every local user may create and change,
+  so another user of the same PC could have planted a DLL that the NVIDIA worker would then load.
+  A proven runtime found anywhere else is now copied into the user's folder, file by file from
+  NVIDIA's pinned list and hashed again while it is copied, and the copy is used; extra files in the
+  original folder are never copied. A folder already saved elsewhere is not used until the setup has
+  checked and copied it, and the effect says so.
+* A runtime that is not one of the pinned NVIDIA builds is no longer used, even with NVIDIA's
+  signature on its main library: the libraries beside it cannot be checked.
+* Settings › Effects engine no longer sets runtime folders directly; its buttons open the setup,
+  which checks and copies them.
+
 ## 1.1.0 (experimental)
 
 OpenBroadcast now carries and manages the compatibility layer for NVIDIA's runtimes on AMD GPUs,

@@ -226,21 +226,29 @@ class SetupWizard(QDialog):
     def _vendor(self) -> str:
         return self.report.path if self.report.path in ("nvidia", "amd") else ""
 
-    def _verify_all(self) -> None:
+    def _verify_all(self, folders: dict | None = None) -> None:
         """Find and check NVIDIA's runtimes in the background (hashing takes a while the first time;
-        later runs reuse the remembered results)."""
+        later runs reuse the remembered results). A verified runtime in a folder other users could
+        change is copied into this user's data folder, hashed again as it is copied, and the copy
+        is used (nvidia_runtimes.secure). `folders` checks only the given {kind: folder}."""
         if self._busy:
             return
         self._busy = True
         self.status.setText(tr("Checking NVIDIA's runtimes on this computer…"))
         settings = self.engine.state.settings()
+        emit = lambda what, n, t: self.progress.emit(what, n, t)   # noqa: E731
 
         def work():
             out = {}
-            for kind in nvrt.KINDS:
+            for kind in (folders or nvrt.KINDS):
                 try:
-                    out[kind] = nvrt.best(kind, settings, lambda what, n, t: self.progress.emit(what, n, t),
-                                          lambda: self._cancel)
+                    if folders:
+                        v = nvrt.verify(kind, folders[kind], emit, lambda: self._cancel)
+                    else:
+                        v = nvrt.best(kind, settings, emit, lambda: self._cancel)
+                    if v is not None and v.usable:
+                        v = nvrt.secure(kind, v, emit, lambda: self._cancel)
+                    out[kind] = v
                 except Exception as e:  # noqa: BLE001
                     out[kind] = nvrt.Verdict(kind, "", nvrt.UNKNOWN, detail=f"{type(e).__name__}: {e}")
             self.verdicts_ready.emit(out)
@@ -256,11 +264,14 @@ class SetupWizard(QDialog):
         self._refresh_rows()
 
     def _apply_verdicts(self) -> None:
-        """Use every runtime that proved genuine. A folder the user set that did not prove genuine is
-        replaced only by one that did; it is never cleared silently."""
+        """Use every runtime that proved genuine and sits where no other user can change it. A folder
+        the user set that did not prove genuine is replaced only by one that did; it is never
+        cleared silently."""
+        from ..nvidia import trusted_location
         s = {}
         for kind, v in self.verdicts.items():
-            if v is not None and v.usable and self.engine.state.setting(f"nvidia_{kind}_dir") != v.path:
+            if (v is not None and v.usable and trusted_location(v.path)
+                    and self.engine.state.setting(f"nvidia_{kind}_dir") != v.path):
                 s[f"nvidia_{kind}_dir"] = v.path
         if s:
             self.engine.state.update_settings(**s)
@@ -277,9 +288,6 @@ class SetupWizard(QDialog):
             if v.missing_models:
                 line += "\n" + tr("Models missing from it: {names}", names=", ".join(v.missing_models))
             return line
-        if v.status == nvrt.SIGNED:
-            return f"{OK} " + tr("signed by NVIDIA, version {version} not validated with {app}: {path}",
-                                 version=v.version or "?", app=APP_NAME, path=v.path)
         return f"{MISSING} " + tr("not used: {detail} ({path})", detail=v.detail, path=v.path)
 
     def _plan(self) -> list[str]:
@@ -373,14 +381,8 @@ class SetupWizard(QDialog):
         if self._busy:
             return
         d = QFileDialog.getExistingDirectory(self, tr("Choose the folder"))
-        if not d:
-            return
-        v = nvrt.verify(kind, d)
-        if v.usable:
-            self.engine.state.update_settings(**{f"nvidia_{kind}_dir": v.path})
-        self.verdicts[kind] = v
-        self._verified = True
-        self._refresh_rows()
+        if d:
+            self._verify_all({kind: d})
 
     def _choose_nvdisasm(self) -> None:
         f, _ = QFileDialog.getOpenFileName(self, tr("Choose nvdisasm"), "", "nvdisasm (nvdisasm*)")

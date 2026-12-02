@@ -168,7 +168,7 @@ def test_engine_routes_nvidia_effects_through_the_worker(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENBROADCAST_WORKER_FAKE", "1")
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
     monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")   # direct launch: this test is about routing
-    afx_dir = tmp_path / "afx"
+    afx_dir = tmp_path / "home" / "runtimes" / "afx"    # where the app accepts runtimes (trusted_location)
     (afx_dir / "models").mkdir(parents=True)
     st = StateStore(tmp_path / "s.json", autosave=False)
     st.update_settings(inference_mode="nvidia_preferred", nvidia_afx_dir=str(afx_dir))

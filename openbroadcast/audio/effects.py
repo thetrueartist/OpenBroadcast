@@ -248,7 +248,8 @@ def _nvidia_effect(effect_id: str, nvidia_dir: Optional[str]):
             return None, f"{type(e).__name__}: {e}"
     runtime = afx_runtime_dir(nvidia_dir)
     if runtime is None:
-        return None, "NVIDIA's Audio Effects runtime is not set up (run the setup in Settings)"
+        from ..nvidia import runtime_problem
+        return None, runtime_problem(nvidia_dir, "Audio Effects")
     try:
         from ..nvidia.afx import MaxineAudioEffect
         return MaxineAudioEffect(effect_id, runtime), None

@@ -155,20 +155,15 @@ class SettingsPage(QWidget):
         p.row("Run audio models on GPU", self._switch(s.get("audio_on_gpu", False),
                                                       lambda on: engine.state.update_settings(audio_on_gpu=on)),
               "Audio runs in 10 ms steps; the CPU is usually lower latency. Applies after restart.")
-        self.afx_btn = QPushButton(s.get("nvidia_afx_dir") or tr("Choose folder…"))
-        self.afx_btn.clicked.connect(self._choose_afx)
-        p.row("NVIDIA Audio Effects folder", self.afx_btn, "Set by the setup. To use a copy you have, pick the folder "
-                                                         "holding NVAudioEffects.dll and its models folder.")
-        self.vfx_btn = QPushButton(s.get("nvidia_vfx_dir") or tr("Choose folder…"))
-        self.vfx_btn.clicked.connect(self._choose_vfx)
-        p.row("NVIDIA Video Effects folder", self.vfx_btn, "Set by the setup. To use a copy you have, pick the folder "
-                                                         "holding NVVideoEffects.dll, NVCVImage.dll and its models "
-                                                         "folder.")
-        self.ar_btn = QPushButton(s.get("nvidia_ar_dir") or tr("Choose folder…"))
-        self.ar_btn.clicked.connect(self._choose_ar)
-        p.row("NVIDIA AR folder", self.ar_btn, "Set by the setup. Auto frame and eye contact use NVIDIA's face box "
-                                               "detection and gaze redirection from this folder (nvARPose.dll "
-                                               "and its models folder).")
+        # NVIDIA's runtime folders are set only by the setup, which proves every file against
+        # NVIDIA's pinned build and keeps a private copy when the folder is one other users can change
+        for key, title in (("nvidia_afx_dir", "NVIDIA Audio Effects folder"),
+                           ("nvidia_vfx_dir", "NVIDIA Video Effects folder"),
+                           ("nvidia_ar_dir", "NVIDIA AR folder")):
+            b = QPushButton(s.get(key) or tr("Not set up"))
+            b.clicked.connect(self.showSetup.emit)
+            p.row(title, b, "Set by the setup, which checks every file against NVIDIA's own build. Click to open "
+                            "the setup.")
         mb = QPushButton(tr("Manage models…"))
         mb.clicked.connect(self.showModels.emit)
         ready = sum(1 for m in models.status() if m.available)
@@ -340,39 +335,6 @@ class SettingsPage(QWidget):
         if not path.exists():
             path = bundled_dir() / "openbroadcast" / ".." / "skills"
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
-
-    def _choose_afx(self):
-        d = QFileDialog.getExistingDirectory(self, tr("Select the NVIDIA Audio Effects folder"))
-        if d:
-            from ..nvidia import afx_runtime_dir
-            if afx_runtime_dir(d) is None:
-                self.engine.notify(tr("That folder has no models folder; pick the folder that holds "
-                                      "NVAudioEffects.dll and models."), "warning")
-                return
-            self.engine.state.update_settings(nvidia_afx_dir=d)
-            self.afx_btn.setText(d)
-
-    def _choose_vfx(self):
-        d = QFileDialog.getExistingDirectory(self, tr("Select the NVIDIA Video Effects folder"))
-        if d:
-            from ..nvidia import vfx_runtime_dir
-            if vfx_runtime_dir(d) is None:
-                self.engine.notify(tr("That folder has no models folder; pick the folder that holds "
-                                      "NVVideoEffects.dll and models."), "warning")
-                return
-            self.engine.state.update_settings(nvidia_vfx_dir=d)
-            self.vfx_btn.setText(d)
-
-    def _choose_ar(self):
-        d = QFileDialog.getExistingDirectory(self, tr("Select the NVIDIA AR folder"))
-        if d:
-            from ..nvidia import ar_runtime_dir
-            if ar_runtime_dir(d) is None:
-                self.engine.notify(tr("That folder has no models folder; pick the folder that holds "
-                                      "nvARPose.dll and models."), "warning")
-                return
-            self.engine.state.update_settings(nvidia_ar_dir=d)
-            self.ar_btn.setText(d)
 
     def _choose_out(self):
         d = QFileDialog.getExistingDirectory(self, tr("Select output folder"))

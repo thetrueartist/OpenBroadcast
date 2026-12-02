@@ -43,7 +43,10 @@ Nothing is worked around here: NVIDIA's installer runs, checks the GPU and insta
    `C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK`.
 3. Copy that whole folder, including its `models` subfolder (about 1.5 GB), to the AMD PC, for
    example as `C:\maxine\afx-ampere`. The setup looks there, in Downloads, on the Desktop and in
-   Documents (up to four folders deep) without being asked.
+   Documents (up to four folders deep) without being asked. After checking it, the setup copies the
+   checked files into OpenBroadcast's own folder (`%LOCALAPPDATA%\OpenBroadcast\runtimes\afx`, about
+   1.5 GB more) and uses that copy: a folder such as `C:\maxine` can be changed by every user of the
+   computer, so DLLs are never loaded from it. You can delete your copy afterwards.
 4. On the AMD PC, open OpenBroadcast and go to **Settings › Effects engine › Compatibility setup ›
    Run setup…**, then go to the Components page. If the folder is somewhere else, click **Choose…**
    in the NVIDIA Audio Effects row and pick the folder that contains `NVAudioEffects.dll`.
@@ -75,8 +78,16 @@ The NVIDIA Audio Effects row on the Components page says one of:
 | ✔ 1.6.1.2 (Ampere), every file verified | Every library and model is NVIDIA's own, unchanged | nothing |
 | ✔ … Models missing from it: … | The runtime is right but some models are absent; their effects cannot use NVIDIA's engine | copy the whole `models` folder again |
 | ✖ not used: N file(s) differ from NVIDIA's 1.6.1.2 build | A different build (Ada, Turing, Blackwell) or changed files | use the Ampere build |
-| ✔ signed by NVIDIA, version … not validated | A newer NVIDIA release; it may work but has not been tested with OpenBroadcast | prefer 1.6.1.2 Ampere for testing |
+| ✖ not used: signed by NVIDIA, but not one of the NVIDIA builds OpenBroadcast checks file by file | Another NVIDIA release. Only its main library's signature could be checked, not the other libraries beside it, so it is not used | use the 1.6.1.2 Ampere build |
 | ✖ not used: not a pinned NVIDIA build and not confirmed as NVIDIA's | Not NVIDIA's files, or the signature check failed | obtain the files again from NVIDIA |
+
+### Where OpenBroadcast loads NVIDIA's runtimes from
+
+Only from folders no other standard user of the computer can change: Program Files (where NVIDIA's
+installers put the runtimes) and OpenBroadcast's own folder in your profile. A runtime found or
+chosen anywhere else is checked and then copied there; a folder set by an older version that is not
+in one of those places is not used until the setup has checked and copied it, and the effect says
+so.
 
 ## Video Effects and AR by hand
 

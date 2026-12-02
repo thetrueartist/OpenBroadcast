@@ -85,11 +85,13 @@ def test_an_unknown_build_is_not_used_without_nvidias_signature(fake, tmp_path):
     assert v.status == nvrt.UNKNOWN and not v.usable and "not a pinned NVIDIA build" in v.detail
 
 
-def test_an_unknown_build_signed_by_nvidia_is_usable_and_labelled(fake, tmp_path, monkeypatch):
+def test_an_unknown_build_is_not_used_even_with_nvidias_signature(fake, tmp_path, monkeypatch):
+    """Only the main library's signature could be checked; the other libraries in the folder could
+    be anything (a planted cuBLAS, say), so a build that is not pinned is reported and not used."""
     monkeypatch.setattr(nvrt, "_nvidia_signed", lambda p: (True, "signature Valid"))
     rt = _runtime(tmp_path / "rt", {**FILES, "NVVideoEffects.dll": b"a newer build"})
     v = nvrt.verify("vfx", rt)
-    assert v.status == nvrt.SIGNED and v.usable and "not a version OpenBroadcast has validated" in v.detail
+    assert v.status == nvrt.SIGNED and not v.usable and "not one of the NVIDIA builds" in v.detail
 
 
 def test_hashes_are_remembered_until_a_file_changes(fake, tmp_path):
@@ -127,6 +129,68 @@ def test_best_prefers_a_verified_runtime_over_a_modified_one(fake, tmp_path, mon
     v = nvrt.best("vfx", {"nvidia_vfx_dir": str(bad)})
     assert v.status == nvrt.VERIFIED and Path(v.path) == good
     assert nvrt.best("ar", {}) is None
+
+
+def test_protected_locations(fake, tmp_path, monkeypatch):
+    from openbroadcast.core.paths import data_dir
+    from openbroadcast.nvidia import trusted_location
+    monkeypatch.setenv("ProgramW6432", str(tmp_path / "pf"))
+    assert trusted_location(data_dir() / "runtimes" / "afx")
+    assert trusted_location(tmp_path / "pf" / "NVIDIA Corporation" / "NVIDIA AR SDK")
+    assert not trusted_location(tmp_path / "drive" / "maxine" / "afx-ampere")
+    assert not trusted_location(tmp_path / "pf" / "Other Vendor" / "runtime")  # only NVIDIA's own folder
+    assert not trusted_location(tmp_path / "pf-other")                       # a prefix is not a parent
+    assert not trusted_location(data_dir().parent / (data_dir().name + "-evil"))
+
+
+def test_runtimes_outside_protected_folders_are_not_loaded(fake, tmp_path, monkeypatch):
+    """A folder from the settings is used only where no other user can change it; the message says
+    why and how to fix it. A folder named in the environment is used as given."""
+    from openbroadcast.core.paths import data_dir
+    from openbroadcast.nvidia import afx_runtime_dir, runtime_problem
+    outside = tmp_path / "drive" / "maxine" / "afx-ampere"
+    (outside / "models").mkdir(parents=True)
+    inside = data_dir() / "runtimes" / "afx"
+    (inside / "models").mkdir(parents=True)
+    assert afx_runtime_dir(str(outside)) is None
+    assert "can be changed by other users" in runtime_problem(str(outside), "Audio Effects")
+    assert afx_runtime_dir(str(inside)) == inside
+    monkeypatch.setenv("OPENBROADCAST_NVIDIA_AFX", str(outside))
+    assert afx_runtime_dir(None) == outside
+
+
+def test_secure_copies_exactly_the_pinned_files_into_the_private_folder(fake, tmp_path):
+    planted = _runtime(tmp_path / "drive" / "maxine" / "video" / "vfx")
+    (planted / "cublas64_12.dll").write_bytes(b"not in NVIDIA's build")     # an extra library
+    (planted / "ThirdPartyLicenses.txt").write_text("NVIDIA's notices")
+    v = nvrt.secure("vfx", nvrt.verify("vfx", planted))
+    dest = nvrt.private_dir("vfx")
+    assert v.status == nvrt.VERIFIED and Path(v.path) == dest
+    copied = sorted(str(p.relative_to(dest)).replace("\\", "/") for p in dest.rglob("*") if p.is_file())
+    assert copied == sorted([*FILES, "ThirdPartyLicenses.txt", ".openbroadcast-source"])
+    assert not (dest / "cublas64_12.dll").exists()
+
+
+def test_secure_refuses_a_file_changed_after_it_was_checked(fake, tmp_path):
+    planted = _runtime(tmp_path / "drive" / "maxine" / "video" / "vfx")
+    v = nvrt.verify("vfx", planted)
+    p = planted / "NVCVImage.dll"
+    p.write_bytes(b"image librarX")                      # same size, swapped after the check
+    os.utime(p, ns=(p.stat().st_atime_ns, p.stat().st_mtime_ns))
+    with pytest.raises(IOError, match="changed after it was checked"):
+        nvrt.secure("vfx", v)
+    assert not nvrt.private_dir("vfx").exists()
+    assert not nvrt.private_dir("vfx").with_name("vfx.copying").exists()
+
+
+def test_secure_leaves_protected_and_unusable_runtimes_alone(fake, tmp_path, monkeypatch):
+    monkeypatch.setenv("ProgramW6432", str(tmp_path / "pf"))
+    installed = _runtime(tmp_path / "pf" / nvrt.PROGRAM_FILES["vfx"])
+    v = nvrt.verify("vfx", installed)
+    assert nvrt.secure("vfx", v) is v
+    bad = _runtime(tmp_path / "bad", {**FILES, "NVCVImage.dll": b"image librarY"})
+    vb = nvrt.verify("vfx", bad)
+    assert nvrt.secure("vfx", vb) is vb and not nvrt.private_dir("vfx").exists()
 
 
 def test_the_audio_effects_installer_is_not_offered_on_other_gpus(monkeypatch):

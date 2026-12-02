@@ -49,12 +49,23 @@ int NvAFX_Reset(void *h) { ((fx *)h)->runs = 0; return 0; }
 """
 
 
+def _private(prefix: str):
+    """A stand-in runtime folder where the app accepts runtimes: in this user's data folder
+    (openbroadcast.nvidia.trusted_location); any other folder is refused, as other users could plant
+    DLLs there."""
+    import tempfile
+    from pathlib import Path
+    from openbroadcast.core.paths import data_dir
+    (data_dir() / "runtimes").mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=data_dir() / "runtimes"))
+
+
 @pytest.fixture(scope="module")
 def runtime(tmp_path_factory):
     cc = shutil.which("gcc") or shutil.which("cc")
     if cc is None:
         pytest.skip("no C compiler")
-    d = tmp_path_factory.mktemp("afx-runtime")
+    d = _private("afx-runtime")
     (d / "stub.c").write_text(STUB)
     from openbroadcast.nvidia.afx import NvAFX
     # the binding's own file name for this platform (NVAudioEffects.dll on Windows)
@@ -263,7 +274,7 @@ def vfx_runtime(tmp_path_factory):
     cc = shutil.which("gcc") or shutil.which("cc")
     if cc is None:
         pytest.skip("no C compiler")
-    d = tmp_path_factory.mktemp("vfx-runtime")
+    d = _private("vfx-runtime")
     (d / "stub.c").write_text(VFX_STUB)
     from openbroadcast.nvidia.vfx import NvVFX
     for name in NvVFX.LIBS:
@@ -433,7 +444,7 @@ def ar_runtime(tmp_path_factory):
     cc = shutil.which("gcc") or shutil.which("cc")
     if cc is None:
         pytest.skip("no C compiler")
-    d = tmp_path_factory.mktemp("ar-runtime")
+    d = _private("ar-runtime")
     (d / "stub.c").write_text(AR_STUB)
     from openbroadcast.nvidia.ar import NvAR
     for name in NvAR.LIBS:

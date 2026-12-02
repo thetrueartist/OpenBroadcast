@@ -33,9 +33,10 @@ def _spec():
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")
+    rt = tmp_path / "home" / "runtimes"            # where the app accepts runtimes (trusted_location)
     for k in ("afx", "vfx"):
-        (tmp_path / k / "models").mkdir(parents=True)
-    return {"nvidia_afx_dir": str(tmp_path / "afx"), "nvidia_vfx_dir": str(tmp_path / "vfx")}
+        (rt / k / "models").mkdir(parents=True)
+    return {"nvidia_afx_dir": str(rt / "afx"), "nvidia_vfx_dir": str(rt / "vfx")}
 
 
 def test_stand_in_results_are_never_reported_as_hardware(tmp_path, setup):

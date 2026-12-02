@@ -40,21 +40,67 @@ ENV_VFX_DIR = "OPENBROADCAST_NVIDIA_VFX"
 ENV_AR_DIR = "OPENBROADCAST_NVIDIA_AR"
 
 
+def _protected_roots() -> list:
+    """Folders no other standard user of this computer can change: this user's OpenBroadcast data
+    folder (in the user's own profile) and the folder NVIDIA's installers install into under Program
+    Files (administrators only; not all of Program Files, where other software sometimes leaves
+    folders every user can write to)."""
+    from ..core.paths import data_dir
+    roots = [data_dir()]
+    for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(var):
+            roots.append(Path(os.environ[var]) / "NVIDIA Corporation")
+    return roots
+
+
+def trusted_location(path) -> bool:
+    """Whether NVIDIA's DLLs may be loaded from `path`. A folder another user can write to (a new
+    folder at the root of a drive, for example, which every user may change by default) could hold
+    a planted DLL that would then run as this user, so runtimes are loaded only from protected
+    folders; the setup copies a checked runtime into the data folder when it is anywhere else."""
+    try:
+        p = os.path.normcase(str(Path(path).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for root in _protected_roots():
+        try:
+            r = os.path.normcase(str(Path(root).resolve()))
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if p == r or p.startswith(r.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _runtime_dir(setting: Optional[str], env_name: str) -> Optional[Path]:
+    """A configured folder only if it is protected (trusted_location); a folder named in the
+    environment, which only this user's own processes can set, as given."""
+    if setting and (Path(setting) / "models").is_dir() and trusted_location(setting):
+        return Path(setting)
+    env = os.environ.get(env_name)
+    if env and (Path(env) / "models").is_dir():
+        return Path(env)
+    return None
+
+
+def runtime_problem(setting: Optional[str], name: str) -> str:
+    """Why no runtime folder is used, for the effect's message."""
+    if setting and (Path(setting) / "models").is_dir() and not trusted_location(setting):
+        return (f"the NVIDIA {name} folder {setting} can be changed by other users of this computer, so its "
+                f"DLLs are not loaded; run the setup again (Settings › Effects engine › Run setup…) to check "
+                f"it and keep a private copy")
+    return f"NVIDIA's {name} runtime is not set up (Settings › Effects engine › Run setup…)"
+
+
 def afx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
     """The Audio Effects runtime folder: NVAudioEffects.dll with a models/ folder beside it
     (`compat/afx_harness.py prepare` lays NVIDIA's redistributable out this way)."""
-    for cand in (setting, os.environ.get(ENV_DIR)):
-        if cand and (Path(cand) / "models").is_dir():
-            return Path(cand)
-    return None
+    return _runtime_dir(setting, ENV_DIR)
 
 
 def vfx_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
     """The Video Effects runtime folder: NVVideoEffects.dll and NVCVImage.dll with models/."""
-    for cand in (setting, os.environ.get(ENV_VFX_DIR)):
-        if cand and (Path(cand) / "models").is_dir():
-            return Path(cand)
-    return None
+    return _runtime_dir(setting, ENV_VFX_DIR)
 
 
 def load_video_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
@@ -69,7 +115,7 @@ def load_video_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
             return None, str(e)
     runtime = vfx_runtime_dir(setting_dir)
     if runtime is None:
-        why = "no NVIDIA Video Effects folder is set (Settings > AI processing)"
+        why = runtime_problem(setting_dir, "Video Effects")
         logging.getLogger("openbroadcast.nvidia").warning("NVIDIA video engine: %s", why)
         return None, why
     try:
@@ -87,10 +133,7 @@ def video_engine(setting_engine: str, setting_dir: Optional[str]):
 
 def ar_runtime_dir(setting: Optional[str] = None) -> Optional[Path]:
     """The AR runtime folder: nvARPose.dll and NVCVImage.dll with models/."""
-    for cand in (setting, os.environ.get(ENV_AR_DIR)):
-        if cand and (Path(cand) / "models").is_dir():
-            return Path(cand)
-    return None
+    return _runtime_dir(setting, ENV_AR_DIR)
 
 
 def load_ar_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
@@ -104,7 +147,7 @@ def load_ar_engine(setting_engine: str, setting_dir: Optional[str]) -> tuple:
             return None, str(e)
     runtime = ar_runtime_dir(setting_dir)
     if runtime is None:
-        return None, "no NVIDIA AR folder is set (Settings > AI processing)"
+        return None, runtime_problem(setting_dir, "AR")
     try:
         from .ar import MaxineAR
         return MaxineAR(runtime), None
