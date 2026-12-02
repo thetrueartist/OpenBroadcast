@@ -1,23 +1,33 @@
 <p align="center"><img src="installer/logo.png" width="96" alt=""></p>
 
 <h1 align="center">OpenBroadcast</h1>
-<p align="center"><b>NVIDIA Broadcast-style AI effects for AMD Radeon and other GPUs</b><br>
-Noise removal · Room echo removal · Studio voice · Virtual backgrounds · Eye contact · Auto frame ·
-Virtual key light · Vignette · Video denoise · Super resolution · Frame generation · Files · AI agent (MCP) control</p>
+<p align="center"><b>NVIDIA Broadcast's original effects on AMD Radeon GPUs, in one desktop app</b><br>
+Noise and echo removal · Virtual backgrounds · Eye contact · Auto frame · Video denoise · Super
+resolution · Studio voice · Virtual key light · Frame generation · Files · AI agent (MCP) control</p>
 
 ---
 
-This repository holds three things, which are easy to confuse:
+OpenBroadcast's purpose is to run **NVIDIA's own** Audio Effects, Video Effects and AR models (the
+ones NVIDIA Broadcast uses) on AMD hardware, through one installable application, wherever that is
+technically and legally permissible. Open models are the alternative and the fallback; they are not
+counted as NVIDIA's.
 
-| | what it is | status |
-|---|---|---|
-| **OpenBroadcast**, the app | A reimplementation of the NVIDIA Broadcast 2.3 feature set with **open models** on ONNX Runtime (DirectML on Windows, so any DirectX 12 GPU; ROCm on Linux; CPU everywhere) | works today; this is what the installer gives you |
-| **NVIDIA engine** (`openbroadcast/nvidia`), optional | Bindings that let the app run **NVIDIA's own** Audio Effects, Video Effects and AR runtimes and models instead, from folders you supply. On an AMD GPU this needs ZLUDA (a CUDA implementation for AMD) with this project's patches | experimental: built and tested offline, **never yet run on an AMD GPU** |
-| **SASS translator** (NvidiaTranslator, pinned in `vendor/nvidiatranslator`) | A general-purpose translator from NVIDIA GPU machine code (Ampere SASS) to PTX, which ZLUDA calls at load time for NVIDIA's kernels that ship without PTX. Also prepared as a standalone research project | validated differentially offline; not run on any GPU |
+> **Status: experimental.** The whole NVIDIA path has been built and tested offline (compilation,
+> stand-ins, interpreters) but **has not yet run on an AMD GPU**. The in-app hardware test is how it
+> gets validated. Until then nothing here claims that NVIDIA's models produce correct results on AMD.
 
-Nothing NVIDIA ships is in this repository or the installer. Effect IDs, parameters, conflict
-rules, the Files page and the MCP agent API follow Broadcast 2.3, so automations written for
-NVIDIA's gateway also work here.
+> **Licensing.** NVIDIA licenses its runtimes for systems with NVIDIA GPUs only and does not allow
+> them to be redistributed; translating NVIDIA's GPU code for another platform is also restricted by
+> NVIDIA's licences. OpenBroadcast therefore ships none of NVIDIA's files and does not download them
+> for an AMD GPU. Whether you may run them on yours depends on your licence and local law. Details:
+> [docs/licensing.md](docs/licensing.md). On an NVIDIA GPU none of this applies.
+
+| | what it is |
+|---|---|
+| **The app** | Effects, Live/Files/Settings pages, virtual camera, microphone and speakers, MCP gateway. Runs each effect on NVIDIA's model or an open model, as you choose, and every effect says which ran it |
+| **Compatibility layer** (bundled) | Patched [ZLUDA](https://github.com/vosen/ZLUDA) (CUDA on AMD GPUs) and the SASS translator executable, which ZLUDA calls for NVIDIA GPU code that ships without PTX |
+| **NVIDIA worker** | A separate process that hosts NVIDIA's runtimes (under ZLUDA on AMD), so a crash or hang there never takes the app down |
+| **SASS translator** | NvidiaTranslator, a separate general-purpose GPU binary translator (private repository), pinned in `vendor/nvidiatranslator` after passing its validation gates ([docs/translator.md](docs/translator.md)) |
 
 <p align="center"><img src="docs/screenshots/live-camera.png" width="900"
 alt="Live page with background blur on the camera; the effect card names the engine that ran it"></p>
@@ -26,142 +36,89 @@ alt="Live page with background blur on the camera; the effect card names the eng
 
 ```mermaid
 flowchart LR
-    subgraph app["OpenBroadcast (this repository)"]
-        UI["Qt UI, tray, hotkeys<br/>MCP gateway, Files queue"] --> CORE["engine: effect state,<br/>audio routes, video pipeline"]
+    subgraph app["OpenBroadcast (installed)"]
+        UI["Qt UI, setup, hardware test<br/>MCP gateway, Files queue"] --> CORE["engine: modes, effect state,<br/>audio routes, video pipeline"]
         CORE --> OPEN["open models<br/>ONNX Runtime (DirectML / ROCm / CPU)"]
-        CORE -. "Settings › AI processing:<br/>NVIDIA Maxine (original models)" .-> NV["openbroadcast/nvidia<br/>ctypes bindings to the public C APIs"]
+        CORE -- "shared memory + local pipe" --> W["NVIDIA worker process"]
     end
-    NV --> RT["NVIDIA's runtimes and models<br/>(downloaded by you, outside the repo)"]
-    RT --> CUDA{"GPU"}
-    CUDA -- "NVIDIA GPU" --> DRV["NVIDIA driver"]
-    CUDA -- "AMD GPU" --> ZL["ZLUDA + compat/zluda-patches"]
-    ZL -- "modules without PTX" --> SL["SASS translator<br/>NvidiaTranslator (pinned)"]
+    W --> RT["NVIDIA's runtimes and models<br/>(not shipped; see Licensing)"]
+    RT --> GPU{"GPU"}
+    GPU -- "NVIDIA GPU" --> DRV["NVIDIA driver"]
+    GPU -- "AMD GPU" --> ZL["bundled ZLUDA<br/>(patched)"]
+    ZL -- "modules without PTX" --> SL["bundled translator<br/>(cached translations)"]
     SL -- "PTX" --> ZL
-    ZL --> HIP["AMD HIP runtime → Radeon"]
+    ZL --> HIP["AMD HIP runtime<br/>(downloaded by setup) → Radeon"]
     CORE --> OUT["virtual microphone, speaker<br/>and camera"]
 ```
 
-Every effect card on the Live page says which engine processed its output: *Engine: NVIDIA Maxine,
-original model (…)*, *Engine: OpenBroadcast (…)*, or, when NVIDIA's engine was chosen but cannot
-run that effect, OpenBroadcast's engine with the reason in the warning colour. An open model's
-output is never labelled NVIDIA's. The same information is in the status API (`engines`).
-
-<p align="center"><img src="docs/screenshots/engine-fallback.png" width="600"
-alt="Noise removal card: NVIDIA's engine was chosen but no runtime folder is set, so OpenBroadcast's DeepFilterNet3 runs and the card says why"></p>
+* **Modes** (setup and Settings › Effects engine): *NVIDIA preferred* runs NVIDIA's model for every
+  effect NVIDIA provides and open models for the rest, saying so per effect; *NVIDIA only* never runs
+  an open model and shows any failure with its reason; *Open models only*. The app never changes the
+  mode by itself.
+* **Worker transport**: JSON control over an authenticated local pipe; audio blocks and video frames
+  through shared memory (about 0.12 ms per 10 ms audio block, 2.8 ms per 1080p frame, measured on
+  Linux with a stand-in). Consecutive NVIDIA video effects run as one GPU pass: one upload, one
+  download and one worker call per frame.
+* **Translator cache**: translated modules are kept per user, keyed by the module, the translator's
+  version and source, nvdisasm's hash and the target, and checksummed on every read.
+* Every effect card says which engine processed it: *NVIDIA Maxine, original model (...)*,
+  *OpenBroadcast (...)* with the reason NVIDIA's did not run, or, in NVIDIA only mode, *Not running*
+  with the reason. An open model's output is never labelled NVIDIA's.
 
 ## Feature parity
 
-| Broadcast feature | OpenBroadcast (open models) | NVIDIA's original model | in the app's NVIDIA engine | offline evidence for the NVIDIA path | on AMD hardware |
-|---|---|---|---|---|---|
-| Microphone noise removal | DeepFilterNet3 | AFX `denoiser_48k` | yes | mock run processes a whole file; 50/50 modules and 37/37 translated kernels compile for gfx1201 | not tested |
-| Speaker noise removal | DeepFilterNet3 | AFX `denoiser_48k` | yes | as above | not tested |
-| Room echo removal | WPE + late-reverb suppression (DSP) | AFX `dereverb_48k` | yes | 48/48 modules, 38/38 kernels | not tested |
-| Noise and echo removal together | both of the above | AFX `dereverb_denoiser_48k` | no (the app runs the two separately) | 44/44, 31/31, in the hardware test only | not tested |
-| Studio voice | DeepFilterNet3 + DSP + voicing | none public | - | - | - |
-| Background blur | RVM / MODNet matte + blur | VFX GreenScreen + BackgroundBlur | yes | runs under the mock driver; every module compiles | not tested |
-| Background removal / replacement | RVM / MODNet matte + compositing | GreenScreen + NvCVImage compositing | yes | runs; compositing checked against a CPU reference | not tested |
-| Auto frame | YuNet face detection + framing | AR FaceBoxDetection (framing stays OpenBroadcast's) | yes | 25/25 modules, 2/2 kernels | not tested |
-| Eye contact | MediaPipe mesh, iris re-rendering | AR GazeRedirection | yes | 110/110 modules, 43/43 kernels | not tested |
-| Video noise removal | temporal + spatial filter | VFX Denoising | yes | runs; every module compiles | not tested |
-| Video super resolution | Real-ESRGAN x4v3 + Lanczos/CAS | VFX SuperRes / Upscale | no (hardware test only) | runs; every module compiles | not tested |
-| Virtual key light | face-aware relighting | none public | - | - | - |
-| Vignette | shader with face tracking | part of the Broadcast app, not a public runtime | - | - | - |
-| Frame generation | DIS optical flow | NGX, not public | - | - | - |
+| Broadcast feature | NVIDIA's original model | in the app | open model (alternative) | on AMD hardware |
+|---|---|---|---|---|
+| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | not yet tested |
+| Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | not yet tested |
+| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | not yet tested |
+| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | not yet tested |
+| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | not yet tested |
+| Video noise removal | VFX Denoising | yes | temporal + spatial filter | not yet tested |
+| Video super resolution | VFX SuperRes (x1.33-x4) | yes | Real-ESRGAN + Lanczos/CAS | not yet tested |
+| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | not yet tested |
+| Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | not yet tested |
+| Studio voice | no public model | open model only | DeepFilterNet3 + DSP | - |
+| Virtual key light, vignette, frame generation | no public runtime | open model only | yes | - |
 
-"Offline evidence" is from NVIDIA's public runtimes running under this project's mock CUDA driver
-(no GPU) and ZLUDA's offline compiler. It shows the code paths load and compile, not that they
-compute the right results on AMD. Details and every number's source:
-[docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md). The open-model features compared
-with Broadcast 2.3: [docs/FEATURE_PARITY.md](docs/FEATURE_PARITY.md). No claim of 1:1 parity is made
-for any feature until the hardware test has been run.
+The offline evidence (NVIDIA's runtimes under a mock CUDA driver, every GPU module compiled for
+gfx1201) is in [docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md). It shows the code paths
+load and compile, not that they compute the right results on AMD.
 
-## Install the app (Windows)
+## Install and set up (Windows)
 
-1. Download `OpenBroadcast-Setup-<version>.exe` (or the portable zip) from
-   [Releases](https://github.com/thetrueartist/OpenBroadcast/releases). The models are bundled.
-   Installing for yourself needs no administrator rights. The **Camera (OpenBroadcast)** virtual camera
-   comes only with an install for all users (in Program Files), because Windows loads it into every
-   program that uses a camera; it is offered by the installer and can be added later from
-   Settings › Virtual devices.
-2. Virtual microphone: install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free).
-   OpenBroadcast sends your processed mic into `CABLE Input`; in Discord, Zoom, Teams or OBS choose
-   `CABLE Output` as the microphone.
-3. Speaker effects (optional): install a second cable (VB-Audio Cable A+B, Hi-Fi Cable or
-   VoiceMeeter) and set your chat app's output to it. OpenBroadcast cleans it up and plays it on
-   your headset.
-4. Settings › AI processing: pick the discrete Radeon as the GPU if you also have integrated
-   graphics.
+1. Install `OpenBroadcast-Setup-<version>.exe` from
+   [Releases](https://github.com/thetrueartist/OpenBroadcast/releases). No developer tools, Python,
+   Git or terminal are needed. Installing for yourself needs no administrator rights; the
+   **Camera (OpenBroadcast)** virtual camera comes with an install for all users.
+2. Start OpenBroadcast. The setup opens once:
+   * **This computer**: your GPU and driver, and what is already installed.
+   * **Engine mode**: NVIDIA preferred (recommended), NVIDIA only, or open models.
+   * **Components**: on an AMD GPU, AMD's HIP runtime (a 3.2 GB download from AMD, checked by
+     SHA-256 and unpacked for you). NVIDIA's runtimes and nvdisasm are found where NVIDIA's own
+     installers put them, or you choose their folders; see the licensing note above.
+   * **Check**: starts the NVIDIA worker and loads NVIDIA's models. The first start on an AMD GPU
+     translates and compiles NVIDIA's GPU code (minutes); later starts use the cache.
+3. Turn on an effect on the Live page; its card says which engine runs it.
+4. Virtual microphone: install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and choose
+   `CABLE Output` as the microphone in your chat app.
 
-## Test NVIDIA's original models on an AMD GPU (experimental)
+## Hardware test (in the app)
 
-NVIDIA's runtimes are NVIDIA's software under NVIDIA's licence, which limits their use to NVIDIA
-GPUs; running them on another GPU is your decision. The hardware test downloads them from NVIDIA's
-public pages into a folder outside this repository and sends nothing anywhere.
+Settings › Effects engine › **Test on this GPU** runs, in stages that resume if interrupted:
 
-You need, on Windows with the AMD driver installed:
+1. the GPU and the CUDA driver as NVIDIA's runtimes see it (through ZLUDA on AMD);
+2. the translator's 94 test kernels, translated and run on the GPU against expected outputs;
+3. each installed NVIDIA model through the worker: audio scored against a clean reference (SI-SDR),
+   video and AR checked for well-formed output, with per-call latency;
+4. the app's own pipelines in NVIDIA only mode: the combined noise+echo model in real time, and video
+   denoise + background blur as one GPU pass, with the engine each effect reports;
 
-* Python 3.12 (3.11 to 3.14 work), Git and 7-Zip:
+with GPU load and memory sampled throughout. It writes `report.md`; **Export for sharing** makes a
+zip without pictures, audio or binaries and with your home folder, user and computer names removed.
 
-  ```bash
-  winget install -e --id Python.Python.3.12
-  ```
-
-  ```bash
-  winget install -e --id Git.Git
-  ```
-
-  ```bash
-  winget install -e --id 7zip.7zip
-  ```
-
-* a HIP SDK that supports your GPU, with `HIP_PATH` set to it (ZLUDA loads HIP at run time; for
-  RX 9000 / gfx1201, ZLUDA's documentation recommends a recent `therock-dist-windows-gfx120X` build).
-
-Then, in a new terminal:
-
-```bash
-git clone https://github.com/thetrueartist/OpenBroadcast
-```
-
-```bash
-cd OpenBroadcast
-```
-
-```bash
-powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows.ps1 -Photo C:\path\to\a\photo-of-you.jpg
-```
-
-The last command checks the prerequisites (and says how to fix any that are missing), installs the
-Python packages into a `.venv` folder inside the clone (nothing system-wide, no administrator
-rights), and runs the whole hardware test, `compat\amd_validation.py --dir C:\maxine`. It takes the patched ZLUDA built by CI from this
-project's newest release (checked by SHA-256 and against your checkout's patch hashes), or builds it
-if there is none (then Rust, CMake, Git LFS and the Visual Studio C++ tools are needed). It then
-tests, separately:
-
-1. **the translator alone**: 90 kernels written for this project and 4 rewritten variants, on the
-   GPU, against expected outputs;
-2. **NVIDIA's runtimes**: the audio effects on public test clips (quality against a clean
-   reference, real-time margin), and every Video Effects and AR configuration on your photo;
-3. **the app driving them**: OpenBroadcast's bindings on the same inputs, compared with NVIDIA's
-   own harness output, and the effects stacked as Broadcast stacks them.
-
-GPU memory and engine load are sampled during each part. It writes `C:\maxine\report.md` and
-`C:\maxine\amd_validation.zip` to send back: reports, logs and the processed public audio clips, with
-your user name and home folder redacted, and no binaries, models or images. It is resumable: run the
-same command again and finished parts are skipped; `-Rerun a`, `-Rerun b` or `-Rerun c` repeats a
-part, and adding `--video-only <name>` repeats single video configurations. `-Simulate` rehearses it
-without a GPU (CI does this on a fresh Windows machine for every commit). More options and what to
-do if it fails:
-[docs/translator.md](docs/translator.md).
-
-To use the app on NVIDIA's models afterwards:
-
-```bash
-.venv\Scripts\python compat\run_app_with_zluda.py --dir C:\maxine
-```
-
-and choose *NVIDIA Maxine (original models)* as the audio and video engine in Settings › AI
-processing. The effect cards then show which engine runs each effect.
+The developer version of the hardware test (from a checkout, with NVIDIA's reference harnesses) is
+described in [docs/compat-research.md](docs/compat-research.md) section 7.
 
 ## Run from source
 
@@ -197,7 +154,7 @@ Models download on first use and are checked against SHA-256 hashes; `python -m 
 
 | Microphone | Files | Settings |
 |---|---|---|
-| <img src="docs/screenshots/live-microphone.png" alt="Microphone tab with noise removal on, live level meters and the engine line"> | <img src="docs/screenshots/files.png" alt="Files page with two jobs in the queue"> | <img src="docs/screenshots/settings.png" alt="Settings: general and AI processing, with the audio and video engine choices"> |
+| <img src="docs/screenshots/live-microphone.png" alt="Microphone tab with noise removal on, live level meters and the engine line"> | <img src="docs/screenshots/files.png" alt="Files page with two jobs in the queue"> | <img src="docs/screenshots/settings.png" alt="Settings: general and AI processing"> |
 
 Taken from the real app on Linux with CPU inference by `scripts/screenshots.py`. The camera is a
 test video made from NASA's public-domain astronaut portrait (scikit-image sample data) and the
@@ -226,7 +183,8 @@ microphone hears a VCTK speech sample; both go through the normal pipeline.
 
 `OPENBROADCAST_EP=dml|migraphx|rocm|cpu` forces the execution provider, `OPENBROADCAST_GPU=<n>`
 picks the adapter, `OPENBROADCAST_FAKE_CAMERA=<video file>` adds a looping test video as a camera,
-and `OPENBROADCAST_NVIDIA_AFX|VFX|AR=<folder>` point the NVIDIA engine at runtime folders.
+and `OPENBROADCAST_NVIDIA_AFX|VFX|AR=<folder>` point the NVIDIA engine at runtime folders (the
+setup normally sets these).
 
 ## AI agent control (MCP)
 
@@ -269,8 +227,8 @@ considerations: [docs/compat-research.md](docs/compat-research.md).
   results to NVIDIA's own PTX for the same source when both run in the project's PTX interpreter
   (and match NumPy models); about 23,000 fuzzed kernels; 87 Ampere opcodes validated, the rest listed
   with reasons ([translator](docs/translator.md)); every kernel the corpus exports compiles to
-  gfx1201 code objects. Untranslatable instructions are refused by name, never guessed. It is being
-  prepared as a standalone project ([plan](docs/translator-extraction.md)).
+  gfx1201 code objects. Untranslatable instructions are refused by name, never guessed. It is a
+  standalone project now, consumed here at a pinned, gate-checked revision.
 * **Mock CUDA driver** (`compat/mockcuda`): runs NVIDIA's runtimes without a GPU, under Wine, to
   observe what they load and call; the source of the module and kernel counts above.
 
@@ -282,8 +240,10 @@ considerations: [docs/compat-research.md](docs/compat-research.md).
   numerical equivalence with NVIDIA's own output needs a reference run on an NVIDIA GPU
   (`compat\video_matrix.py --native`, then `--video-reference` in the hardware test).
 * Studio Voice, virtual key light, vignette and frame generation have no public NVIDIA runtime and
-  always use OpenBroadcast's models. Video super resolution's NVIDIA model is not connected to the
-  app yet. Files are always processed with OpenBroadcast's models.
+  always use OpenBroadcast's models (in NVIDIA only mode they do not run). Files are always processed
+  with OpenBroadcast's models, and the Files page says so.
+* The translator needs NVIDIA's nvdisasm, which may not be redistributed; without it, NVIDIA modules
+  that carry only machine code cannot be translated.
 * The original Broadcast application itself cannot run on AMD (its installer requires an NVIDIA GPU,
   and its models arrive through the NVIDIA driver's NGX service); this project does not try.
 
@@ -295,14 +255,15 @@ python -m pytest -q
 
 | workflow | what it does |
 |---|---|
-| CI | test suite on Ubuntu and Windows |
-| Build Windows | PyInstaller app, Inno Setup installer and portable zip, smoke test; built for each release by the Release workflow |
+| CI | test suite on Ubuntu and Windows, and the pinned translator's own tests |
+| Build Windows | builds the patched ZLUDA (cached) and the translator executable from the pinned revision (checked against its source), then the PyInstaller app with both bundled, the Inno Setup installer and portable zip; the smoke test checks the bundle and runs the translator; built for each release by the Release workflow |
 | ZLUDA for Windows (patched) | ZLUDA with `compat/zluda-patches` on windows-2022; built for each release by the Release workflow |
 | Maxine harness | the hardware test's C harnesses, cross-compiled with MinGW-w64; built for each release by the Release workflow |
 | Release | runs the three builds above and publishes a release with all their files and `SHA256SUMS` |
 
 Dependencies of the Windows build are locked with wheel hashes in `locks/` (regenerate with
-`python scripts/lock_requirements.py`), and every other download is pinned; see
+`python scripts/lock_requirements.py`), and every other download is pinned; the translator is
+re-pinned only with `scripts/vendor_translator.py` and a passing gate run; see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 A release is made by running the **Release** workflow (Actions › Release › Run workflow) with the
