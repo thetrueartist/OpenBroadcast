@@ -96,3 +96,12 @@ def test_closing_the_setup_changes_nothing(app, engine):
     w._go(1)
     w.reject()
     assert engine.state.settings() == before
+
+
+def test_validation_dialog_builds(app, engine, tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path))
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.validation_dialog import ValidationDialog
+    d = ValidationDialog(engine, theme.palette("dark"))
+    assert d.start.isEnabled() and not d.report.isEnabled()
+    d.reject()

@@ -107,6 +107,7 @@ class MainWindow(QMainWindow):
         self.settings.showWalkthrough.connect(lambda: WalkthroughDialog(engine, self.c, self).exec())
         self.settings.showModels.connect(lambda: ModelsDialog(self.c, self).exec())
         self.settings.showSetup.connect(self._open_setup)
+        self.settings.showValidation.connect(self._open_validation)
         self.bridge.event.connect(self._on_event)
 
         self._setup_tray()
@@ -120,6 +121,10 @@ class MainWindow(QMainWindow):
         if not start_minimized:
             self.show()
             QTimer.singleShot(400, self._first_run)
+
+    def _open_validation(self) -> None:
+        from .validation_dialog import ValidationDialog
+        ValidationDialog(self.engine, self.c, self).exec()
 
     def _open_setup(self) -> None:
         from .setup_wizard import SetupWizard

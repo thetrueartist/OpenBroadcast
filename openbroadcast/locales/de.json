@@ -374,5 +374,16 @@
  "not installed yet": "noch nicht installiert",
  "nvdisasm (from a CUDA Toolkit on this computer): {where}": "nvdisasm (aus einem CUDA Toolkit auf diesem Computer): {where}",
  "{app} brings NVIDIA Broadcast's effects to your camera, microphone and speakers: noise and echo removal, virtual backgrounds, eye contact, auto frame and more. It runs NVIDIA's own effect models (on AMD Radeon GPUs through its built-in compatibility layer, experimental), or open models, as chosen in the setup. Each effect shows which engine runs it.": "{app} bringt die Effekte von NVIDIA Broadcast zu Kamera, Mikrofon und Lautsprechern: Rausch- und Echoentfernung, virtuelle Hintergründe, Blickkontakt, automatischer Bildausschnitt und mehr. Es führt NVIDIAs eigene Effektmodelle aus (auf AMD-Radeon-GPUs über die eingebaute Kompatibilitätsschicht, experimentell) oder offene Modelle, wie in der Einrichtung gewählt. Jeder Effekt zeigt, welche Engine ihn ausführt.",
- "{app} runs NVIDIA's own Broadcast effect models. On an AMD GPU it does that through its built-in compatibility layer, which is experimental until it has been validated on AMD hardware. Open models are the alternative.": "{app} führt NVIDIAs eigene Broadcast-Effektmodelle aus. Auf einer AMD-GPU geschieht das über die eingebaute Kompatibilitätsschicht, die experimentell ist, bis sie auf AMD-Hardware validiert wurde. Offene Modelle sind die Alternative."
+ "{app} runs NVIDIA's own Broadcast effect models. On an AMD GPU it does that through its built-in compatibility layer, which is experimental until it has been validated on AMD hardware. Open models are the alternative.": "{app} führt NVIDIAs eigene Broadcast-Effektmodelle aus. Auf einer AMD-GPU geschieht das über die eingebaute Kompatibilitätsschicht, die experimentell ist, bis sie auf AMD-Hardware validiert wurde. Offene Modelle sind die Alternative.",
+ "Continue": "Fortsetzen",
+ "ERROR": "FEHLER",
+ "Export for sharing": "Zum Teilen exportieren",
+ "Exported (home folder, user and computer names removed): {path}": "Exportiert (Benutzerordner, Benutzer- und Computername entfernt): {path}",
+ "Report: {path}": "Bericht: {path}",
+ "Run everything again": "Alles erneut ausführen",
+ "Runs NVIDIA's engine on this GPU: the GPU and CUDA driver as NVIDIA's runtimes see them, the translator's test kernels, each installed NVIDIA model, and the app's own audio and video pipelines in NVIDIA only mode. It measures latency, GPU load and memory, and writes a report. Close other GPU-heavy programs first. An interrupted run continues where it stopped.": "Führt NVIDIAs Engine auf dieser GPU aus: GPU und CUDA-Treiber, wie NVIDIAs Laufzeiten sie sehen, die Testkernel des Übersetzers, jedes installierte NVIDIA-Modell und die Audio- und Videoverarbeitung der App im Modus „Nur NVIDIA“. Misst Latenz, GPU-Last und Speicher und schreibt einen Bericht. Schließe vorher andere GPU-lastige Programme. Ein unterbrochener Lauf setzt dort fort, wo er aufgehört hat.",
+ "Start": "Starten",
+ "not hardware evidence (test stand-in)": "kein Hardwarenachweis (Test-Platzhalter)",
+ "not run": "nicht ausgeführt",
+ "passed": "bestanden"
 }

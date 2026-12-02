@@ -330,40 +330,11 @@ def write_report(root: Path, record: dict) -> Path:
     return path
 
 
-def _short_path(path: str) -> str:
-    """Windows' 8.3 short form of a path (C:\\Users\\JOHNSM~1), which tools sometimes log."""
-    if os.name != "nt":
-        return ""
-    try:
-        import ctypes
-        buf = ctypes.create_unicode_buffer(32768)
-        n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
-        return buf.value if 0 < n < len(buf) else ""
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def _private_patterns(extra_paths: tuple = ()) -> list:
-    """Patterns that identify the user or machine, replaced in the archive: the home folder and any
-    extra paths (the --input photo), in their long and 8.3 short forms however their separators are
-    written, anywhere; and the user, computer and domain names as whole words only, so ordinary words
-    that happen to contain them are left alone."""
-    import re
-    pats = []
-    paths = [str(Path.home())] + [str(p) for p in extra_paths if p]
-    for path in list(paths):
-        short = _short_path(path)
-        if short and short.lower() != path.lower():
-            paths.append(short)
-    for path in paths:
-        if len(path) > 3:
-            for form in {path, path.replace("\\", "/"), path.replace("\\", "\\\\")}:
-                pats.append(re.compile(re.escape(form), re.I))
-    for var in ("USERNAME", "USER", "COMPUTERNAME", "USERDOMAIN"):
-        v = os.environ.get(var, "")
-        if len(v) >= 3:
-            pats.append(re.compile(r"(?<![\w-])" + re.escape(v) + r"(?![\w-])", re.I))
-    return pats
+    """See openbroadcast/validation/privacy.py, shared with the installed app's hardware test."""
+    sys.path.insert(0, str(HERE.parent))
+    from openbroadcast.validation.privacy import private_patterns
+    return private_patterns(extra_paths)
 
 
 def write_archive(root: Path, extra_private: tuple = ()) -> Path:

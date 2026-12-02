@@ -1,0 +1,468 @@
+"""The hardware test the installed application runs on the user's GPU.
+
+Stages, each recorded in <run>/state.json as soon as it finishes, so a run that is interrupted
+(or crashes the GPU driver) resumes after the last finished stage:
+
+  environment   this computer, GPU and driver, the bundled ZLUDA and translator, the runtimes
+  gpu           the NVIDIA worker starts (under ZLUDA on AMD) and the CUDA driver it sees answers
+  translator    the translator's kernel corpus, translated and run on the GPU, against expected outputs
+  inference     each of NVIDIA's models that is installed, through the worker: audio scored against a
+                clean reference, video and AR checked for well-formed output; latency of each call
+  combined      NVIDIA only mode through the app's own pipelines: the combined noise+echo model and a
+                chained video effect pair, with the engine each effect reports
+  report        report.md and results.json, and an export with personal details removed
+
+GPU utilisation and VRAM are sampled during the GPU stages (Windows performance counters). Nothing
+here is simulated: a stage that cannot run says why and is not counted as passed. The test stand-ins
+the unit tests use (OPENBROADCAST_WORKER_FAKE, the translator's --simulate) mark every result they
+touch as not hardware evidence.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+
+from ..branding import APP_NAME, APP_VERSION
+from ..core.paths import data_dir, logs_dir
+
+STAGES = ("environment", "gpu", "translator", "inference", "combined", "report")
+Log = Callable[[str], None]
+
+
+def runs_dir() -> Path:
+    return data_dir() / "hardware-test"
+
+
+def _pct(xs: list[float], q: float) -> float:
+    return float(np.percentile(np.asarray(xs), q)) if xs else 0.0
+
+
+def _timings(ms: list[float]) -> dict:
+    return {"calls": len(ms), "p50_ms": round(_pct(ms, 50), 3), "p99_ms": round(_pct(ms, 99), 3),
+            "max_ms": round(max(ms), 3) if ms else 0.0}
+
+
+class Run:
+    def __init__(self, root: Path, settings: dict, log: Log = print, launch=None, translator_cmd=None):
+        """`launch` (a worker LaunchSpec factory) and `translator_cmd` (the translator's command
+        prefix) default to the installed application's; tests replace them."""
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.settings = settings
+        self.log = log
+        self._launch = launch
+        self._translator_cmd = translator_cmd
+        self.state_path = self.root / "state.json"
+        self.state = self._load()
+        self.client = None
+
+    # -- state -------------------------------------------------------------------------------------
+    def _load(self) -> dict:
+        try:
+            st = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(st, dict) and isinstance(st.get("stages"), dict):
+                return st
+        except (OSError, ValueError):
+            pass
+        return {"app": f"{APP_NAME} {APP_VERSION}", "started": dt.datetime.now().isoformat(timespec="seconds"),
+                "stages": {}}
+
+    def _save(self) -> None:
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, indent=1, default=str), encoding="utf-8")
+        os.replace(tmp, self.state_path)
+
+    def done(self, stage: str) -> bool:
+        return stage in self.state["stages"]
+
+    def rerun(self, stage: str) -> None:
+        self.state["stages"].pop(stage, None)
+        self._save()
+
+    # -- running -----------------------------------------------------------------------------------
+    def run(self, stages=STAGES, cancelled: Callable[[], bool] = lambda: False) -> dict:
+        try:
+            for st in stages:
+                if cancelled():
+                    break
+                if self.done(st) and st != "report":
+                    self.log(f"{st}: done in an earlier run ({self.state['stages'][st]['status']})")
+                    continue
+                self.log(f"{st}: running")
+                t0 = time.monotonic()
+                try:
+                    res = getattr(self, f"_stage_{st}")()
+                except Exception as e:  # noqa: BLE001
+                    res = {"status": "error", "summary": f"{type(e).__name__}: {e}"}
+                res["seconds"] = round(time.monotonic() - t0, 1)
+                self.state["stages"][st] = res
+                self._save()
+                self.log(f"{st}: {res['status']} - {res.get('summary', '')}")
+        finally:
+            if self.client is not None:
+                self.client.stop()
+                self.client = None
+            if (self.root / "report.md").is_file():
+                (self.root / "results.json").write_text(json.dumps(self.state, indent=1, default=str),
+                                                         encoding="utf-8")
+        return self.state
+
+    # -- stages ------------------------------------------------------------------------------------
+    def _stage_environment(self) -> dict:
+        from ..nvidia import runtime_env
+        from ..setup import components
+        rep = components.report(self.settings).to_dict()
+        tr = runtime_env.translator_exe()
+        version = ""
+        if tr.is_file():
+            r = subprocess.run([str(tr), "version"], capture_output=True, text=True, timeout=60)
+            version = (r.stdout or r.stderr).strip()[-200:]
+        stamp = runtime_env.zluda_dir() / "_build.txt"
+        env = {"os": platform.platform(), "python": platform.python_version(), "report": rep,
+               "translator_version": version,
+               "zluda_build": stamp.read_text(encoding="utf-8")[:2000] if stamp.is_file() else ""}
+        ok = rep["path"] != "unsupported" and any(rep["runtimes"].values())
+        return {"status": "pass" if ok else "fail",
+                "summary": f"{(rep.get('gpu') or {}).get('name', 'no GPU')}, path {rep['path']}"
+                           + ("" if ok else f"; {'; '.join(rep['problems'])}"),
+                "details": env}
+
+    def _worker(self):
+        from ..nvidia import runtime_env
+        from ..nvidia.worker.client import WorkerClient
+        if self.client is None or not self.client.alive():
+            spec = self._launch() if self._launch else runtime_env.launch_spec(self.settings)
+            self.client = WorkerClient(spec, self.root / "worker.log")
+            self.client.start(timeout=300)
+        return self.client
+
+    def _stage_gpu(self) -> dict:
+        c = self._worker()
+        cuda = c.hello.get("cuda") or {}
+        fake = bool(c.hello.get("fake"))
+        ok = not fake and bool(cuda.get("name")) and not cuda.get("error")
+        return {"status": "pass" if ok else ("not_hardware" if fake else "fail"),
+                "summary": (f"{cuda.get('name')} ({cuda.get('memory_mb')} MB, compute capability "
+                            f"{cuda.get('compute_capability')}) via {c.launch.via}") if cuda.get("name")
+                else f"the CUDA driver did not answer: {cuda.get('error', 'no device')}",
+                "details": {"hello": c.hello, "via": c.launch.via}}
+
+    def _stage_translator(self) -> dict:
+        from ..nvidia import runtime_env
+        out = self.root / "translator"
+        if self._translator_cmd is not None:
+            cmd = list(self._translator_cmd)
+        elif getattr(sys, "frozen", False):
+            exe = runtime_env.translator_exe()
+            corpus = exe.parent / "_internal" / "sasslift" / "corpus.zip"
+            cmd = [str(exe), "hw-validate", "--corpus", str(corpus)]
+        else:
+            root = Path(__file__).resolve().parents[2] / "vendor" / "nvidiatranslator" / "src"
+            cmd = [sys.executable, "-m", "sasslift", "hw-validate", "--corpus", str(root / "sasslift" / "corpus.zip")]
+        spec = self._launch() if self._launch else runtime_env.launch_spec(self.settings)
+        env = {**os.environ, **spec.env}
+        if not getattr(sys, "frozen", False):        # a checkout: the pinned translator's source
+            vendored = str(Path(__file__).resolve().parents[2] / "vendor" / "nvidiatranslator" / "src")
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [vendored, env.get("PYTHONPATH", "")]))
+        if spec.via == "zluda":
+            cmd += ["--zluda", str(runtime_env.zluda_dir())]
+        cmd += ["--out", str(out)]
+        with open(self.root / "translator.log", "w", encoding="utf-8", errors="replace") as f:
+            rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env, timeout=6 * 3600).returncode
+        res = out / "results.json"
+        if not res.is_file():
+            return {"status": "error", "summary": f"the translator's hardware test wrote no results (exit {rc})"}
+        data = json.loads(res.read_text(encoding="utf-8"))
+        kernels = data.get("kernels") or []
+        counts: dict = {}
+        for k in kernels:
+            counts[k.get("status", "?")] = counts.get(k.get("status", "?"), 0) + 1
+        good = sum(v for s, v in counts.items() if s in ("ok", "ok_within_tolerance"))
+        simulated = bool(data.get("simulated"))
+        if not kernels:
+            status = "fail"
+        elif simulated:
+            status = "not_hardware"
+        else:
+            status = "pass" if good == len(kernels) else "fail"
+        return {"status": status, "summary": f"{good}/{len(kernels)} kernels as expected {counts}"
+                + (" (SIMULATED: not hardware evidence)" if simulated else ""),
+                "details": {"device": data.get("device"), "counts": counts, "simulated": simulated,
+                            "failures": [k for k in kernels if k.get("status") not in ("ok", "ok_within_tolerance")][:40]}}
+
+    def _sampled(self, name: str, fn):
+        from .gpu_monitor import GpuSampler
+        with GpuSampler(self.root / "gpu" / f"{name}.csv") as s:
+            res = fn()
+        res.setdefault("details", {})["gpu"] = s.summary()
+        return res
+
+    def _stage_inference(self) -> dict:
+        return self._sampled("inference", self._inference)
+
+    def _inference(self) -> dict:
+        from ..nvidia import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
+        from ..nvidia.worker.client import ARProxy, AudioProxy, VideoProxy, WorkerError
+        from . import quality as q
+        c = self._worker()
+        fake = bool(c.hello.get("fake"))
+        s = self.settings
+        rts = {"afx": afx_runtime_dir(s.get("nvidia_afx_dir") or None),
+               "vfx": vfx_runtime_dir(s.get("nvidia_vfx_dir") or None),
+               "ar": ar_runtime_dir(s.get("nvidia_ar_dir") or None)}
+        results: dict = {}
+        clean = q.read(q.CLEAN)
+        cases = {"noise_removal": q.mix(clean, "pink", 5.0, seed=1),
+                 "room_echo_removal": _reverb(clean),
+                 "noise_and_echo_removal": q.mix(_reverb(clean), "pink", 5.0, seed=2)}
+        for eid, noisy in cases.items():
+            if not rts["afx"]:
+                results[eid] = {"status": "skipped", "why": "NVIDIA's Audio Effects runtime is not set up"}
+                continue
+            try:
+                p = AudioProxy(c, eid, str(rts["afx"]))
+                p.configure({"strength": 1.0})
+                out, ms = [], []
+                for i in range(0, len(noisy) - 480 + 1, 480):
+                    t = time.perf_counter()
+                    out.append(p.process(noisy[i:i + 480]))
+                    ms.append((time.perf_counter() - t) * 1000)
+                p.close()
+                y = np.concatenate(out)
+                sc = q.score(clean[:len(y)], noisy[:len(y)], y)
+                finite = bool(np.isfinite(y).all())
+                improved = sc.get("si_sdr_improvement_db", 0) > 0
+                (self.root / "audio").mkdir(parents=True, exist_ok=True)
+                q.write(self.root / "audio" / f"{eid}.wav", y)
+                results[eid] = {"status": "pass" if finite and improved and not fake else
+                                ("not_hardware" if fake else "fail"),
+                                "model": p.model_name, "score": sc, "finite": finite, "timing": _timings(ms)}
+            except WorkerError as e:
+                results[eid] = {"status": "fail", "why": str(e)}
+        frame = _test_frame()
+        if rts["vfx"]:
+            try:
+                v = VideoProxy(c, str(rts["vfx"]))
+                checks = {"matte": lambda: v.matte(frame), "denoise": lambda: v.denoise(frame, 1.0),
+                          "blur": lambda: v.blur(frame, np.full(frame.shape[:2], 0.5, np.float32), 0.8),
+                          "composite": lambda: v.composite(frame, np.full(frame.shape[:2], 0.5, np.float32),
+                                                           np.zeros_like(frame)),
+                          "remove": lambda: v.remove(frame, np.full(frame.shape[:2], 0.5, np.float32), (0, 255, 0))}
+                for name, fn in checks.items():
+                    results[f"video_{name}"] = _frame_case(fn, frame, name, fake, self.root / "video")
+            except WorkerError as e:
+                results["video"] = {"status": "fail", "why": str(e)}
+        else:
+            results["video"] = {"status": "skipped", "why": "NVIDIA's Video Effects runtime is not set up"}
+        if rts["ar"]:
+            try:
+                a = ARProxy(c, str(rts["ar"]))
+                results["ar_face_boxes"] = _frame_case(lambda: a.face_boxes(frame), frame, "face_boxes", fake, None)
+                results["ar_eye_contact"] = _frame_case(lambda: a.eye_contact(frame), frame, "eye_contact", fake,
+                                                        self.root / "video")
+            except WorkerError as e:
+                results["ar"] = {"status": "fail", "why": str(e)}
+        else:
+            results["ar"] = {"status": "skipped", "why": "NVIDIA's AR runtime is not set up"}
+        ran = [r for r in results.values() if r["status"] != "skipped"]
+        status = ("not_hardware" if fake else
+                  "fail" if any(r["status"] == "fail" for r in ran) or not ran else "pass")
+        n_ok = sum(r["status"] == "pass" for r in ran)
+        return {"status": status, "summary": f"{n_ok}/{len(ran)} NVIDIA model checks passed"
+                + (f", {len(results) - len(ran)} not set up" if len(ran) < len(results) else ""),
+                "details": results}
+
+    def _stage_combined(self) -> dict:
+        return self._sampled("combined", self._combined)
+
+    def _combined(self) -> dict:
+        """NVIDIA only mode through the application's own audio chain and video runner, with the
+        worker's proxies: what a user gets with those effects on."""
+        from .. import nvidia
+        from ..audio.effects import AudioChain
+        from ..core import catalog, engines
+        from ..nvidia import afx_runtime_dir, vfx_runtime_dir
+        from ..nvidia.worker.client import AudioProxy, VideoProxy
+        from ..video.pipeline import EffectRunner
+        from . import quality as q
+        c = self._worker()
+        fake = bool(c.hello.get("fake"))
+        afx = afx_runtime_dir(self.settings.get("nvidia_afx_dir") or None)
+        vfx = vfx_runtime_dir(self.settings.get("nvidia_vfx_dir") or None)
+        out: dict = {}
+        nvidia.set_factories(audio=(lambda eid: AudioProxy(c, eid, str(afx))) if afx else None)
+        try:
+            if afx:
+                chain = AudioChain(catalog.MICROPHONE, allow_download=False, engine="nvidia", strict=True)
+                chain.update({"noise_removal": {"strength": 1.0}, "room_echo_removal": {"strength": 1.0}})
+                clean = q.read(q.CLEAN)[:48000 * 5]
+                noisy = q.mix(_reverb(clean), "pink", 5.0, seed=3)
+                ms = []
+                for i in range(0, len(noisy) - 480 + 1, 480):
+                    t = time.perf_counter()
+                    chain.process(noisy[i:i + 480])
+                    ms.append((time.perf_counter() - t) * 1000)
+                info = chain.backend_info()
+                chain.reload()
+                out["audio_noise_and_echo"] = {
+                    "status": "pass" if all(v["engine"] == engines.NVIDIA for v in info.values()) and not fake
+                    else ("not_hardware" if fake else "fail"),
+                    "engines": info, "timing": _timings(ms), "realtime_budget_ms": 10.0}
+            else:
+                out["audio_noise_and_echo"] = {"status": "skipped", "why": "no Audio Effects runtime"}
+            if vfx:
+                runner = EffectRunner(realtime=True)
+                runner.hub.nvidia_requested = runner.hub.strict = True
+                runner.hub.maxine = VideoProxy(c, str(vfx))
+                runner.update({"video_noise_removal": {"strength": 0.8}, "background_blur": {"strength": 0.8}})
+                frame = _test_frame()
+                ms = []
+                for _ in range(30):
+                    t = time.perf_counter()
+                    runner.process(frame.copy())
+                    ms.append((time.perf_counter() - t) * 1000)
+                info = runner.engine_info()
+                runner.hub.maxine.close()
+                out["video_denoise_and_blur"] = {
+                    "status": "pass" if all(v["engine"] == engines.NVIDIA for v in info.values()) and not fake
+                    else ("not_hardware" if fake else "fail"),
+                    "engines": info, "timing": _timings(ms[1:]),
+                    "fps": round(1000 / statistics.median(ms[1:]), 1) if len(ms) > 1 else 0.0}
+            else:
+                out["video_denoise_and_blur"] = {"status": "skipped", "why": "no Video Effects runtime"}
+        finally:
+            nvidia.set_factories()
+        ran = [r for r in out.values() if r["status"] != "skipped"]
+        status = ("not_hardware" if fake else "fail" if not ran or any(r["status"] != "pass" for r in ran)
+                  else "pass")
+        return {"status": status, "summary": ", ".join(f"{k}: {v['status']}" for k, v in out.items()),
+                "details": out}
+
+    def _stage_report(self) -> dict:
+        write_report(self.root, self.state)
+        return {"status": "pass", "summary": str(self.root / "report.md")}
+
+
+# -- helpers -----------------------------------------------------------------------------------------
+
+def _reverb(x: np.ndarray, rt60: float = 0.5, sr: int = 48000) -> np.ndarray:
+    """A reproducible synthetic room: exponentially decaying noise impulse response."""
+    rng = np.random.default_rng(7)
+    n = int(rt60 * sr)
+    ir = rng.standard_normal(n).astype(np.float32) * np.exp(-6.9 * np.arange(n) / n).astype(np.float32)
+    ir[0] = 1.0
+    ir /= np.sqrt((ir ** 2).sum())
+    y = np.convolve(x, ir)[:len(x)].astype(np.float32)
+    return (y / (np.abs(y).max() + 1e-9) * 0.5).astype(np.float32)
+
+
+def _test_frame(w: int = 1280, h: int = 720) -> np.ndarray:
+    """A reproducible frame: background gradient and a person-sized ellipse with texture."""
+    yy, xx = np.mgrid[0:h, 0:w]
+    f = np.zeros((h, w, 3), np.uint8)
+    f[..., 0] = (xx * 255 // w).astype(np.uint8)
+    f[..., 1] = (yy * 255 // h).astype(np.uint8)
+    f[..., 2] = 90
+    m = ((xx - w / 2) / (w / 6)) ** 2 + ((yy - h * 0.6) / (h / 2.5)) ** 2 < 1
+    rng = np.random.default_rng(5)
+    f[m] = rng.integers(120, 230, (int(m.sum()), 3), dtype=np.uint8)
+    return f
+
+
+def _frame_case(fn, frame: np.ndarray, name: str, fake: bool, save: Optional[Path]) -> dict:
+    ms, res = [], None
+    for _ in range(10):
+        t = time.perf_counter()
+        res = fn()
+        ms.append((time.perf_counter() - t) * 1000)
+    if isinstance(res, list):
+        ok = all(len(b) == 4 and all(np.isfinite(b)) for b in res)
+        detail = {"boxes": len(res)}
+    else:
+        a = np.asarray(res)
+        ok = bool(np.isfinite(a.astype(np.float64)).all()) and a.shape[:2] == frame.shape[:2]
+        if name == "matte":
+            ok = ok and float(a.min()) >= 0.0 and float(a.max()) <= 1.0
+        detail = {"shape": list(a.shape), "dtype": a.dtype.name, "mean": round(float(a.mean()), 3)}
+        if save is not None:
+            save.mkdir(parents=True, exist_ok=True)
+            try:
+                import cv2
+                img = (np.clip(a, 0, 1) * 255).astype(np.uint8) if a.dtype != np.uint8 else a
+                cv2.imwrite(str(save / f"{name}.png"), img)
+            except Exception:  # noqa: BLE001
+                pass
+    return {"status": "not_hardware" if fake else ("pass" if ok else "fail"), "well_formed": ok,
+            "timing": _timings(ms[1:]), "first_call_ms": round(ms[0], 1), **detail}
+
+
+STATUS_TEXT = {"pass": "passed", "fail": "FAILED", "error": "ERROR", "skipped": "not run",
+               "not_hardware": "not hardware evidence (test stand-in)"}
+
+
+def write_report(root: Path, state: dict) -> Path:
+    st = state["stages"]
+    lines = [f"# {APP_NAME} hardware test", "", f"{state.get('app')}, started {state.get('started')}", ""]
+    env = (st.get("environment") or {}).get("details") or {}
+    rep = env.get("report") or {}
+    gpu = (st.get("gpu") or {}).get("details", {}).get("hello", {}).get("cuda") or {}
+    lines += ["| | |", "|---|---|",
+              f"| GPU | {(rep.get('gpu') or {}).get('name', '?')} (driver {(rep.get('gpu') or {}).get('driver', '?')}) |",
+              f"| Path | {rep.get('path', '?')} |",
+              f"| CUDA device seen by NVIDIA's runtimes | {gpu.get('name', '?')} |",
+              f"| Translator | {env.get('translator_version', '?')} |", ""]
+    lines += ["| Stage | Result | Summary |", "|---|---|---|"]
+    for name in STAGES[:-1]:
+        r = st.get(name)
+        lines.append(f"| {name} | {STATUS_TEXT.get(r['status'], r['status']) if r else 'not run'} | "
+                     f"{(r or {}).get('summary', '').replace('|', '/')} |")
+    lines += ["", "A stage that ran on this GPU through NVIDIA's runtime is hardware evidence for this "
+              "GPU, driver and build only. Video and AR checks are well-formedness and timing checks; "
+              "their pictures are in video/ for review. Audio is scored against the clean reference.", ""]
+    for name in ("inference", "combined"):
+        d = (st.get(name) or {}).get("details") or {}
+        if d:
+            lines += [f"## {name}", "", "| Case | Result | Details |", "|---|---|---|"]
+            for k, v in d.items():
+                if k == "gpu":
+                    continue
+                extra = {kk: vv for kk, vv in v.items() if kk not in ("status",)}
+                lines.append(f"| {k} | {STATUS_TEXT.get(v.get('status'), v.get('status'))} | "
+                             f"`{json.dumps(extra, default=str)[:400]}` |")
+            g = d.get("gpu")
+            if g:
+                lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"]
+            lines.append("")
+    path = root / "report.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (root / "results.json").write_text(json.dumps(state, indent=1, default=str), encoding="utf-8")
+    return path
+
+
+def export(root: Path) -> Path:
+    """A zip to share: the report, results, logs and the translator's results, with the home
+    folder, user name and computer name removed; no pictures, audio or binaries."""
+    from .privacy import private_patterns, redact
+    pats = private_patterns()
+    z = root / "hardware-test-export.zip"
+    text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
+    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log"]
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(root.rglob("*")):
+            if f.is_file() and f.suffix.lower() in text and f.stat().st_size < 50 << 20 and f != z:
+                zf.writestr(str(f.relative_to(root)), redact(f.read_text(encoding="utf-8", errors="replace"), pats))
+        for f in extra:
+            if f.is_file() and f.stat().st_size < 50 << 20:
+                zf.writestr(f"app-logs/{f.name}", redact(f.read_text(encoding="utf-8", errors="replace"), pats))
+    return z

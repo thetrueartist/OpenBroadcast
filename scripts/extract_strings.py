@@ -101,6 +101,13 @@ def runtime_strings() -> set[str]:
         sw._poll_check()
         sw.reject()
     _os.environ.pop("OPENBROADCAST_GPU_VENDOR", None)
+    from openbroadcast.ui.validation_dialog import ValidationDialog
+    vd = ValidationDialog(e, c)
+    vd._done()
+    vd.reject()
+    from openbroadcast.validation.runner import STATUS_TEXT
+    for v in STATUS_TEXT.values():
+        tr(v)
     w.hotkeys.stop()
     return i18n.recorded()
 
