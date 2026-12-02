@@ -34,3 +34,17 @@ def test_every_non_python_file_of_the_package_is_bundled():
     required = [p for p in listed if p not in optional]
     assert "openbroadcast/setup/nvidia_runtimes.json" in required
     assert all((ROOT / p).exists() for p in required), [p for p in required if not (ROOT / p).exists()]
+
+
+def test_every_place_that_names_the_version_agrees():
+    """The app, the installer and the package metadata carry one version (the Release workflow
+    checks the app's against the tag)."""
+    import re
+
+    from openbroadcast.branding import APP_VERSION
+    root = ROOT
+    project = (root / "pyproject.toml").read_text(encoding="utf-8").split("[project]", 1)[1]
+    assert re.search(r'^version = "([^"]+)"', project, re.M).group(1) == APP_VERSION
+    iss = (root / "installer" / "openbroadcast.iss").read_text(encoding="utf-8")
+    assert re.search(r'#define AppVersion "([^"]+)"', iss).group(1) == APP_VERSION
+    assert (root / "docs" / "release-notes" / f"{APP_VERSION}.md").is_file()

@@ -39,8 +39,9 @@ or AR runtime is not set up yet.
 The setup gets Audio Effects from OpenBroadcast's own release, on any GPU, with no NVIDIA account
 and no key. NVIDIA's Audio Effects installer is not used: it refuses GPUs other than NVIDIA RTX ones.
 
-**What is in the package.** `openbroadcast-runtime-afx-1.6.1.2-ampere-r1.zip` (1.1 GB), on the
-release `runtime-afx-1.6.1.2-ampere-r1`:
+**What is in the package.** `openbroadcast-runtime-afx-1.6.1.2-ampere-r1.zip` (1,089,745,092 bytes,
+SHA-256 `51b0f6c52883392abda49f9b53b9dfde638b30d8d6d58c711bbe66c866011f32`), on the release
+[`runtime-afx-1.6.1.2-ampere-r1`](https://github.com/thetrueartist/OpenBroadcast/releases/tag/runtime-afx-1.6.1.2-ampere-r1):
 - NVIDIA's public Audio Effects 1.6.1.2 runtime (Ampere build): its 7 libraries and 11 models, each
   byte-identical to the file NVIDIA's installer (`2025-01-21_NVIDIA_AFX_SDK_Win_v1.6.1.2-GA_Ampere.exe`)
   installs, under the same name;
@@ -62,7 +63,11 @@ every time), and the Runtime package workflow makes, checks and publishes it.
 
 No installer, no administrator prompt, nothing machine-wide.
 
-**If the package cannot be downloaded** (not published yet, or no connection), the setup says why
+**Without the window.** `OpenBroadcastCLI.exe --setup-runtime afx` (in the install folder) does the
+same steps in a terminal: it shows NVIDIA's licence and sets Audio Effects up only once you type
+`accept`. It never turns to NGC or NVIDIA's installer by itself.
+
+**If the package cannot be downloaded** (no connection, or GitHub unreachable), the setup says why
 and asks what to do: get Audio Effects from NVIDIA's NGC catalog with your own key (below), open
 NVIDIA's installer (NVIDIA RTX GPUs only), or leave Audio Effects out and run the setup again later.
 It never switches by itself.

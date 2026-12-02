@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.6 (experimental)
 
 ### NVIDIA's Audio Effects from OpenBroadcast's own release, no account or key
 
@@ -20,6 +20,25 @@
 * If the package cannot be downloaded, the setup says why and asks: NVIDIA's NGC catalog with the
   user's own key, NVIDIA's installer on an RTX GPU, or leave Audio Effects out. It never chooses for
   the user, and NGC is no longer part of the default setup.
+* The package is published: 1,089,745,092 bytes, SHA-256
+  `51b0f6c52883392abda49f9b53b9dfde638b30d8d6d58c711bbe66c866011f32`, made in CI from NVIDIA's
+  installer downloaded from NVIDIA. The Runtime package workflow then sets it up from the public
+  release on fresh Windows and Linux machines (`tests/test_hosted_live.py`): interrupted and resumed,
+  every file checked, GitHub the only host contacted, no credential sent, no process started; on
+  Linux without root.
+* `OpenBroadcastCLI.exe --setup-runtime afx` does the same without the window: it shows NVIDIA's
+  licence, sets Audio Effects up only once the user types `accept`, and records the folder for the
+  app. The installer test uses it on a clean Windows machine as a standard user, with NVIDIA's NGC
+  and account services unreachable, and checks that the installed app then uses the runtime.
+
+### Upgrades
+
+* The installer test now also upgrades from 1.1.5 (and 1.0.0), each earlier installer checked
+  against its published SHA-256. Every NVIDIA build 1.1.5 pinned is still pinned with the same files,
+  so a runtime it set up (from NVIDIA's packages, NGC or an installer) keeps working and is not
+  downloaded again; a test holds that for later releases too.
+* `--selftest` reports the NVIDIA runtime folders the app uses (from the setup's choice, not only
+  from environment variables).
 
 ## 1.1.5 (experimental)
 

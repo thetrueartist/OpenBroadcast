@@ -18,12 +18,13 @@ counted as NVIDIA's.
 
 > **Licensing.** NVIDIA licenses its runtimes to run on systems with NVIDIA GPUs only, and allows them
 > to be redistributed inside an application only within that scope; translating NVIDIA's GPU code for
-> another platform is also restricted by NVIDIA's licences. OpenBroadcast ships and hosts none of
-> NVIDIA's files: the setup downloads NVIDIA's own packages from NVIDIA, shows you NVIDIA's licence
-> and sets them up only once you accept it. Running NVIDIA's
-> runtimes on an AMD GPU is outside that licence; whether you may do so depends on your
-> circumstances and local law. Details, including exactly what the setup cannot automate and why:
-> [docs/licensing.md](docs/licensing.md). On an NVIDIA GPU none of this applies.
+> another platform is also restricted by NVIDIA's licences. The installer and this repository contain
+> none of NVIDIA's files. Video Effects and AR are downloaded from NVIDIA; Audio Effects comes from
+> OpenBroadcast's own release of NVIDIA's public runtime, unmodified, with NVIDIA's licence and
+> notices. The setup shows you NVIDIA's licence and sets a runtime up only once you accept it.
+> Running NVIDIA's runtimes on an AMD GPU is outside that licence; whether you may do so depends on
+> your circumstances and local law. Details, including exactly what the setup cannot automate and
+> why: [docs/licensing.md](docs/licensing.md). On an NVIDIA GPU none of this applies.
 
 | | what it is |
 |---|---|
@@ -44,7 +45,7 @@ flowchart LR
         CORE --> OPEN["open models<br/>ONNX Runtime (DirectML / ROCm / CPU)"]
         CORE -- "shared memory + local pipe" --> W["NVIDIA worker process"]
     end
-    W --> RT["NVIDIA's runtimes and models<br/>(not shipped; see Licensing)"]
+    W --> RT["NVIDIA's runtimes and models<br/>(not in the installer; see Licensing)"]
     RT --> GPU{"GPU"}
     GPU -- "NVIDIA GPU" --> DRV["NVIDIA driver"]
     GPU -- "AMD GPU" --> ZL["bundled ZLUDA<br/>(patched)"]
