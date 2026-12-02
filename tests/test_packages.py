@@ -86,8 +86,10 @@ def package(tmp_path, monkeypatch):
 
 
 def test_the_licence_is_read_from_the_package_with_its_numbering(package):
-    text, sha = nvrt.licence("vfx")
-    assert sha == _sha(LICENCE_RTF)
+    text, lic = nvrt.licence("vfx")
+    plan = nvrt.manifest()["vfx"][0]["package"]["licence"]
+    assert plan["sha256"] == _sha(LICENCE_RTF)                    # the recorded text, checked when read
+    assert lic == plan["id"]                                       # accepted by the agreement it is
     assert text.splitlines() == ["NVIDIA SOFTWARE LICENSE AGREEMENT", "1. LICENSE", "1.1 Grant. You may \u201cuse\u201d it.",
                                  "1.2 Limits\u2014 none\u2019s here.", "2. RESTRICTIONS", "2.1 Only on NVIDIA Platforms."]
 

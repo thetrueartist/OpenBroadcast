@@ -68,6 +68,11 @@ def _selftest() -> int:
         comp["nvidia_builds"] = sum(len(v) for v in nvidia_runtimes.manifest().values())
     except Exception as e:  # noqa: BLE001
         comp["nvidia_builds"] = f"failed: {type(e).__name__}: {e}"
+    try:                                              # the viewer for NVIDIA's licence PDF (setup)
+        import PySide6.QtPdfWidgets  # noqa: F401
+        comp["pdf_viewer"] = True
+    except Exception as e:  # noqa: BLE001
+        comp["pdf_viewer"] = f"failed: {type(e).__name__}: {e}"
     bundle = getattr(sys, "_MEIPASS", None)          # Microsoft's C++ runtime NVIDIA's libraries import
     comp["cpp_runtime"] = [n for n in nvidia.CPP_RUNTIME if bundle and os.path.isfile(os.path.join(bundle, n))]
     rep["compatibility_layer"] = comp

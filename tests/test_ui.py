@@ -520,3 +520,88 @@ def test_a_declined_licence_sets_nothing_up(app, engine, monkeypatch, tmp_path):
     assert w._plan()[:2] == ["vfx", "ar"] and not engine.state.setting("nvidia_vfx_dir")
     assert not engine.state.setting("nvidia_licences_accepted")
     w.reject()
+
+
+def _ngc_audio(monkeypatch, tmp_path):
+    """As _packages, with NVIDIA's Audio Effects runtime available from NGC (stand-ins for the NGC
+    steps; tests/test_ngc.py covers the real ones). The three runtimes carry the same licence."""
+    import hashlib
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log, licence_id = _packages(monkeypatch, tmp_path)
+    afx_files = {"NVAudioEffects.dll": b"afx lib", "models/denoiser_48k.trtpkg": b"afx model"}
+    log.files["afx"] = afx_files
+    man = nvrt.manifest()
+    man["afx"][0]["files"] = {n: [hashlib.sha256(b).hexdigest(), len(b)] for n, b in afx_files.items()}
+    man["afx"][0]["ngc"] = {"stand-in": True}
+    monkeypatch.setattr(nvrt, "ngc_available", lambda kind: kind == "afx")
+    keys = log.keys = []
+
+    def fetch_ngc_package(kind, key, progress=None, cancelled=lambda: False):
+        keys.append(key)
+        log.append(("download", kind))
+        return tmp_path / "afx.zip"
+
+    def ngc_licence(kind):
+        return b"%PDF-1.5 NVIDIA SOFTWARE LICENSE AGREEMENT", licence_id
+
+    def install_from_ngc(kind, key, progress=None, cancelled=lambda: False):
+        keys.append(key)
+        log.append(("unpack", kind))
+        dest = nvrt.private_dir(kind)
+        for n, b in afx_files.items():
+            (dest / n).parent.mkdir(parents=True, exist_ok=True)
+            (dest / n).write_bytes(b)
+        return nvrt.verify(kind, dest)
+    monkeypatch.setattr(nvrt, "fetch_ngc_package", fetch_ngc_package)
+    monkeypatch.setattr(nvrt, "ngc_licence", ngc_licence)
+    monkeypatch.setattr(nvrt, "install_from_ngc", install_from_ngc)
+    return log
+
+
+def test_audio_effects_come_from_ngc_with_one_key_and_one_licence(app, engine, monkeypatch, tmp_path):
+    """No NVIDIA GPU, no installer: the NGC key is asked for once, before anything downloads; the
+    licence (the same agreement in all three runtimes) once; Audio Effects is then set up from NGC
+    and used. The key is not saved anywhere."""
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log = _ngc_audio(monkeypatch, tmp_path)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    asked_key, asked_licence = [], []
+
+    def key_prompt():
+        asked_key.append(len(log))                     # nothing downloaded yet when asked
+        return "nvapi-secret"
+    w.ngc_key_prompt = key_prompt
+    w.licence_prompt = lambda kind, licence: asked_licence.append(kind) or True
+    w._go(1)
+    w._go(1)
+    assert "afx" in w._plan() and "NGC catalog" in w._verdict_text("afx")        # what the row says
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert asked_key == [0] and len(asked_licence) == 1
+    assert [k for what, k in log if what == "unpack"] == ["afx", "vfx", "ar"]
+    assert set(log.keys) == {"nvapi-secret"}
+    for k in ("afx", "vfx", "ar"):
+        assert Path(engine.state.setting(f"nvidia_{k}_dir")) == nvrt.private_dir(k).resolve()
+        assert "every file verified" in w.comp_rows[k].text()
+    import json
+    assert "nvapi-secret" not in json.dumps(engine.state.settings())         # never saved
+    assert w.status.text() == "Done." and not w._plan()
+    w.reject()
+
+
+def test_without_an_ngc_key_audio_effects_is_left_out_and_said_so(app, engine, monkeypatch, tmp_path):
+    log = _ngc_audio(monkeypatch, tmp_path)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    w.ngc_key_prompt = lambda: ""
+    w.licence_prompt = lambda kind, licence: True
+    w._go(1)
+    w._go(1)
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert ("download", "afx") not in log and not log.keys
+    assert "NVIDIA Audio Effects: no NGC API key was given" in w.status.text()
+    assert engine.state.setting("nvidia_vfx_dir") and engine.state.setting("nvidia_ar_dir")
+    assert not engine.state.setting("nvidia_afx_dir") and w._plan() == ["afx"]
+    w.reject()

@@ -86,6 +86,93 @@
       42161152
      ]
     }
+   },
+   {
+    "version": "1.6.1.7",
+    "build": "Ampere",
+    "main": "NVAudioEffects.dll",
+    "files": {
+     "NVAudioEffects.dll": [
+      "a29964c3c4f0df871ab2568182d1a91ea3780c1ece34447fcabd326e63a487c4",
+      1255464
+     ],
+     "cublas64_12.dll": [
+      "1c25f8df508f75606da4c265730eea3de8bc7b3900f57f9b41f09d0258c666fa",
+      98058240
+     ],
+     "cublasLt64_12.dll": [
+      "111614ef49d83141a8556416fb9faf9019990f21d40f777fe5d47af65489e90d",
+      538818048
+     ],
+     "cufft64_11.dll": [
+      "1c1099656582882ddf49abebc6ddc51458d2d6bc5d6c9cdac5c344e39e2a51ad",
+      190346752
+     ],
+     "libcrypto-3-x64.dll": [
+      "f6e24061a5253d4f55da4cedcc770ba757f621dc0d57fc6c12baaadcd581754e",
+      5174840
+     ],
+     "models/denoiser_48k.trtpkg": [
+      "2606b4a9e038b63ce439e5d28fda28c11a51761bdc8a6d237d3d974f6356bba9",
+      32257440
+     ],
+     "models/dereverb_48k.trtpkg": [
+      "5e91d3a2519c9cfb2f460ff39588737f5c8cc363102166e2c60a95e10871f810",
+      32212400
+     ],
+     "models/dereverb_denoiser_48k.trtpkg": [
+      "1b51be077f97c73707acd2625aaa3a635ebe106aec1154d272047ed00420740f",
+      80730192
+     ],
+     "nvinfer_10.dll": [
+      "5e322c35f90c042b459b8a6391c98d2d0de061a4e3f86e58223e367514db69bf",
+      215426088
+     ],
+     "nvrtc64_120_0.dll": [
+      "62b0975b7fe2940bfb367e257d734ef1a7cd512fcf3b53a5660082c742b244bb",
+      42161152
+     ]
+    },
+    "ngc": {
+     "package": {
+      "name": "2025-01-21_NVIDIA_AFX_SDK_Win_v1.6.1.7-GA.zip",
+      "path": "/v2/org/nvidia/team/maxine/resources/maxine_windows_audio_effects_sdk/versions/1.6.1/files/2025-01-21_NVIDIA_AFX_SDK_Win_v1.6.1.7-GA.zip",
+      "size": 696643105,
+      "sha256": "697c11641884d3f1a3d2c6e8c76ea7ec33342ae45a1a292d07552371accf4b28"
+     },
+     "members": {
+      "NVAudioEffects.dll": "bin/NVAudioEffects.dll",
+      "cublas64_12.dll": "bin/external/cuda/bin/cublas64_12.dll",
+      "cublasLt64_12.dll": "bin/external/cuda/bin/cublasLt64_12.dll",
+      "cufft64_11.dll": "bin/external/cuda/bin/cufft64_11.dll",
+      "nvrtc64_120_0.dll": "bin/external/cuda/bin/nvrtc64_120_0.dll",
+      "nvinfer_10.dll": "bin/external/nvtrt/bin/nvinfer_10.dll",
+      "libcrypto-3-x64.dll": "bin/external/openssl/bin/libcrypto-3-x64.dll"
+     },
+     "docs": {
+      "NVAIE_license.pdf": [
+       "a22811660592e3efec09f135f54e56c50f4470a2414cf8383730ab2bee2efd29",
+       956770,
+       "NVAIE_license.pdf"
+      ],
+      "ThirdPartyLicenses.txt": [
+       "eab8cbd030b932e9c5bec5e5f2aec399b8d8eabe2bc4065ab320d0ca8d949afb",
+       98860,
+       "bin/external/ThirdPartyLicenses.txt"
+      ]
+     },
+     "models": {
+      "models/denoiser_48k.trtpkg": "/v2/org/nvidia/team/maxine/models/afx_win_denoiser/1.6.1-48k-ampere/files",
+      "models/dereverb_48k.trtpkg": "/v2/org/nvidia/team/maxine/models/afx_win_dereverb/1.6.1-48k-ampere/files",
+      "models/dereverb_denoiser_48k.trtpkg": "/v2/org/nvidia/team/maxine/models/afx_win_dereverb_denoiser/1.6.1-48k-ampere/files"
+     },
+     "licence": {
+      "file": "NVAIE_license.pdf",
+      "sha256": "a22811660592e3efec09f135f54e56c50f4470a2414cf8383730ab2bee2efd29",
+      "title": "NVIDIA Software License Agreement (v. June 5, 2024) with the Product-Specific Terms for NVIDIA AI Products (v. June 13, 2024)",
+      "id": "nvidia-sla-2024-06-05+ai-product-terms-2024-06-13"
+     }
+    }
    }
   ],
   "vfx": [
@@ -463,7 +550,8 @@
       "title": "NVIDIA Software License Agreement (v. June 5, 2024) with the Product-Specific Terms for NVIDIA AI Products (v. June 13, 2024)",
       "start": 6272,
       "end": 187800,
-      "sha256": "0f39cb5defabf311a169da7b993fefa59076d151dd5b32cffeaca6cbc5013533"
+      "sha256": "0f39cb5defabf311a169da7b993fefa59076d151dd5b32cffeaca6cbc5013533",
+      "id": "nvidia-sla-2024-06-05+ai-product-terms-2024-06-13"
      }
     }
    }
@@ -888,7 +976,8 @@
       "title": "NVIDIA Software License Agreement (v. June 5, 2024) with the Product-Specific Terms for NVIDIA AI Products (v. June 13, 2024)",
       "start": 6538,
       "end": 188066,
-      "sha256": "0f39cb5defabf311a169da7b993fefa59076d151dd5b32cffeaca6cbc5013533"
+      "sha256": "0f39cb5defabf311a169da7b993fefa59076d151dd5b32cffeaca6cbc5013533",
+      "id": "nvidia-sla-2024-06-05+ai-product-terms-2024-06-13"
      }
     }
    }

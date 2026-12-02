@@ -54,7 +54,7 @@ for dist in ("numpy", "scipy", "PySide6", "PySide6-Essentials", "PySide6-Addons"
         datas += copy_metadata(dist)
     except Exception:   # not installed on this platform
         pass
-hiddenimports += ["PySide6.QtSvg", "scipy.special._cdflib", "scipy.signal"]
+hiddenimports += ["PySide6.QtSvg", "PySide6.QtPdf", "PySide6.QtPdfWidgets", "scipy.special._cdflib", "scipy.signal"]
 # every OpenBroadcast module, including the NVIDIA engine bindings, which are imported lazily.
 # The spec runs without the checkout on sys.path, where collect_submodules finds nothing.
 import sys

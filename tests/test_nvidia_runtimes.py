@@ -349,9 +349,19 @@ def test_the_shipped_manifest_matches_the_pinned_installers():
     for kind, builds in data["runtimes"].items():
         for b in builds:
             assert b["main"] in b["files"]
-            inst = b["installer"]
-            assert pins.INSTALLERS[inst["name"]] == (inst["url"], inst["size"], inst["sha256"])
-            assert inst["url"].startswith("https://international.download.nvidia.com/")
+            assert ("installer" in b) != ("ngc" in b)                 # one way NVIDIA distributes it
+            if "installer" in b:
+                inst = b["installer"]
+                assert pins.INSTALLERS[inst["name"]] == (inst["url"], inst["size"], inst["sha256"])
+                assert inst["url"].startswith("https://international.download.nvidia.com/")
+            else:                                                     # NVIDIA's NGC catalog
+                n = b["ngc"]
+                assert n["package"]["path"].startswith("/v2/org/nvidia/team/maxine/resources/")
+                assert n["package"]["path"].endswith("/" + n["package"]["name"])
+                assert len(n["package"]["sha256"]) == 64 and n["package"]["size"] > 0
+                assert set(n["members"]) | set(n["models"]) == set(b["files"])   # every file has a source
+                assert all(p.startswith("/v2/org/nvidia/team/maxine/models/") for p in n["models"].values())
+                assert n["licence"]["file"] in n["docs"] and n["licence"]["id"]
             for name, (sha, size) in b["files"].items():
                 assert len(sha) == 64 and int(sha, 16) >= 0 and size > 0 and ".." not in name
             assert any(n.startswith("models/") for n in b["files"])

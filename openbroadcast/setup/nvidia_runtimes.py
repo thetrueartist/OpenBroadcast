@@ -29,6 +29,14 @@ user's data folder, a protected folder. No administrator rights, nothing outside
 profile, and the package is deleted once the runtime is in place. NVIDIA's Video Effects and AR
 packages make no hardware check, so nothing is worked around by not running them (docs/licensing.md).
 
+From NGC (Audio Effects, any GPU): NVIDIA also distributes the Audio Effects runtime in its NGC
+catalog, as a ZIP and model files, with no installer and no GPU check, to anyone with an NGC
+account (ngc.py: the user's own API key, sent only to NVIDIA's API). The setup downloads NVIDIA's
+1.6.1.7 package, shows the licence it carries, and once the user accepts, takes only the runtime's
+libraries out of it and the models from NGC's model files, each against its pinned SHA-256, into
+this user's data folder. Its libraries and models are byte-identical to the 1.6.1.2 build's, only
+NVAudioEffects.dll differs (docs/nvidia-runtimes.md).
+
 Installing (Audio Effects on an NVIDIA GPU): NVIDIA's own installer, downloaded and checked the same
 way, then started so that NVIDIA's installer shows NVIDIA's licence and installs as it always does.
 OpenBroadcast never accepts NVIDIA's licence for the user, never runs an installer silently, and
@@ -52,7 +60,7 @@ from typing import Callable, Iterable, Optional
 
 from ..core.paths import data_dir
 from ..nvidia import resolved_trusted
-from . import components, nsis
+from . import components, ngc, nsis
 from .rtf import rtf_to_text
 
 Progress = Callable[[str, int, int], None]
@@ -524,8 +532,9 @@ def _inside(root: Path, name: str) -> Path:
 
 
 def licence(kind: str) -> tuple[str, str]:
-    """(text, SHA-256) of the licence NVIDIA's installer in the downloaded package shows, checked
-    against the pinned hash before it is shown."""
+    """(text, licence id) of the licence NVIDIA's installer in the downloaded package shows, checked
+    against the pinned hash before it is shown. The id names the agreement (the same one may come as
+    RTF in one package and as PDF in another), so it is accepted once."""
     pkg = pinned(kind)["package"]
     lic = pkg["licence"]
     with open(package_path(kind), "rb") as f:
@@ -533,7 +542,7 @@ def licence(kind: str) -> tuple[str, str]:
     raw = hdr[lic["start"]:lic["end"]]
     if hashlib.sha256(raw).hexdigest() != lic["sha256"]:
         raise nsis.PackageError("the licence in the package is not the one recorded for it")
-    return rtf_to_text(raw), lic["sha256"]
+    return rtf_to_text(raw), lic.get("id") or lic["sha256"]
 
 
 def extract(kind: str, progress: Optional[Progress] = None,
@@ -573,6 +582,123 @@ def extract(kind: str, progress: Optional[Progress] = None,
                     digests[name] = sha
         _commit(staging, dest, digests, {"version": build["version"], "build": build["build"],
                                          "unpacked_from": exe.name, "sha256": installer_download(kind).sha256})
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    v = verify(kind, dest)
+    if v.usable:
+        exe.unlink(missing_ok=True)                  # the runtime is in place: the package is not kept
+    return v
+
+
+# -- from NGC (Audio Effects) ---------------------------------------------------------------------
+
+def ngc_build(kind: str) -> Optional[dict]:
+    """The pinned build NVIDIA distributes through NGC, if there is one."""
+    try:
+        return next((b for b in manifest()[kind] if "ngc" in b), None)
+    except (KeyError, ManifestMissing):
+        return None
+
+
+def ngc_package_path(kind: str) -> Path:
+    return components.downloads_dir() / ngc_build(kind)["ngc"]["package"]["name"]
+
+
+def fetch_ngc_package(kind: str, key: str, progress: Optional[Progress] = None,
+                      cancelled: Callable[[], bool] = lambda: False) -> Path:
+    pkg = ngc_build(kind)["ngc"]["package"]
+    return ngc.fetch_file(pkg["path"], key, ngc_package_path(kind), pkg["size"], pkg["sha256"],
+                          f"downloading {pkg['name']}", progress, cancelled)
+
+
+def _zip_member(z: zipfile.ZipFile, member: str, size: int, sha: str, out_path: Path,
+                cancelled: Callable[[], bool] = lambda: False) -> None:
+    """One file out of a checked package: at most `size` bytes, and exactly the pinned ones."""
+    info = z.getinfo(member)
+    if info.file_size != size:
+        raise nsis.PackageError(f"{member} in the package is not the pinned file")
+    h, n = hashlib.sha256(), 0
+    with z.open(info) as src, open(out_path, "wb") as out:
+        while chunk := src.read(min(1 << 22, size + 1 - n)):
+            if cancelled():
+                raise components.Cancelled()
+            n += len(chunk)
+            if n > size:
+                raise nsis.PackageError(f"{member} unpacks to more than its pinned size")
+            h.update(chunk)
+            out.write(chunk)
+    if n != size or h.hexdigest() != sha:
+        raise nsis.PackageError(f"{member} in the package is not the pinned file")
+
+
+def ngc_available(kind: str) -> bool:
+    """Whether the setup can get this runtime from NGC (with the user's NGC key) on this computer."""
+    return sys.platform == "win32" and ngc_build(kind) is not None
+
+
+def ngc_licence(kind: str) -> tuple[bytes, str]:
+    """(PDF, licence id) of the licence in the downloaded NGC package, checked before it is shown."""
+    build = ngc_build(kind)
+    lic, docs = build["ngc"]["licence"], build["ngc"]["docs"]
+    sha, size, member = docs[lic["file"]]
+    with zipfile.ZipFile(ngc_package_path(kind)) as z:
+        info = z.getinfo(member)
+        if info.file_size != size:
+            raise nsis.PackageError("the licence in the package is not the pinned one")
+        with z.open(info) as f:
+            data = f.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+        raise nsis.PackageError("the licence in the package is not the pinned one")
+    return data, lic.get("id") or sha
+
+
+def install_from_ngc(kind: str, key: str, progress: Optional[Progress] = None,
+                     cancelled: Callable[[], bool] = lambda: False) -> Verdict:
+    """After the user accepted the package's licence: the runtime's libraries from the downloaded
+    package and its models from NGC, each checked, into this user's data folder; then the package
+    is deleted. The key is used for NGC's model listings only."""
+    build = ngc_build(kind)
+    spec = build["ngc"]
+    exe = fetch_ngc_package(kind, key, progress, cancelled)      # the pinned package, hashed again
+    need = sum(size for _, size in build["files"].values())
+    dest = private_dir(kind)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(dest.parent).free < need + (256 << 20):
+        raise IOError(f"setting up NVIDIA {NAMES[kind]} needs {need / 1e9:.1f} GB free on that drive")
+    staging = dest.with_name(dest.name + ".unpacking")
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    digests = {}
+    try:
+        with zipfile.ZipFile(exe) as z:
+            for name, member in spec["members"].items():
+                sha, size = build["files"][name]
+                target = _inside(staging, name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if progress:
+                    progress(f"unpacking {name}", 0, 0)
+                _zip_member(z, member, size, sha, target, cancelled)
+                digests[name] = sha
+            for name, (sha, size, member) in spec["docs"].items():
+                _zip_member(z, member, size, sha, _inside(staging, name), cancelled)
+        listings: dict[str, dict] = {}
+        for name, path in spec["models"].items():
+            sha, size = build["files"][name]
+            files = listings.get(path) or listings.setdefault(path, ngc.model_files(path, key))
+            base = name.rsplit("/", 1)[-1]
+            if base not in files:
+                raise ngc.NgcError(f"NGC no longer lists {base}")
+            url, listed = files[base]
+            if listed != sha:
+                raise ngc.NgcError(f"NGC lists a different {base} than the pinned one")
+            target = _inside(staging, name)
+            ngc.fetch(url, target, size, sha, f"downloading {base}", progress, cancelled)
+            digests[name] = sha
+        _commit(staging, dest, digests, {"version": build["version"], "build": build["build"],
+                                         "from": "NGC", "package": spec["package"]["name"],
+                                         "sha256": spec["package"]["sha256"]})
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise

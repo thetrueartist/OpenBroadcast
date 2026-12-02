@@ -49,6 +49,8 @@ def sha256(p: Path) -> str:
 
 
 LICENCE_DOCS = ("ThirdPartyLicenses.txt", "NVIDIA Maxine EULA.pdf")
+#: the agreement, whichever form a package carries it in (accepted once for every runtime it covers)
+LICENCE_ID = "nvidia-sla-2024-06-05+ai-product-terms-2024-06-13"
 LICENCE_TITLE = ("NVIDIA Software License Agreement (v. June 5, 2024) with the Product-Specific Terms for "
                  "NVIDIA AI Products (v. June 13, 2024)")
 
@@ -124,7 +126,7 @@ def package_plan(exe: Path, x: Path, files: dict[str, list]) -> dict:
         sys.exit(f"{exe.name}: expected exactly one licence document in the header")
     start = hdr.find(b"{\\rtf")
     end = hdr.find(b"\x00", start)
-    plan["licence"] = {"title": LICENCE_TITLE, "start": start, "end": end,
+    plan["licence"] = {"id": LICENCE_ID, "title": LICENCE_TITLE, "start": start, "end": end,
                        "sha256": hashlib.sha256(hdr[start:end]).hexdigest()}
     return plan
 

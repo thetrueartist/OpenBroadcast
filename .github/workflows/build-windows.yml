@@ -98,6 +98,7 @@ jobs:
           if ($c.translator_version -notmatch "^0\.") { throw "the bundled translator did not run: $($c.translator_version)" }
           if (-not ($c.nvidia_builds -is [int] -or $c.nvidia_builds -is [long]) -or $c.nvidia_builds -lt 3) { throw "the NVIDIA build list is not usable in the bundle: $($c.nvidia_builds)" }
           if (-not ($c.cpp_runtime -contains "msvcp140.dll")) { throw "the bundle lacks msvcp140.dll, which NVIDIA's libraries import" }
+          if ($c.pdf_viewer -ne $true) { throw "the bundle cannot show NVIDIA's licence PDF: $($c.pdf_viewer)" }
       - name: Installer (Inno Setup)
         shell: pwsh
         run: |
