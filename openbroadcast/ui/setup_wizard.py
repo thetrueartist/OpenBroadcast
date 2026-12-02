@@ -267,12 +267,12 @@ class SetupWizard(QDialog):
         """Use every runtime that proved genuine and sits where no other user can change it. A folder
         the user set that did not prove genuine is replaced only by one that did; it is never
         cleared silently."""
-        from ..nvidia import trusted_location
+        from ..nvidia import resolved_trusted
         s = {}
         for kind, v in self.verdicts.items():
-            if (v is not None and v.usable and trusted_location(v.path)
-                    and self.engine.state.setting(f"nvidia_{kind}_dir") != v.path):
-                s[f"nvidia_{kind}_dir"] = v.path
+            p = resolved_trusted(v.path) if v is not None and v.usable else None    # saved resolved
+            if p is not None and self.engine.state.setting(f"nvidia_{kind}_dir") != str(p):
+                s[f"nvidia_{kind}_dir"] = str(p)
         if s:
             self.engine.state.update_settings(**s)
 

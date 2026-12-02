@@ -53,34 +53,58 @@ def _protected_roots() -> list:
     return roots
 
 
-def trusted_location(path) -> bool:
-    """Whether NVIDIA's DLLs may be loaded from `path`. A folder another user can write to (a new
-    folder at the root of a drive, for example, which every user may change by default) could hold
-    a planted DLL that would then run as this user, so runtimes are loaded only from protected
-    folders; the setup copies a checked runtime into the data folder when it is anywhere else."""
+def resolved_trusted(path, strict: bool = True) -> Optional[Path]:
+    """The fully resolved form of `path` if it lies in a protected folder, else None. Load from the
+    returned path, never from the one given: a junction or link in the given path (in a folder
+    another user can change) could be re-pointed between this check and the load, but the resolved
+    path lies entirely in folders only this user or an administrator can change."""
     try:
-        p = os.path.normcase(str(Path(path).resolve()))
+        p = Path(path).resolve(strict=strict)
     except (OSError, RuntimeError, ValueError):
-        return False
+        return None
+    pn = os.path.normcase(str(p))
     for root in _protected_roots():
         try:
             r = os.path.normcase(str(Path(root).resolve()))
         except (OSError, RuntimeError, ValueError):
             continue
-        if p == r or p.startswith(r.rstrip(os.sep) + os.sep):
-            return True
-    return False
+        if pn == r or pn.startswith(r.rstrip(os.sep) + os.sep):
+            return p
+    return None
+
+
+def trusted_location(path) -> bool:
+    """Whether NVIDIA's DLLs may be loaded from `path`. A folder another user can write to (a new
+    folder at the root of a drive, for example, which every user may change by default) could hold
+    a planted DLL that would then run as this user, so runtimes are loaded only from protected
+    folders; the setup copies a checked runtime into the data folder when it is anywhere else."""
+    return resolved_trusted(path, strict=False) is not None
 
 
 def _runtime_dir(setting: Optional[str], env_name: str) -> Optional[Path]:
-    """A configured folder only if it is protected (trusted_location); a folder named in the
-    environment, which only this user's own processes can set, as given."""
-    if setting and (Path(setting) / "models").is_dir() and trusted_location(setting):
-        return Path(setting)
+    """A configured folder, resolved, only if it is protected (resolved_trusted); a folder named in
+    the environment, which only this user's own processes can set, as given."""
+    if setting:
+        p = resolved_trusted(setting)
+        if p is not None and (p / "models").is_dir():
+            return p
     env = os.environ.get(env_name)
     if env and (Path(env) / "models").is_dir():
         return Path(env)
     return None
+
+
+def checked_runtime(kind: str, path: str) -> Path:
+    """The folder the worker loads a runtime from: the resolved form of a protected folder, or
+    exactly the folder named in the environment. Anything else is refused, whoever asked."""
+    env = os.environ.get({"afx": ENV_DIR, "vfx": ENV_VFX_DIR, "ar": ENV_AR_DIR}[kind])
+    if env and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(env)):
+        return Path(path)
+    p = resolved_trusted(path)
+    if p is None:
+        raise ValueError(f"{path} is not a folder OpenBroadcast loads NVIDIA's runtimes from: another user of "
+                         f"this computer could change it")
+    return p
 
 
 def runtime_problem(setting: Optional[str], name: str) -> str:

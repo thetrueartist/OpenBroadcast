@@ -80,13 +80,19 @@ class Gpu:
     driver: str = ""
 
 
+def powershell() -> str:
+    """Windows PowerShell by its full path, so that no powershell.exe in the working folder is run."""
+    exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(exe) if exe.is_file() else "powershell"
+
+
 def gpus() -> list[Gpu]:
     """Display adapters with their driver versions (Windows: CIM; elsewhere: the DirectML list or
     nothing). Software adapters are left out."""
     out: list[Gpu] = []
     if sys.platform == "win32":
         try:
-            r = subprocess.run(["powershell", "-NoProfile", "-Command",
+            r = subprocess.run([powershell(), "-NoProfile", "-Command",
                                 "Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion | "
                                 "ConvertTo-Json -Compress"], capture_output=True, text=True, timeout=30,
                                creationflags=0x08000000)

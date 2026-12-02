@@ -13,6 +13,11 @@ then starts the app under ZLUDA with:
     chosen as the audio and video engine. Each effect's card then says which engine runs it.
 
 Nothing is downloaded or built here; --dry-run prints the command and environment.
+
+Developer tool only. The app loads NVIDIA's DLLs from the folders this script names in the
+environment, as given; a folder at the root of a drive (C:\\maxine) can be changed by every user
+of the computer, so use it only on a computer where no one else can sign in. The installed app's
+setup copies a checked runtime into the user's own folder instead.
 """
 from __future__ import annotations
 

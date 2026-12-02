@@ -130,16 +130,18 @@ def _make(kind: str, params: dict):
         if kind == "afx":
             return _FakeAudio(str(params.get("effect_id", "")), runtime)
         return _FakeVideo(runtime)
+    if kind not in METHODS:
+        raise ValueError(f"unknown object kind {kind!r}")
+    from .. import checked_runtime                    # a protected folder, resolved, or refused
+    folder = checked_runtime(kind, runtime)
     if kind == "afx":
         from ..afx import MaxineAudioEffect
-        return MaxineAudioEffect(str(params["effect_id"]), Path(runtime))
+        return MaxineAudioEffect(str(params["effect_id"]), folder)
     if kind == "vfx":
         from ..vfx import MaxineVideo
-        return MaxineVideo(Path(runtime))
-    if kind == "ar":
-        from ..ar import MaxineAR
-        return MaxineAR(Path(runtime))
-    raise ValueError(f"unknown object kind {kind!r}")
+        return MaxineVideo(folder)
+    from ..ar import MaxineAR
+    return MaxineAR(folder)
 
 
 def _info(obj) -> dict:

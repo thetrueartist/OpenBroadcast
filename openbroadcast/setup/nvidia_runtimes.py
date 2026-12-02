@@ -36,12 +36,12 @@ import shutil
 import subprocess
 import sys
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from ..core.paths import data_dir
-from ..nvidia import trusted_location
+from ..nvidia import resolved_trusted
 from . import components
 
 Progress = Callable[[str, int, int], None]
@@ -253,7 +253,7 @@ def _nvidia_signed(p: Path) -> tuple[bool, str]:
            "[pscustomobject]@{Status=[string]$s.Status; Subject=[string]$s.SignerCertificate.Subject} | "
            "ConvertTo-Json -Compress")
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+        r = subprocess.run([components.powershell(), "-NoProfile", "-NonInteractive", "-Command", cmd],
                            capture_output=True, text=True, timeout=60, creationflags=0x08000000,
                            env={**os.environ, "OB_SIGNED_FILE": str(p)})
         d = json.loads(r.stdout or "{}")
@@ -358,8 +358,11 @@ def secure(kind: str, v: Verdict, progress: Optional[Progress] = None,
     one already, otherwise a copy in this user's data folder of exactly the files of NVIDIA's pinned
     build, each hashed again while it is copied (so nothing changed or added in the original folder
     after it was checked is ever copied). Returns the verdict for the folder to use."""
-    if not v.usable or trusted_location(v.path):
+    if not v.usable:
         return v
+    protected = resolved_trusted(v.path)
+    if protected is not None:                       # used where it is, under its resolved name
+        return v if str(protected) == v.path else replace(v, path=str(protected))
     build = next(b for b in manifest()[kind] if b["version"] == v.version and b["build"] == v.build)
     src = Path(v.path)
     present = {n: (sha, size) for n, (sha, size) in build["files"].items() if (src / n).is_file()}

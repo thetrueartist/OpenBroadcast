@@ -22,6 +22,13 @@ import re
 import subprocess
 from pathlib import Path
 
+
+def _system32(exe: str) -> str:
+    """A Windows tool by its full path, so that no program of that name in the working folder runs."""
+    p = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / exe
+    return str(p) if p.is_file() else exe.removesuffix(".exe")
+
+
 COUNTERS = (r"\GPU Adapter Memory(*)\Dedicated Usage", r"\GPU Engine(*)\Utilization Percentage")
 _ENGINE = re.compile(r"GPU Engine\((?P<inst>[^)]*)\)\\Utilization Percentage", re.I)
 _ADAPTER = re.compile(r"GPU Adapter Memory\((?P<inst>[^)]*)\)\\Dedicated Usage", re.I)
@@ -43,7 +50,7 @@ class GpuSampler:
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             self.proc = subprocess.Popen(
-                ["typeperf", *COUNTERS, "-si", str(self.interval_s), "-f", "CSV", "-o",
+                [_system32("typeperf.exe"), *COUNTERS, "-si", str(self.interval_s), "-f", "CSV", "-o",
                  str(self.csv_path), "-y"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as e:

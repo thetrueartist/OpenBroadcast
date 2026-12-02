@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import pytest
 
@@ -166,7 +167,7 @@ def test_setup_components_verify_configure_and_set_up_in_one_pass(app, engine, m
     # proven, then copied into this user's own folder (other users may change C:\maxine), and the
     # copy is what is saved and used
     private = nvrt.private_dir("vfx")
-    assert engine.state.setting("nvidia_vfx_dir") == str(private)
+    assert Path(engine.state.setting("nvidia_vfx_dir")) == private.resolve()
     assert (private / "NVVideoEffects.dll").read_bytes() == b"lib"
     assert "every file verified" in w.comp_rows["vfx"].text()
     assert "RTX" in w.comp_rows["afx"].text()                                  # not offered, and why

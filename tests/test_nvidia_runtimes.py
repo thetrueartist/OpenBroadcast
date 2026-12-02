@@ -154,9 +154,60 @@ def test_runtimes_outside_protected_folders_are_not_loaded(fake, tmp_path, monke
     (inside / "models").mkdir(parents=True)
     assert afx_runtime_dir(str(outside)) is None
     assert "can be changed by other users" in runtime_problem(str(outside), "Audio Effects")
-    assert afx_runtime_dir(str(inside)) == inside
+    assert afx_runtime_dir(str(inside)) == inside.resolve()
     monkeypatch.setenv("OPENBROADCAST_NVIDIA_AFX", str(outside))
     assert afx_runtime_dir(None) == outside
+
+
+def _link(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as e:          # Windows without the symlink privilege
+        pytest.skip(f"cannot create a directory link here: {e}")
+
+
+def test_a_link_in_an_unprotected_folder_is_resolved_before_anything_is_loaded(fake, tmp_path):
+    """Another user who can change C:\\maxine could point a junction there at the user's own copy
+    (so that the check passes) and re-point it at their DLLs before the worker loads them. The
+    resolved folder is what is returned, saved and loaded, so re-pointing the link changes
+    nothing; and the worker refuses any folder that is not protected, whoever asked."""
+    from openbroadcast.core.paths import data_dir
+    from openbroadcast.nvidia import afx_runtime_dir, checked_runtime
+    mine = data_dir() / "runtimes" / "afx"
+    (mine / "models").mkdir(parents=True)
+    evil = tmp_path / "evil"
+    (evil / "models").mkdir(parents=True)
+    link = tmp_path / "drive" / "maxine" / "afx-ampere"
+    _link(link, mine)
+    got = afx_runtime_dir(str(link))
+    assert got == mine.resolve() and got != link
+    link.unlink()                                         # re-pointed after the check
+    _link(link, evil)
+    assert got == mine.resolve() and checked_runtime("afx", str(got)) == mine.resolve()
+    with pytest.raises(ValueError, match="another user"):
+        checked_runtime("afx", str(link))
+    with pytest.raises(ValueError, match="another user"):
+        checked_runtime("afx", str(evil))
+
+
+def test_secure_returns_the_resolved_folder_for_a_link_to_a_protected_one(fake, tmp_path, monkeypatch):
+    monkeypatch.setenv("ProgramW6432", str(tmp_path / "pf"))
+    installed = _runtime(tmp_path / "pf" / nvrt.PROGRAM_FILES["vfx"])
+    link = tmp_path / "drive" / "maxine" / "video" / "vfx"
+    _link(link, installed)
+    v = nvrt.secure("vfx", nvrt.verify("vfx", link))
+    assert Path(v.path) == installed.resolve() and v.usable
+    assert not nvrt.private_dir("vfx").exists()
+
+
+def test_the_worker_refuses_a_folder_that_is_not_protected(fake, tmp_path, monkeypatch):
+    from openbroadcast.nvidia.worker import server
+    monkeypatch.delenv(server.FAKE_ENV, raising=False)
+    (tmp_path / "planted" / "models").mkdir(parents=True)
+    for kind in ("afx", "vfx", "ar"):
+        with pytest.raises(ValueError, match="another user"):
+            server._make(kind, {"runtime": str(tmp_path / "planted"), "effect_id": "denoiser"})
 
 
 def test_secure_copies_exactly_the_pinned_files_into_the_private_folder(fake, tmp_path):
@@ -187,7 +238,7 @@ def test_secure_leaves_protected_and_unusable_runtimes_alone(fake, tmp_path, mon
     monkeypatch.setenv("ProgramW6432", str(tmp_path / "pf"))
     installed = _runtime(tmp_path / "pf" / nvrt.PROGRAM_FILES["vfx"])
     v = nvrt.verify("vfx", installed)
-    assert nvrt.secure("vfx", v) is v
+    assert Path(nvrt.secure("vfx", v).path) == installed.resolve()          # used where it is
     bad = _runtime(tmp_path / "bad", {**FILES, "NVCVImage.dll": b"image librarY"})
     vb = nvrt.verify("vfx", bad)
     assert nvrt.secure("vfx", vb) is vb and not nvrt.private_dir("vfx").exists()
@@ -226,7 +277,7 @@ def test_install_runs_nvidias_installer_then_finds_what_it_installed(fake, tmp_p
     monkeypatch.setenv("ProgramW6432", str(pf))
     v = nvrt.install("vfx", "amd")
     assert ran == [exe] and v.status == nvrt.VERIFIED
-    assert Path(v.path) == pf / nvrt.PROGRAM_FILES["vfx"]
+    assert Path(v.path) == (pf / nvrt.PROGRAM_FILES["vfx"]).resolve()
     assert not exe.exists()                                  # installed: the installer is not kept
 
 
