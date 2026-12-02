@@ -25,7 +25,7 @@ v. October 14, 2025); the CUDA Toolkit EULA
 | Component | Ship in installer | Wizard may download | Restriction on execution |
 |---|---|---|---|
 | Patched ZLUDA (our build of `eb89ae3` + patches) | yes (MIT or Apache-2.0, with LLVM's Apache-2.0 with LLVM exception) | n/a | none |
-| NvidiaTranslator executable (owner's code, MIT; Python, NumPy, PyInstaller bootloader) | yes | n/a | none |
+| NvidiaTranslator executable (the project's own code, MIT; Python, NumPy, PyInstaller bootloader) | yes | n/a | none |
 | TheRock ROCm/HIP runtime for gfx120X | yes, with notices (MIT; components MIT, Apache-2.0, NCSA) | yes | none known |
 | AMD Adrenalin driver | no (AMD's driver licence) | user installs from AMD | n/a |
 | Unity Capture virtual camera | yes (MIT, bundled with its licence) | n/a | none |
@@ -192,7 +192,7 @@ federal law (§15).
   read from their own headers, do three things: show NVIDIA's licence, copy the files to
   `Program Files\NVIDIA Corporation\NVIDIA Video Effects` (or `NVIDIA AR SDK`), and add registry
   entries and run `setpaths.exe`. Reading the runtime files out of the package instead bypasses no
-  check; OpenBroadcast shows the licence page itself (owner decision, December 2026, below).
+  check; OpenBroadcast shows the licence page itself (decided December 2026, below).
 - **Model encryption.** The `.trtpkg` models are AES-256-CBC encrypted containers, established
   statically ([compat-research.md](compat-research.md)). Only NVIDIA's own runtime decrypts them,
   inside its own process. OpenBroadcast never decrypts, extracts or reads the models' contents; it
@@ -226,12 +226,12 @@ one setup.
   the Audio Effects installer.
 - **The developer test tools** in `compat/` (`setup_amd_test.py`, `video_matrix.py`) do unpack the
   installers, including Audio Effects, with 7-Zip, which never reaches the Audio Effects installer's
-  check. The owner has decided to keep them as developer and testing tools only, outside the
+  check. They are kept as developer and testing tools only, outside the
   application and its installer.
 
 ## Hosting NVIDIA's runtimes on OpenBroadcast's releases
 
-Investigated December 2026 at the owner's request. The aim was packages of NVIDIA's original files on
+Investigated December 2026. The aim was packages of NVIDIA's original files on
 OpenBroadcast's own GitHub Releases, so that the setup would need no NVIDIA account, NGC key,
 installer or administrator rights. The packages would be built only from files NVIDIA publishes, and
 would carry NVIDIA's licence and notices.
@@ -280,7 +280,7 @@ carry the same Agreement and Product-Specific Terms.
   else (December 2026).
 
 Until permission is established, OpenBroadcast's releases contain no NVIDIA file, and the setup keeps
-acquiring NVIDIA's own packages from NVIDIA (owner's decision, December 2026).
+acquiring NVIDIA's own packages from NVIDIA.
 
 ## nvdisasm: what the CUDA EULA says
 
@@ -301,7 +301,7 @@ way.
 
 **Three different things**
 - **NVIDIA's licence is a contract.** Its restrictions bind those who accept it: each user who
-  accepts it in the setup, and the owner, who accepted it to download and test. Breach gives NVIDIA
+  accepts it in the setup, and the developer, who accepted it to download and test. Breach gives NVIDIA
   contract remedies against that person, including ending the licence. The terms are not statutory
   prohibitions, and they bind no one who has not accepted them.
 - **Copyright is statute.** NVIDIA's runtimes and models are NVIDIA's works. The restricted acts that
@@ -389,9 +389,8 @@ way.
 8. **Competition law.** Whether tying the runtimes to NVIDIA hardware is an abuse of dominance
    (Competition Act 1998, Chapter II) is a question for regulators. The project does not rely on it.
 
-**How the project proceeds** (owner's decisions, December 2026)
-- These questions are recorded here and not reopened in every session.
-- They do not block work on the independent compatibility technology: the ZLUDA patches,
+**How the project proceeds** (December 2026)
+- The open questions do not block work on the independent compatibility technology: the ZLUDA patches,
   NvidiaTranslator, the worker and hardware validation.
 - Redistribution permission is not established, so the setup keeps acquiring NVIDIA's files from
   NVIDIA (above).
@@ -417,8 +416,7 @@ way.
 
 ## What the setup automates, and what it cannot
 
-The owner decided (December 2026) that the setup should do every permitted step itself and keep the
-user's part to what only the user can do. Three kinds of limit are kept apart:
+The setup does every permitted step itself and keeps the user's part to what only the user can do. Three kinds of limit are kept apart:
 
 - **Licence restrictions** are terms of NVIDIA's licences. No automation, setting or consent in
   OpenBroadcast changes them, and the setup does not pretend otherwise.
@@ -428,8 +426,7 @@ user's part to what only the user can do. Three kinds of limit are kept apart:
 - **The user's own acts**: accepting NVIDIA's licence and allowing an installer to change the
   system are decisions only the user can make.
 
-A second owner decision (December 2026) is that OpenBroadcast should be self-contained, needing no
-administrator rights and making no machine-wide changes where that can be avoided. The Video Effects
+OpenBroadcast is also meant to be self-contained, needing no administrator rights and making no machine-wide changes where that can be avoided. The Video Effects
 and AR packages are therefore unpacked into the user's own folder after the user accepts the licence
 they carry, instead of running NVIDIA's installers. Those packages make no hardware check, so this
 works around no technical measure. The Audio Effects installer, which does check the GPU, is still
