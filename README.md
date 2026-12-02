@@ -16,10 +16,11 @@ counted as NVIDIA's.
 > stand-ins, interpreters) but **has not yet run on an AMD GPU**. The in-app hardware test is how it
 > gets validated. Until then nothing here claims that NVIDIA's models produce correct results on AMD.
 
-> **Licensing.** NVIDIA licenses its runtimes for systems with NVIDIA GPUs only and does not allow
-> them to be redistributed; translating NVIDIA's GPU code for another platform is also restricted by
-> NVIDIA's licences. OpenBroadcast ships none of NVIDIA's files: the setup downloads NVIDIA's own
-> installers from NVIDIA and opens them, and you accept NVIDIA's licence there. Running NVIDIA's
+> **Licensing.** NVIDIA licenses its runtimes to run on systems with NVIDIA GPUs only, and allows them
+> to be redistributed inside an application only within that scope; translating NVIDIA's GPU code for
+> another platform is also restricted by NVIDIA's licences. OpenBroadcast ships and hosts none of
+> NVIDIA's files: the setup downloads NVIDIA's own packages from NVIDIA, shows you NVIDIA's licence
+> and sets them up only once you accept it. Running NVIDIA's
 > runtimes on an AMD GPU is outside that licence; whether you may do so depends on your
 > circumstances and local law. Details, including exactly what the setup cannot automate and why:
 > [docs/licensing.md](docs/licensing.md). On an NVIDIA GPU none of this applies.

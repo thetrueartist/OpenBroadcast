@@ -13,7 +13,9 @@ user to its terms, including the restrictions, and does not widen them.
 
 Sources read for this page (December 2026): the NVIDIA Software License Agreement (v. June 5, 2024)
 and the Product-Specific Terms for NVIDIA AI Products (June 13, 2024), both shipped inside NVIDIA's
-Audio Effects 1.6.1.2 installer (`EULA.txt`, `nv/*.pdf`); the CUDA Toolkit EULA
+Audio Effects 1.6.1.2 installer (`EULA.txt`, `nv/*.pdf`); the current versions of both on NVIDIA's
+website (read 2 December 2026: the Agreement v. January 30, 2025, and the Product-Specific Terms
+v. October 14, 2025); the CUDA Toolkit EULA
 (docs.nvidia.com/cuda/eula, last updated January 26, 2026, and the `LICENSE` inside
 `cuda_nvdisasm-linux-x86_64-12.6.77`); the installer's own manifest (`nv/AudioFXSDK.nvi`); TheRock's
 `LICENSE`; ZLUDA's `LICENSE-APACHE` and `LICENSE-MIT`.
@@ -27,7 +29,7 @@ Audio Effects 1.6.1.2 installer (`EULA.txt`, `nv/*.pdf`); the CUDA Toolkit EULA
 | TheRock ROCm/HIP runtime for gfx120X | yes, with notices (MIT; components MIT, Apache-2.0, NCSA) | yes | none known |
 | AMD Adrenalin driver | no (AMD's driver licence) | user installs from AMD | n/a |
 | Unity Capture virtual camera | yes (MIT, bundled with its licence) | n/a | none |
-| NVIDIA Audio/Video Effects and AR runtimes, their models and the TensorRT, cuBLAS, cuFFT and NVRTC libraries inside them | **not shipped**: NVIDIA's licence permits distribution only within conditions OpenBroadcast does not meet (below) | yes: NVIDIA's own packages from NVIDIA's public download server; Video Effects and AR unpacked on the user's computer after the user accepts NVIDIA's licence, Audio Effects (NVIDIA GPUs only) through NVIDIA's installer | **yes**: see below |
+| NVIDIA Audio/Video Effects and AR runtimes, their models and the TensorRT, cuBLAS, cuFFT and NVRTC libraries inside them | **not shipped or hosted**: NVIDIA's licence permits distribution in an application only for NVIDIA Platforms, and not at all for the NGC copy (below) | yes: NVIDIA's own packages from NVIDIA's public download server; Video Effects and AR unpacked on the user's computer after the user accepts NVIDIA's licence, Audio Effects (NVIDIA GPUs only) through NVIDIA's installer | **yes**: see below |
 | `nvdisasm` (CUDA Toolkit) | **no** (not in Attachment A; developer tools are "for your internal use only") | yes: NVIDIA's public archive, from which the setup keeps `nvdisasm.exe` and its `LICENSE` | **yes**: see below |
 | 7-Zip | not used by the application | n/a | none |
 
@@ -51,6 +53,16 @@ versions. The pinned 2025 packages do not ship it: they ship the 2024 documents 
 the terms they are offered under. The 2021 terms are summarised below for comparison, because they
 are still published and often cited.
 
+The Agreement takes in the *current* Product-Specific Terms: "the then-current terms that apply to a
+particular Software Offering, which are incorporated into this Agreement by reference" (§17.34 in
+2024, §17.35 in 2025). The current ones (v. October 14, 2025) amend and restate:
+- the grant (§1.1);
+- its limits (§1.2);
+- the requirements (§1.7);
+- all of the limitations (§8).
+
+Both versions are quoted below. They give the same answers to every question on this page.
+
 Three questions are kept apart: may the files be **redistributed**, where are they **licensed to
 run**, and do they carry **technical access controls**.
 
@@ -72,6 +84,18 @@ distribute, modify, or create derivative works of any portion of the Software, i
 limitation, in any publicly accessible software repositories". The Software may also not be
 distributed "on a stand-alone basis".
 
+**Current terms (v. October 14, 2025).**
+- **The grant** is to "sublicense and distribute the Software, Derivative Samples and Derivative
+  Models as part of a Customer Product" (§1.1.3).
+- **The application** "must be a Compatible Application" (§1.2.1). A Customer Product is "a service
+  hosted by Customer or Customer's Compatible Applications" (Agreement §17.12).
+- **The requirements** (§1.7) are now three:
+  - an NVIDIA notice in distributed derivative source;
+  - usage reports on request;
+  - administering end users' licences.
+- **The restated §8.5** keeps the words about public repositories, which apply only "Except as
+  expressly granted". It drops the sentence on stand-alone distribution.
+
 **2021 terms.** The Supplement §2 makes "any portion of the SDK other than the audio/video data
 samples" distributable, under the base agreement's §1.1(iii) and §1.2:
 - "as incorporated in object code format into a software application";
@@ -80,30 +104,61 @@ samples" distributable, under the base agreement's §1.1(iii) and §1.2:
 - on terms "consistent with the terms of this Agreement".
 
 So redistribution is **conditionally permitted**, not prohibited outright. An earlier version of
-this document said otherwise and was wrong. OpenBroadcast still does not ship NVIDIA's files,
-because it does not meet the conditions:
+this document said otherwise and was wrong.
 
-- **Platform scope.** Both grants sit inside it (next section). The 2021 Supplement §1 licenses the
-  SDK "to develop applications only for use in systems with NVIDIA GPUs", and the 2024 terms license
-  NVIDIA's proprietary software "only to run on NVIDIA Platforms". Distributing the runtimes for the
-  AMD path would be distribution for a use the licence does not cover.
-- **Public repository.** OpenBroadcast's repository is public and MIT-licensed. NVIDIA's files in it
-  would be in a "publicly accessible software repository" (§8.5), and MIT terms are not "at least as
-  protective" as NVIDIA's (§1.7.4).
-- **An owner decision.** Whether a release installer that bundled them for NVIDIA GPUs only would be
-  distribution "in Compatible Applications" is for the owner to decide, along with the §1.7
-  obligations: protective end-user terms for those files, misuse notification and usage reports.
+Publishing on a public site is not in itself the obstacle. That earlier version also said it was,
+and overstated it. A package of the runtime that OpenBroadcast published on its own releases, for the
+application to download, would be distribution "as part of a Customer Product" (current §1.1.3) or
+"in Compatible Applications" (2024 §1.1.3). §8.5's words on public repositories apply only outside
+that grant. Under the 2024 terms, the "at least as protective" requirement (§1.7.4) is met by
+publishing NVIDIA's files under NVIDIA's own licence, not the repository's MIT licence.
 
-Until then nothing of NVIDIA's is published, and each user's computer downloads NVIDIA's own package
-from NVIDIA.
+OpenBroadcast still does not publish NVIDIA's files, for these reasons:
+
+- **Platform scope.** Every grant is "subject to the terms of the Agreement", including the hardware
+  restriction (next section). The 2021 Supplement §1 licenses the SDK "to develop applications only
+  for use in systems with NVIDIA GPUs". The 2024 and current terms license NVIDIA's proprietary
+  software only to run on NVIDIA Platforms. What OpenBroadcast could sublicense to its users is a
+  right to run the runtimes on NVIDIA GPUs. A package published for the AMD path would be
+  distribution for a use no grant covers.
+- **The Developer Program copy.** The Audio Effects 1.6.1.7 package and models come from NGC through
+  the Developer Program. That is a personal licence for §1.1.1 only, "not for use, distribution or
+  deployment in production" (current §1.2.8; 2024 §1.2.6). OpenBroadcast cannot distribute them for
+  any GPU.
+- **The Audio Effects installer's GPU check.** The only public, account-free source of Audio Effects
+  is NVIDIA's installer, which refuses non-RTX GPUs. Publishing its files for the computers it refuses
+  would defeat that check (§8.7, section 3 below).
+
+Hosting is examined component by component in
+[Hosting NVIDIA's runtimes on OpenBroadcast's releases](#hosting-nvidias-runtimes-on-openbroadcasts-releases).
+Nothing of NVIDIA's is published, and each user's computer downloads NVIDIA's own package from
+NVIDIA.
 
 ### 2. Hardware restriction: where the runtimes are licensed to run
 
-- **2024 §8.2:** "The Software, Derivative Samples and Derivative Models may run on any computing
-  system, except that NVIDIA proprietary software governed by this Agreement (such as drivers, CUDA
-  and TensorRT software) is licensed only to run on NVIDIA Platforms. For clarity, NVIDIA proprietary
-  software may be present on systems without NVIDIA GPUs, if not running on such systems." An NVIDIA
-  Platform is "a system with NVIDIA GPUs or NVIDIA CPUs" (§17.26).
+- **Current §8.2 and §8.15.** §8.2 now reads: "Product-Specific Terms may indicate that NVIDIA
+  proprietary Software, Derivative Samples and Derivative Models are licensed only to run on NVIDIA
+  Platforms."
+
+  The AI Product-Specific Terms, the same document that grants redistribution, do so in their
+  restated §8.15: "The following proprietary Software components are licensed only to run on
+  systems with NVIDIA Platforms: NVIDIA software development kits (such as CUDA toolkit, TensorRT,
+  cuDNN) and NVIDIA drivers."
+
+  The Maxine runtimes fall inside that on any reading:
+  - **They are NVIDIA software development kits.** NVIDIA publishes them as the Audio Effects, Video
+    Effects and AR SDKs. The Agreement calls software NVIDIA offers to the public free of charge
+    "Free SDKs" (Agreement v. January 30, 2025, §17.22).
+  - **Each contains components §8.15 names:** TensorRT (`nvinfer_10.dll`) and CUDA Toolkit
+    libraries. These are cuBLAS, cuFFT and NVRTC, plus NPP and the CUDA runtime in Video Effects and
+    AR.
+  - **Their models are TensorRT engines** that only TensorRT runs.
+- **2024 §8.2 (the version the packages ship):** "The Software, Derivative Samples and Derivative
+  Models may run on any computing system, except that NVIDIA proprietary software governed by this
+  Agreement (such as drivers, CUDA and TensorRT software) is licensed only to run on NVIDIA
+  Platforms. For clarity, NVIDIA proprietary software may be present on systems without NVIDIA
+  GPUs, if not running on such systems." An NVIDIA Platform is "a system with NVIDIA GPUs or NVIDIA
+  CPUs" (§17.26).
 - **2021 Supplement §1:** "The SDK is licensed for you to develop applications only for use in
   systems with NVIDIA GPUs."
 - **Related 2024 terms that bear on the AMD path:**
@@ -113,9 +168,13 @@ from NVIDIA.
   - §8.11: no reverse engineering, decompiling or disassembling "any portion of the output generated
     using the NVIDIA proprietary software for the purpose of translating such output artifacts to
     target a non-NVIDIA Platform". Translating the runtime's GPU code for an AMD GPU is that act.
+    The current §8.11 is wider. It covers "any portion of the output generated using an NVIDIA
+    proprietary software development kit (e.g., NVIDIA CUDA toolkit), including their development
+    tools and compilers", whatever the purpose.
   - §8.4: no reverse engineering of binaries.
 
-Having the files on an AMD computer is within §8.2 ("may be present"); running them there is not.
+Having the files on an AMD computer is within the licence: 2024 §8.2 says they "may be present", and
+current §8.15 restricts only where they run. Running them there is not within it.
 That is the licence's position however the files arrive (NVIDIA's installer, unpacking, a copy from
 another PC), and no consent screen in OpenBroadcast changes it. Governing law: Delaware and US
 federal law (§15).
@@ -169,6 +228,58 @@ one setup.
   check. The owner has decided to keep them as developer and testing tools only, outside the
   application and its installer.
 
+## Hosting NVIDIA's runtimes on OpenBroadcast's releases
+
+Investigated December 2026 at the owner's request. The aim was packages of NVIDIA's original files on
+OpenBroadcast's own GitHub Releases, so that the setup would need no NVIDIA account, NGC key,
+installer or administrator rights. The packages would be built only from files NVIDIA publishes, and
+would carry NVIDIA's licence and notices.
+
+| Component (pinned build) | Official source | Grant to redistribute | Licensed to run on an AMD GPU | Host on OpenBroadcast's releases for the AMD path? |
+|---|---|---|---|---|
+| Video Effects 0.7.6 and AR 0.8.7: libraries and models | NVIDIA's public packages, no account (a Free SDK) | yes, as part of a Compatible Application (§1.1.3, §1.2.1, §1.7) | no (current §8.15; 2024 §8.2) | **no**: it would be distribution for a use no grant covers. It would also gain nothing: the setup already gets them from NVIDIA without an account, an installer or administrator rights |
+| Audio Effects 1.6.1.2: libraries and models | NVIDIA's public installer, no account; refuses non-RTX GPUs | yes, for NVIDIA Platforms | no (current §8.15; 2024 §8.2) | **no**: as above. Publishing its files for the GPUs its installer refuses would also defeat that check (§8.7) |
+| Audio Effects 1.6.1.7: libraries and models | NGC, Developer Program account | **none**: a personal licence for §1.1.1, "not for use, distribution or deployment in production" (current §1.2.8; 2024 §1.2.6) | no | **no**, for any GPU |
+| TensorRT inside them (`nvinfer_10`, plugins, ONNX parser) | as above | yes, as part of the runtime | no: named in §8.15 | **no** |
+| CUDA Toolkit libraries inside them (cuBLAS, cuBLASLt, cuFFT, NVRTC, CUDA runtime, NPP) | as above; NVIDIA also publishes CUDA libraries on its public redistributable server | yes (§1.1.3; CUDA EULA Attachment A) | no: named in §8.15; CUDA EULA §2.1 | **no** |
+| VPI (`nvvpi2.dll`, AR) | as above | yes, as part of the runtime | no: an NVIDIA SDK (§8.15) | **no** |
+| `libcrypto-3-x64.dll` (OpenSSL 3.0.10, in every package) | as above | yes: OpenSSL's Apache-2.0 licence (a Separate Component, §6.1) | yes | permitted, but of no use without the rest |
+
+**What this establishes**
+- **Redistribution is permitted, within limits.** NVIDIA's terms would let an application carry the
+  public Video Effects, AR and Audio Effects runtimes for use on NVIDIA GPUs, including from its own
+  release page.
+- **The hardware restriction sits in the same terms that grant redistribution.** It covers every
+  NVIDIA component of these runtimes. The grant is "subject to the terms of the Agreement" (§1.1),
+  and OpenBroadcast can sublicense only what it holds. No package it published could carry a licence
+  to run these files on an AMD GPU.
+- **The release channel does not matter.** NVIDIA's terms do not distinguish a project's own release
+  page from any other way of distributing.
+- **Other projects prove nothing about AMD.** Another project publishing NVIDIA's files on its
+  releases shows how the grant is used for NVIDIA GPUs. It says nothing about running them on AMD
+  GPUs. Nothing here relies on, or uses anything from, another project.
+- **The NGC copy is not distributable at all.**
+
+**What would establish a basis.** Only NVIDIA's written permission. It would have to cover:
+- distributing the runtimes and models for use on non-NVIDIA GPUs;
+- running them there (§8.15);
+- the translation and library substitution the AMD path relies on (§8.4, §8.10, §8.11).
+
+No NVIDIA channel publishes these runtimes under different terms: the public packages and NGC
+carry the same Agreement and Product-Specific Terms.
+
+**Official ways to acquire the files.** These change who downloads them, not where they may run:
+- **Video Effects and AR:** NVIDIA's public packages (already used: no account, no installer, no
+  administrator rights).
+- **Audio Effects on an NVIDIA RTX GPU:** NVIDIA's public installer (already used).
+- **Audio Effects on any other GPU:** only NGC, with an account and key under the Developer Program's
+  terms (already used).
+- **Nowhere else:** `NVAudioEffects.dll` and the Audio Effects models are not published anywhere
+  else (December 2026).
+
+Until NVIDIA gives that permission, OpenBroadcast's releases contain no NVIDIA file, and the setup
+keeps downloading NVIDIA's own packages from NVIDIA.
+
 ## nvdisasm: what the CUDA EULA says
 
 - §1.1.2: "Unless a developer tool is identified in this Agreement as distributable, it is
@@ -201,15 +312,18 @@ access controls.
 1. The installer can bundle ZLUDA, the translator executable, the HIP runtime, the virtual camera
    and the open models. None of them restrict where they run.
 2. NVIDIA's runtimes and `nvdisasm` are not bundled. `nvdisasm` is a developer tool the CUDA EULA
-   keeps for internal use. The runtimes' licences permit distribution only within conditions
-   OpenBroadcast does not meet (above). Their publisher serves them publicly, so each user's
-   computer downloads them from NVIDIA.
-3. Running NVIDIA's runtimes on AMD hardware is outside the scope NVIDIA licenses them for (§8.2),
+   keeps for internal use.
+3. The runtimes' licences permit distribution as part of an application, but only for NVIDIA
+   Platforms, and they do not permit distributing the NGC copy at all
+   ([hosting](#hosting-nvidias-runtimes-on-openbroadcasts-releases)). Their publisher serves them
+   publicly, so each user's computer downloads them from NVIDIA.
+4. Running NVIDIA's runtimes on AMD hardware is outside the scope NVIDIA licenses them for (2024
+   §8.2; current §8.15),
    and the translation and library substitution it relies on are acts the licence prohibits (§8.10,
    §8.11; CUDA §1.2, §2.1). No setting, consent screen or automation in OpenBroadcast removes those
    restrictions; only NVIDIA's permission, or a rule of law that overrides them for a given user,
    can.
-4. On a system with an NVIDIA GPU, the NVIDIA backend is within the licence and none of these
+5. On a system with an NVIDIA GPU, the NVIDIA backend is within the licence and none of these
    restrictions apply.
 
 ## What the setup automates, and what it cannot
@@ -249,5 +363,5 @@ Step-by-step instructions for each component the setup cannot acquire, Audio Eff
 in particular, are in [nvidia-runtimes.md](nvidia-runtimes.md).
 
 On an NVIDIA GPU every step is within NVIDIA's licence. On an AMD GPU the downloads and the
-unpacking work, but running NVIDIA's runtimes there remains outside the licence (item 3 above).
+unpacking work, but running NVIDIA's runtimes there remains outside the licence (item 4 above).
 The setup says so before it downloads anything, in plain terms, and leaves the decision to the user.

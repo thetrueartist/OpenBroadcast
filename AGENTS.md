@@ -102,10 +102,13 @@ A newer NGC version is pinned and validated separately before it is used: a mock
 the modules it loads, translation and gfx1201 compiles. Never request an NGC key for anything else,
 and never put one in the repository or a build.
 
-Downloads are deleted once they are unpacked. NVIDIA's licences permit redistribution only within
-conditions OpenBroadcast does not meet (platform scope, public repository, §1.7 obligations;
-`docs/licensing.md`), so nothing of NVIDIA's goes into the repository, a release or the installer
-unless the owner decides otherwise after establishing the permissions.
+Downloads are deleted once they are unpacked. NVIDIA's licences permit redistribution as part of an
+application, but license the runtimes to run only on NVIDIA Platforms (AI Product-Specific Terms
+§8.15), and the NGC copy is for the user's personal use only (§1.2.8). Hosting them on
+OpenBroadcast's releases for the AMD path was investigated and is not permitted without NVIDIA's
+written permission (`docs/licensing.md`, "Hosting NVIDIA's runtimes on OpenBroadcast's releases").
+So nothing of NVIDIA's goes into the repository, a release or the installer unless the owner
+decides otherwise after establishing the permissions.
 
 The developer test tools in `compat/` that unpack NVIDIA's installers with 7-Zip stay, as
 developer and testing tools only (owner's decision, December 2026), on condition that they are
