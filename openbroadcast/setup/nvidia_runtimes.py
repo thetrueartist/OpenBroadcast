@@ -29,13 +29,23 @@ user's data folder, a protected folder. No administrator rights, nothing outside
 profile, and the package is deleted once the runtime is in place. NVIDIA's Video Effects and AR
 packages make no hardware check, so nothing is worked around by not running them (docs/licensing.md).
 
-From NGC (Audio Effects, any GPU): NVIDIA also distributes the Audio Effects runtime in its NGC
-catalog, as a ZIP and model files, with no installer and no GPU check, to anyone with an NGC
-account (ngc.py: the user's own API key, sent only to NVIDIA's API). The setup downloads NVIDIA's
-1.6.1.7 package, shows the licence it carries, and once the user accepts, takes only the runtime's
-libraries out of it and the models from NGC's model files, each against its pinned SHA-256, into
-this user's data folder. Its libraries and models are byte-identical to the 1.6.1.2 build's, only
-NVAudioEffects.dll differs (docs/nvidia-runtimes.md).
+From OpenBroadcast's releases (Audio Effects, any GPU; the default): NVIDIA's public Audio Effects
+runtime (1.6.1.2), every library and model byte-identical to what NVIDIA's pinned installer
+installs, packaged with NVIDIA's licence and notices (scripts/runtime_package.py) and published on
+OpenBroadcast's GitHub releases. The setup downloads it over HTTPS with no account and no key,
+checks the package against its pinned SHA-256, shows NVIDIA's licence from it (checked against its
+pinned SHA-256), and once the user accepts, takes each file out of it against NVIDIA's pinned
+SHA-256 into this user's data folder, then deletes the package. Nothing in it is run or changed,
+and the route does not depend on the GPU.
+
+From NGC (Audio Effects, the fallback, offered only when OpenBroadcast's package cannot be had):
+NVIDIA also distributes the Audio Effects runtime in its NGC catalog, as a ZIP and model files, with
+no installer and no GPU check, to anyone with an NGC account (ngc.py: the user's own API key, sent
+only to NVIDIA's API). The setup downloads NVIDIA's 1.6.1.7 package, shows the licence it carries,
+and once the user accepts, takes only the runtime's libraries out of it and the models from NGC's
+model files, each against its pinned SHA-256, into this user's data folder. Its libraries and
+models are byte-identical to the 1.6.1.2 build's, only NVAudioEffects.dll differs
+(docs/nvidia-runtimes.md).
 
 Installing (Audio Effects on an NVIDIA GPU): NVIDIA's own installer, downloaded and checked the same
 way, then started so that NVIDIA's installer shows NVIDIA's licence and installs as it always does.
@@ -53,6 +63,8 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
 import zipfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -615,7 +627,10 @@ def fetch_ngc_package(kind: str, key: str, progress: Optional[Progress] = None,
 def _zip_member(z: zipfile.ZipFile, member: str, size: int, sha: str, out_path: Path,
                 cancelled: Callable[[], bool] = lambda: False) -> None:
     """One file out of a checked package: at most `size` bytes, and exactly the pinned ones."""
-    info = z.getinfo(member)
+    try:
+        info = z.getinfo(member)
+    except KeyError:
+        raise nsis.PackageError(f"{member} is not in the package") from None
     if info.file_size != size:
         raise nsis.PackageError(f"{member} in the package is not the pinned file")
     h, n = hashlib.sha256(), 0
@@ -705,6 +720,128 @@ def install_from_ngc(kind: str, key: str, progress: Optional[Progress] = None,
     v = verify(kind, dest)
     if v.usable:
         exe.unlink(missing_ok=True)                  # the runtime is in place: the package is not kept
+    return v
+
+
+# -- from OpenBroadcast's releases (Audio Effects) ------------------------------------------------
+
+class HostedUnavailable(IOError):
+    """OpenBroadcast's package could not be downloaded (not published, or the server not reached).
+    status: the HTTP status (0 for other failures)."""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
+
+
+def hosted_build(kind: str) -> Optional[dict]:
+    """The pinned build OpenBroadcast publishes as its own package, if there is one."""
+    try:
+        return next((b for b in manifest()[kind] if "hosted" in b), None)
+    except (KeyError, ManifestMissing):
+        return None
+
+
+def hosted_available(kind: str) -> bool:
+    """Whether the setup can download this runtime from OpenBroadcast's releases (Windows libraries:
+    on Windows only, whatever the GPU)."""
+    return sys.platform == "win32" and hosted_build(kind) is not None
+
+
+def _release_url(url: str) -> str:
+    """Only an HTTPS link is used (the package is checked against its pin whatever the link)."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" or not u.hostname:
+        raise HostedUnavailable(f"not an HTTPS link: {url}")
+    return url
+
+
+def hosted_download(kind: str) -> components.Download:
+    h = hosted_build(kind)["hosted"]
+    return components.Download(h["name"], _release_url(h["url"]), h["sha256"], h["size"],
+                               h["licence"].get("title") or "NVIDIA Software License Agreement")
+
+
+def hosted_package_path(kind: str) -> Path:
+    return components.downloads_dir() / hosted_build(kind)["hosted"]["name"]
+
+
+def fetch_hosted_package(kind: str, progress: Optional[Progress] = None,
+                         cancelled: Callable[[], bool] = lambda: False) -> Path:
+    """Download OpenBroadcast's package (resuming an interrupted download) and check its SHA-256. A
+    package that cannot be had raises HostedUnavailable; one that is not the pinned file is deleted
+    and raises IOError."""
+    d = hosted_download(kind)
+    try:
+        return components.fetch(d, hosted_package_path(kind), progress, cancelled)
+    except urllib.error.HTTPError as e:
+        raise HostedUnavailable(f"{d.name} could not be downloaded (HTTP {e.code})", e.code) from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        why = getattr(e, "reason", None) or e
+        raise HostedUnavailable(f"{d.name} could not be downloaded ({why})") from None
+
+
+def hosted_licence(kind: str) -> tuple[str, str]:
+    """(text, licence id) of NVIDIA's licence in the downloaded package (the text NVIDIA's installer
+    shows), checked against its pinned SHA-256 before it is shown."""
+    h = hosted_build(kind)["hosted"]
+    lic = h["licence"]
+    sha, size = h["docs"][lic["file"]]
+    with zipfile.ZipFile(hosted_package_path(kind)) as z:
+        try:
+            info = z.getinfo(lic["file"])
+        except KeyError:
+            raise nsis.PackageError("the licence is not in the package") from None
+        if info.file_size != size:
+            raise nsis.PackageError("the licence in the package is not the pinned one")
+        with z.open(info) as f:
+            data = f.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != sha or sha != lic["sha256"]:
+        raise nsis.PackageError("the licence in the package is not the pinned one")
+    return data.decode("utf-8-sig").replace("\r\n", "\n"), lic.get("id") or sha
+
+
+def install_from_hosted(kind: str, progress: Optional[Progress] = None,
+                        cancelled: Callable[[], bool] = lambda: False) -> Verdict:
+    """After the user accepted NVIDIA's licence: every library and model of the pinned build, and
+    NVIDIA's licence documents, out of the downloaded package into this user's data folder, each
+    checked against its pinned SHA-256 and size; then the package is deleted."""
+    build = hosted_build(kind)
+    h = build["hosted"]
+    pkg = fetch_hosted_package(kind, progress, cancelled)       # the pinned package, hashed again
+    items = [(n, sha, size) for n, (sha, size) in build["files"].items()]
+    items += [(n, sha, size) for n, (sha, size) in h["docs"].items() if n in LICENCE_FILES]
+    need = sum(i[2] for i in items)
+    dest = private_dir(kind)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(dest.parent).free < need + (256 << 20):
+        raise IOError(f"setting up NVIDIA {NAMES[kind]} needs {need / 1e9:.1f} GB free on that drive")
+    staging = dest.with_name(dest.name + ".unpacking")
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    label = f"unpacking NVIDIA {NAMES[kind]}"
+    done, digests = 0, {}
+    try:
+        with zipfile.ZipFile(pkg) as z:
+            for name, sha, size in items:
+                target = _inside(staging, name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _zip_member(z, name, size, sha, target, cancelled)
+                done += size
+                if progress:
+                    progress(label, done, need)
+                if name in build["files"]:
+                    digests[name] = sha
+        _commit(staging, dest, digests, {"version": build["version"], "build": build["build"],
+                                         "from": "OpenBroadcast release", "package": h["name"],
+                                         "url": h["url"], "sha256": h["sha256"]})
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    v = verify(kind, dest)
+    if v.usable:
+        pkg.unlink(missing_ok=True)                  # the runtime is in place: the package is not kept
     return v
 
 

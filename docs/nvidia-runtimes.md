@@ -13,7 +13,7 @@ limit exists is in [licensing.md](licensing.md) ("What the setup automates, and 
 | nvdisasm | not needed | downloaded from NVIDIA; `nvdisasm.exe` and its licence kept |
 | Video Effects 0.7.6 | NVIDIA's package downloaded, NVIDIA's licence shown, runtime unpacked | the same |
 | AR 0.8.7 | NVIDIA's package downloaded, NVIDIA's licence shown, runtime unpacked | the same |
-| Audio Effects | NVIDIA's 1.6.1.2 installer downloaded and opened (or, with your NGC key, as on an AMD GPU) | from NVIDIA's NGC catalog with your NGC API key: package and models downloaded, licence shown, runtime unpacked (see below) |
+| Audio Effects | OpenBroadcast's package of NVIDIA's public 1.6.1.2 runtime downloaded from OpenBroadcast's releases, NVIDIA's licence shown, runtime unpacked (see below) | the same |
 
 **Video Effects and AR: no installer, no administrator rights.**
 1. The setup downloads NVIDIA's own packages (2.1 GB) and checks their SHA-256.
@@ -34,12 +34,44 @@ resume where they stopped when you press **Set up automatically** or open the se
 After an update from an older version, the setup opens once more by itself if NVIDIA's Video Effects
 or AR runtime is not set up yet.
 
-## Audio Effects on an AMD GPU
+## Audio Effects: OpenBroadcast's package (any GPU)
 
-NVIDIA's Audio Effects installer checks for an NVIDIA RTX GPU and stops on any other GPU, and
-OpenBroadcast does not work around that check. NVIDIA also distributes Audio Effects through its
-**NGC catalog**, as a ZIP and model files with no installer and no GPU check, to signed-in NVIDIA
-accounts. The setup uses that channel.
+The setup gets Audio Effects from OpenBroadcast's own release, on any GPU, with no NVIDIA account
+and no key. NVIDIA's Audio Effects installer is not used: it refuses GPUs other than NVIDIA RTX ones.
+
+**What is in the package.** `openbroadcast-runtime-afx-1.6.1.2-ampere-r1.zip` (1.1 GB), on the
+release `runtime-afx-1.6.1.2-ampere-r1`:
+- NVIDIA's public Audio Effects 1.6.1.2 runtime (Ampere build): its 7 libraries and 11 models, each
+  byte-identical to the file NVIDIA's installer (`2025-01-21_NVIDIA_AFX_SDK_Win_v1.6.1.2-GA_Ampere.exe`)
+  installs, under the same name;
+- NVIDIA's licence: `EULA.txt` (the text NVIDIA's installer shows), the two PDFs, and
+  `ThirdPartyLicenses.txt`;
+- `NOTICE.txt` and `package.json` (every file's SHA-256).
+
+`scripts/runtime_package.py` makes it from NVIDIA's pinned installer, reproducibly (the same bytes
+every time), and the Runtime package workflow makes, checks and publishes it.
+
+**What the setup does.**
+1. Downloads the package over HTTPS (resuming an interrupted download) and checks its pinned
+   SHA-256 (`openbroadcast/setup/nvidia_runtimes.json`).
+2. Shows NVIDIA's licence from it, checked against its pinned SHA-256. It is the agreement the Video
+   Effects and AR packages carry, so you accept it once for all three.
+3. Once you accept, takes every library, model and licence document out of it, each checked against
+   NVIDIA's pinned SHA-256 and size, into `%LOCALAPPDATA%\openbroadcast\runtimes\afx`.
+4. Checks the folder again and deletes the package.
+
+No installer, no administrator prompt, nothing machine-wide.
+
+**If the package cannot be downloaded** (not published yet, or no connection), the setup says why
+and asks what to do: get Audio Effects from NVIDIA's NGC catalog with your own key (below), open
+NVIDIA's installer (NVIDIA RTX GPUs only), or leave Audio Effects out and run the setup again later.
+It never switches by itself.
+
+## Audio Effects from NVIDIA's NGC catalog (the fallback)
+
+NVIDIA distributes Audio Effects through its **NGC catalog**, as a ZIP and model files with no
+installer and no GPU check, to signed-in NVIDIA accounts. The setup offers it only when
+OpenBroadcast's package cannot be downloaded.
 
 ### What you do
 
@@ -47,7 +79,7 @@ accounts. The setup uses that channel.
    is enough for the effects OpenBroadcast uses.
 2. Open Setup (or Account Settings) › API Keys and choose **Generate Personal Key**, with the NGC
    Catalog service.
-3. When OpenBroadcast's setup asks for it (once, before anything downloads), paste the key.
+3. When the setup offers NGC, paste the key.
 4. Accept NVIDIA's licence when it is shown. Video Effects, AR and Audio Effects carry the same
    agreement, so you accept it once.
 
@@ -100,7 +132,7 @@ development or test purposes" and not for production (§1.2.6 of the Product-Spe
 AI Enterprise covers production use. Running NVIDIA's runtimes on an AMD GPU is outside the licence
 (§8.2), whichever way the files arrive; whether you do it is your decision.
 
-### Without an NGC account
+### A copy already on the computer
 
 The setup also uses an Audio Effects runtime already on the computer. It finds the copy, checks every
 file against either pinned build (1.6.1.2 from the installer, or 1.6.1.7 from NGC) and saves the
@@ -201,7 +233,8 @@ with 12.6.77.
 
 ## Is there an NVIDIA-supported way without an NVIDIA GPU?
 
-Yes, through NGC; see "Audio Effects on an AMD GPU" above. NVIDIA's 1.6.1.2 installer has no
+Yes, through NGC; see "Audio Effects from NVIDIA's NGC catalog" above. (OpenBroadcast's own
+package, the default, is not an NVIDIA channel.) NVIDIA's 1.6.1.2 installer has no
 supported way around its GPU check: NVIDIA documents no option for it, and the installer options
 NVIDIA does document (`-s`, `-n`, extracting with 7-Zip) are for the CUDA Toolkit and the display
 driver. But NVIDIA's NGC catalog (`nvidia/maxine/maxine_windows_audio_effects_sdk`) carries every

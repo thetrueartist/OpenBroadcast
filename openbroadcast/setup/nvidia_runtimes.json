@@ -85,6 +85,38 @@
       "62b0975b7fe2940bfb367e257d734ef1a7cd512fcf3b53a5660082c742b244bb",
       42161152
      ]
+    },
+    "hosted": {
+     "name": "openbroadcast-runtime-afx-1.6.1.2-ampere-r1.zip",
+     "tag": "runtime-afx-1.6.1.2-ampere-r1",
+     "url": "https://github.com/thetrueartist/OpenBroadcast/releases/download/runtime-afx-1.6.1.2-ampere-r1/openbroadcast-runtime-afx-1.6.1.2-ampere-r1.zip",
+     "revision": 1,
+     "size": 1089745092,
+     "sha256": "51b0f6c52883392abda49f9b53b9dfde638b30d8d6d58c711bbe66c866011f32",
+     "docs": {
+      "EULA.txt": [
+       "823340c6130572cbb0a64ae36d49ddf24768291e1a4a40788e8c04239d4d840a",
+       55034
+      ],
+      "NVIDIA-Software-License-Agreement-2024.06.05.pdf": [
+       "6b30455fc298a35988ec7ec245d124e744951c3506487ba5ad1ac1dd631eb34f",
+       535219
+      ],
+      "Product-Specific-Terms-for-AI-Product-2024.06.13.pdf": [
+       "f9aff0f542bcb0ce4ede8ed87dbeda11e59ce1b158728c41353efcdfa0d285ad",
+       429755
+      ],
+      "ThirdPartyLicenses.txt": [
+       "eab8cbd030b932e9c5bec5e5f2aec399b8d8eabe2bc4065ab320d0ca8d949afb",
+       98860
+      ]
+     },
+     "licence": {
+      "file": "EULA.txt",
+      "id": "nvidia-sla-2024-06-05+ai-product-terms-2024-06-13",
+      "title": "NVIDIA Software License Agreement (v. June 5, 2024) with the Product-Specific Terms for NVIDIA AI Products (v. June 13, 2024)",
+      "sha256": "823340c6130572cbb0a64ae36d49ddf24768291e1a4a40788e8c04239d4d840a"
+     }
     }
    },
    {

@@ -83,6 +83,26 @@ def test_a_download_that_does_not_match_its_pin_is_deleted(server, tmp_path):
     assert not (tmp_path / "z.bin").exists() and not (tmp_path / "z.bin.part").exists()
 
 
+def test_a_download_is_cut_off_at_its_pinned_size(server, tmp_path):
+    data = b"z" * 300_000
+    _Handler.payload = data + b"more than was pinned"
+    d = c.Download("big.bin", f"{server}/big.bin", hashlib.sha256(data).hexdigest(), len(data), "test")
+    with pytest.raises(IOError, match="larger than the pinned"):
+        c.fetch(d, tmp_path / "big.bin")
+    assert not (tmp_path / "big.bin").exists() and not (tmp_path / "big.bin.part").exists()
+
+
+def test_a_finished_download_that_was_not_yet_checked_needs_no_request(server, tmp_path):
+    data = b"done" * 10_000
+    _Handler.payload = data
+    d = c.Download("f.bin", f"{server}/f.bin", hashlib.sha256(data).hexdigest(), len(data), "test")
+    (tmp_path / "f.bin.part").write_bytes(data)              # stopped after the last byte, before the check
+    assert c.fetch(d, tmp_path / "f.bin").read_bytes() == data and _Handler.requests == []
+    (tmp_path / "f.bin").unlink()
+    (tmp_path / "f.bin.part").write_bytes(b"x" * len(data))  # full size, wrong bytes: downloaded again
+    assert c.fetch(d, tmp_path / "f.bin").read_bytes() == data and _Handler.requests == [None]
+
+
 def test_cancel_stops_a_download(server, tmp_path):
     _Handler.payload = b"q" * 5_000_000
     d = c.Download("q.bin", f"{server}/q.bin", hashlib.sha256(_Handler.payload).hexdigest(), 5_000_000, "t")

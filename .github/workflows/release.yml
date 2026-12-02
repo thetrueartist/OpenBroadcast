@@ -44,6 +44,10 @@ jobs:
           if gh api "repos/${{ github.repository }}/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
             echo "tag v$VERSION already exists"; exit 1
           fi
+      # the setup downloads NVIDIA's Audio Effects runtime from the package the app pins: it must be
+      # on its release (the Runtime package workflow puts it there) before an app that pins it ships
+      - name: The runtime packages the app pins are published
+        run: python3 scripts/runtime_package.py published afx
 
   # the app build includes the patched ZLUDA build, whose zip is also published
   app:

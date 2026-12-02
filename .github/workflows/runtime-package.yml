@@ -1,0 +1,68 @@
+name: Runtime package
+
+# OpenBroadcast's package of NVIDIA's public Audio Effects runtime, made from NVIDIA's pinned
+# installer: downloaded from NVIDIA and checked against its SHA-256, unpacked with 7-Zip, every file
+# checked against NVIDIA's pinned build, and the package checked byte for byte against the one the
+# app pins (scripts/runtime_package.py). Started from the Actions tab. Without "publish" it only
+# makes and checks the package; with it, the package goes on its own release (runtime-afx-...), not
+# marked latest. Nothing of NVIDIA's is kept as a workflow artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "runtime"
+        type: choice
+        options: [afx]
+        default: afx
+      publish:
+        description: "publish the package on its release once it checks out"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-package-${{ inputs.kind }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write          # used only by the publish step
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: NVIDIA's pinned installer, from NVIDIA
+        env:
+          KIND: ${{ inputs.kind }}
+        run: |
+          command -v 7z >/dev/null || { sudo apt-get update && sudo apt-get install -y p7zip-full; }
+          read -r NAME URL SHA <<<"$(python scripts/runtime_package.py source "$KIND")"
+          mkdir -p "$RUNNER_TEMP/nvidia"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/nvidia/$NAME" "$URL"
+          echo "$SHA  $RUNNER_TEMP/nvidia/$NAME" | sha256sum -c -
+          7z x -y -o"$RUNNER_TEMP/nvidia/x" "$RUNNER_TEMP/nvidia/$NAME" >/dev/null
+          rm "$RUNNER_TEMP/nvidia/$NAME"
+      - name: Make the package and check it against the pins
+        env:
+          KIND: ${{ inputs.kind }}
+        run: |
+          python scripts/runtime_package.py build "$KIND" --source "$RUNNER_TEMP/nvidia/x" --out "$RUNNER_TEMP/package"
+          rm -rf "$RUNNER_TEMP/nvidia"
+          python scripts/runtime_package.py verify "$KIND" "$RUNNER_TEMP"/package/*.zip
+      - name: Publish on its release
+        if: inputs.publish
+        env:
+          KIND: ${{ inputs.kind }}
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/runtime_package.py publish "$KIND" "$RUNNER_TEMP"/package/*.zip
+      - name: Clean up
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/nvidia" "$RUNNER_TEMP/package"

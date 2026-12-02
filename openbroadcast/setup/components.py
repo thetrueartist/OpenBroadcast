@@ -8,7 +8,7 @@ are found, verified and installed by nvidia_runtimes.py).
 | AMD GPU driver | the user's (AMD Software: Adrenalin) | AMD's driver, not ours to ship |
 | HIP runtime (AMD GPUs) | downloaded here from AMD's TheRock builds, pinned by SHA-256 | MIT family, ~3 GB, so downloaded rather than bundled |
 | NVIDIA Video Effects and AR runtimes | NVIDIA's installer, downloaded from NVIDIA (pinned SHA-256) and started for the user | NVIDIA does not allow redistribution; its installer shows its licence |
-| NVIDIA Audio Effects runtime | NVIDIA's installer on NVIDIA RTX GPUs; elsewhere only a copy already on this computer | its installer refuses other GPUs, and that check is not worked around |
+| NVIDIA Audio Effects runtime | OpenBroadcast's own package of NVIDIA's unmodified public runtime, from its GitHub releases (pinned SHA-256, every file checked against NVIDIA's pinned build); NVIDIA's NGC catalog with the user's key only as an explicit fallback | NVIDIA's installer refuses GPUs other than RTX ones, and that check is not worked around |
 | nvdisasm (AMD GPUs) | NVIDIA's public archive, pinned by SHA-256; only nvdisasm and its licence are kept | not redistributable |
 
 Downloads resume after an interruption, are checked against their pinned SHA-256 before anything
@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -207,17 +208,23 @@ def report(settings: dict) -> Report:
 
 def fetch(d: Download, dest: Path, progress: Optional[Progress] = None,
           cancelled: Callable[[], bool] = lambda: False) -> Path:
-    """Download d to dest, resuming a partial download, and check its SHA-256. A finished file
-    that does not match is deleted. Returns dest."""
+    """Download d to dest, resuming a partial download, and check its SHA-256. Never more than the
+    pinned size is written, and a finished file that does not match is deleted. Returns dest."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file() and _sha256(dest, d, progress, cancelled) == d.sha256:
         return dest
     part = dest.with_suffix(dest.suffix + ".part")
     have = part.stat().st_size if part.is_file() else 0
+    if d.size and have >= d.size:                     # finished before, not yet checked: no request
+        if have == d.size and _sha256(part, d, progress, cancelled) == d.sha256:
+            os.replace(part, dest)
+            return dest
+        part.unlink(missing_ok=True)
+        have = 0
     req = urllib.request.Request(d.url, headers={"User-Agent": "openbroadcast-setup"})
     if have:
         req.add_header("Range", f"bytes={have}-")
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with _opener().open(req, timeout=120) as r:
         if have and r.status != 206:                  # the server ignored the range: start again
             have = 0
         total = d.size or (have + int(r.headers.get("Content-Length") or 0))
@@ -226,8 +233,12 @@ def fetch(d: Download, dest: Path, progress: Optional[Progress] = None,
             while chunk := r.read(1 << 20):
                 if cancelled():
                     raise Cancelled()
-                f.write(chunk)
                 done += len(chunk)
+                if d.size and done > d.size:
+                    f.close()
+                    part.unlink(missing_ok=True)
+                    raise IOError(f"{d.name} is larger than the pinned {d.size} bytes")
+                f.write(chunk)
                 if progress:
                     progress(f"downloading {d.name}", done, total)
     got = _sha256(part, d, progress, cancelled)
@@ -236,6 +247,21 @@ def fetch(d: Download, dest: Path, progress: Optional[Progress] = None,
         raise IOError(f"{d.name}: SHA-256 {got} does not match the pinned {d.sha256}")
     os.replace(part, dest)
     return dest
+
+
+class _NoDowngrade(urllib.request.HTTPRedirectHandler):
+    """Redirects are followed (release downloads redirect to a file server), but never from HTTPS
+    to plain HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url.lower().startswith("https:") and not newurl.lower().startswith("https:"):
+            raise urllib.error.HTTPError(newurl, code, "redirect from HTTPS to a non-HTTPS link refused",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoDowngrade)
 
 
 def _sha256(p: Path, d: Download, progress, cancelled) -> str:

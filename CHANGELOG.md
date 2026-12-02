@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### NVIDIA's Audio Effects from OpenBroadcast's own release, no account or key
+
+* The setup gets Audio Effects on any GPU from OpenBroadcast's own package of NVIDIA's public
+  1.6.1.2 runtime, on its own release (`runtime-afx-1.6.1.2-ampere-r1`). No NVIDIA account, NGC key,
+  installer or administrator rights. It downloads the package over HTTPS (resumable, cut off at its
+  pinned size, no redirect away from HTTPS), checks its pinned SHA-256, shows NVIDIA's licence from
+  it, and unpacks every library, model and licence document against NVIDIA's own per-file pins into
+  a staging folder before moving it into place. The package is deleted afterwards. The route does not
+  depend on the GPU or on how NVIDIA's code runs on it.
+* The package holds NVIDIA's files unmodified, NVIDIA's licence and notices, and a NOTICE.
+  `scripts/runtime_package.py` makes it from NVIDIA's pinned installer, reproducibly (the same bytes
+  on any system), refuses any file that is not NVIDIA's pinned file, checks a package against the
+  pin, and publishes it. The Runtime package workflow does the same from NVIDIA's download in CI and
+  publishes only when asked. The Release workflow refuses to ship an app whose pinned package is not
+  published.
+* If the package cannot be downloaded, the setup says why and asks: NVIDIA's NGC catalog with the
+  user's own key, NVIDIA's installer on an RTX GPU, or leave Audio Effects out. It never chooses for
+  the user, and NGC is no longer part of the default setup.
+
 ## 1.1.5 (experimental)
 
 ### NVIDIA's Audio Effects on any GPU, from NVIDIA's NGC catalog

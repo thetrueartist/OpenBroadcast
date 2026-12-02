@@ -605,3 +605,133 @@ def test_without_an_ngc_key_audio_effects_is_left_out_and_said_so(app, engine, m
     assert engine.state.setting("nvidia_vfx_dir") and engine.state.setting("nvidia_ar_dir")
     assert not engine.state.setting("nvidia_afx_dir") and w._plan() == ["afx"]
     w.reject()
+
+
+def _hosted_audio(monkeypatch, tmp_path, unavailable: str = ""):
+    """As _packages, with NVIDIA's Audio Effects runtime from OpenBroadcast's release (stand-ins for
+    the release steps; tests/test_hosted.py covers the real ones), and NVIDIA's NGC catalog there as
+    the fallback. `unavailable`: why our package cannot be downloaded ("" when it can)."""
+    import hashlib
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log, licence_id = _packages(monkeypatch, tmp_path)
+    afx_files = {"NVAudioEffects.dll": b"afx lib", "models/denoiser_48k.trtpkg": b"afx model"}
+    log.files["afx"] = afx_files
+    man = nvrt.manifest()
+    man["afx"][0]["files"] = {n: [hashlib.sha256(b).hexdigest(), len(b)] for n, b in afx_files.items()}
+    man["afx"][0]["hosted"] = {"stand-in": True}
+    monkeypatch.setattr(nvrt, "hosted_available", lambda kind: kind == "afx")
+    monkeypatch.setattr(nvrt, "ngc_available", lambda kind: kind == "afx")
+    keys = log.keys = []
+
+    def put(kind):
+        dest = nvrt.private_dir(kind)
+        for n, b in afx_files.items():
+            (dest / n).parent.mkdir(parents=True, exist_ok=True)
+            (dest / n).write_bytes(b)
+        return nvrt.verify(kind, dest)
+
+    def fetch_hosted_package(kind, progress=None, cancelled=lambda: False):
+        if unavailable:
+            raise nvrt.HostedUnavailable(unavailable, 404)
+        log.append(("download", kind))
+        return tmp_path / "afx-hosted.zip"
+
+    def hosted_licence(kind):
+        assert ("download", kind) in log                 # read from the downloaded package
+        return "NVIDIA SOFTWARE LICENSE AGREEMENT\n1. LICENSE", licence_id
+
+    def install_from_hosted(kind, progress=None, cancelled=lambda: False):
+        log.append(("unpack", kind))
+        return put(kind)
+
+    def fetch_ngc_package(kind, key, progress=None, cancelled=lambda: False):
+        keys.append(key)
+        log.append(("ngc download", kind))
+        return tmp_path / "afx.zip"
+
+    def install_from_ngc(kind, key, progress=None, cancelled=lambda: False):
+        keys.append(key)
+        log.append(("ngc unpack", kind))
+        return put(kind)
+    monkeypatch.setattr(nvrt, "fetch_hosted_package", fetch_hosted_package)
+    monkeypatch.setattr(nvrt, "hosted_licence", hosted_licence)
+    monkeypatch.setattr(nvrt, "install_from_hosted", install_from_hosted)
+    monkeypatch.setattr(nvrt, "fetch_ngc_package", fetch_ngc_package)
+    monkeypatch.setattr(nvrt, "ngc_licence", lambda kind: (b"%PDF-1.5 NVIDIA SOFTWARE LICENSE AGREEMENT", licence_id))
+    monkeypatch.setattr(nvrt, "install_from_ngc", install_from_ngc)
+    return log
+
+
+def test_audio_effects_come_from_our_release_with_no_account_and_no_key(app, engine, monkeypatch, tmp_path):
+    """The default on any GPU: NVIDIA's Audio Effects runtime from OpenBroadcast's release. No NGC key
+    is asked for, nothing else is offered, NVIDIA's licence is shown once for all three runtimes, and
+    all three are set up and used."""
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log = _hosted_audio(monkeypatch, tmp_path)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    asked_key, offered, asked_licence = [], [], []
+    w.ngc_key_prompt = lambda: asked_key.append(1) or "nvapi-unwanted"
+    w.hosted_fallback_prompt = lambda kind, why: offered.append(kind) or ("ngc", "nvapi-unwanted")
+    w.licence_prompt = lambda kind, licence: asked_licence.append(kind) or True
+    w._go(1)
+    notes = " ".join(lb.text() for lb in w.stack.widget(1).findChildren(type(w.status)))
+    assert "no NVIDIA account" in notes                                  # said beforehand
+    w._go(1)
+    assert "afx" in w._plan() and "releases" in w._verdict_text("afx") and "NGC" not in w._verdict_text("afx")
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert not asked_key and not offered and len(asked_licence) == 1
+    assert [k for what, k in log if what == "unpack"] == ["afx", "vfx", "ar"]
+    assert not log.keys and not [x for x in log if x[0].startswith("ngc")]          # NGC never used
+    for k in ("afx", "vfx", "ar"):
+        assert Path(engine.state.setting(f"nvidia_{k}_dir")) == nvrt.private_dir(k).resolve()
+        assert "every file verified" in w.comp_rows[k].text()
+    assert w.status.text() == "Done." and not w._plan()
+    w.reject()
+
+
+def test_when_our_package_cannot_be_had_ngc_is_offered_and_used_once_chosen(app, engine, monkeypatch, tmp_path):
+    """Never silently: the user is told why our package could not be downloaded and chooses NGC (with
+    their own key, asked for only then); the key is used for this setup and not saved."""
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    why = "openbroadcast-runtime-afx-1.6.1.2-ampere-r1.zip could not be downloaded (HTTP 404)"
+    log = _hosted_audio(monkeypatch, tmp_path, unavailable=why)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    asked_key, offered = [], []
+    w.ngc_key_prompt = lambda: asked_key.append(1) or ""
+    w.hosted_fallback_prompt = lambda kind, reason: offered.append((kind, reason)) or ("ngc", "nvapi-secret")
+    w.licence_prompt = lambda kind, licence: True
+    w._go(1)
+    w._go(1)
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert offered == [("afx", why)] and not asked_key                  # asked once, only after it failed
+    assert ("ngc unpack", "afx") in log and set(log.keys) == {"nvapi-secret"}
+    assert Path(engine.state.setting("nvidia_afx_dir")) == nvrt.private_dir("afx").resolve()
+    import json
+    assert "nvapi-secret" not in json.dumps(engine.state.settings())         # never saved
+    assert w.status.text() == "Done." and not w._plan()
+    w.reject()
+
+
+@pytest.mark.parametrize("answer", [("", ""), ("ngc", ""), ("installer", "")])
+def test_declining_the_fallback_leaves_audio_effects_out_and_says_why(app, engine, monkeypatch, tmp_path, answer):
+    """No key, or NVIDIA's installer on a GPU it refuses: nothing is set up from anywhere else, the
+    reason is said, and the other runtimes are set up as usual."""
+    log = _hosted_audio(monkeypatch, tmp_path, unavailable="the package could not be downloaded (HTTP 404)")
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    w.hosted_fallback_prompt = lambda kind, reason: answer
+    w.licence_prompt = lambda kind, licence: True
+    w._go(1)
+    w._go(1)
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert not log.keys and not [x for x in log if x[0].startswith("ngc")]
+    assert "NVIDIA Audio Effects: OpenBroadcast's package could not be downloaded" in w.status.text()
+    assert "HTTP 404" in w.status.text()
+    assert engine.state.setting("nvidia_vfx_dir") and engine.state.setting("nvidia_ar_dir")
+    assert not engine.state.setting("nvidia_afx_dir") and w._plan() == ["afx"]
+    w.reject()

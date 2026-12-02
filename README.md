@@ -107,15 +107,17 @@ load and compile, not that they compute the right results on AMD.
        packages. No installer runs and nothing asks for administrator rights.
      * Meanwhile, on an AMD GPU, nvdisasm (50 MB from NVIDIA) and, if missing, AMD's HIP runtime
        (3.2 GB from AMD) download, are checked by SHA-256 and unpacked.
-     * Audio Effects, on any GPU, comes from NVIDIA's NGC catalog: the setup asks once for your NGC
-       API key (a free NVIDIA Developer Program account works) and fetches NVIDIA's package and
-       models with it, again with no installer or admin. The key goes only to NVIDIA and is never
-       saved.
+     * Audio Effects, on any GPU, comes from OpenBroadcast's own release: NVIDIA's public 1.6.1.2
+       runtime, every file unmodified and checked against NVIDIA's build, packaged with NVIDIA's
+       licence (1.1 GB). No NVIDIA account, no key, no installer and no admin. NVIDIA's licence is
+       shown before anything is unpacked.
+     * If that package cannot be downloaded, the setup says why and asks what to do instead: NVIDIA's
+       NGC catalog with your own NGC API key, NVIDIA's installer on an NVIDIA RTX GPU, or leave Audio
+       Effects out. It never switches by itself.
 
-     **Stop** pauses; downloads resume where they stopped. NVIDIA's Audio Effects installer refuses non-RTX GPUs and OpenBroadcast
-     does not work around that: on an AMD GPU, a copy already on the computer (or on a USB drive) is
-     found and checked, otherwise its effects say they are unavailable.
-     [docs/nvidia-runtimes.md](docs/nvidia-runtimes.md) says exactly how to provide one.
+     **Stop** pauses; downloads resume where they stopped. A runtime already on the computer (or on a
+     USB drive) is also found and checked; [docs/nvidia-runtimes.md](docs/nvidia-runtimes.md) has the
+     details.
    * **Check**: starts the NVIDIA worker and loads NVIDIA's models. The first start on an AMD GPU
      translates and compiles NVIDIA's GPU code (minutes); later starts use the cache.
 3. Turn on an effect on the Live page; its card says which engine runs it.

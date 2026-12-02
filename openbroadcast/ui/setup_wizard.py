@@ -66,6 +66,7 @@ class SetupWizard(QDialog):
     verdicts_ready = Signal(object)         # {kind: Verdict or None}
     installer_state = Signal(str)           # what NVIDIA's installer step is doing ("" when none)
     licence_needed = Signal(str, object, object, object)  # kind, licence (text or PDF), Event, answer box
+    fallback_needed = Signal(str, str, object, object)   # kind, why our package could not be had, Event, box
 
     def __init__(self, engine, colors, parent=None):
         super().__init__(parent)
@@ -106,8 +107,12 @@ class SetupWizard(QDialog):
         self.verdicts_ready.connect(self._on_verdicts)
         self.installer_state.connect(self._on_installer_state)
         self.licence_needed.connect(self._on_licence_needed)
+        self.fallback_needed.connect(self._on_fallback_needed)
         self.licence_prompt = self._licence_dialog      # (kind, text or PDF bytes) -> accepted; tests replace it
         self.ngc_key_prompt = self._ngc_key_dialog      # () -> NGC API key or ""; tests replace it
+        #: (kind, why) -> ("ngc", key), ("installer", "") or ("", ""): what to do when our package
+        #: cannot be had; the user decides, nothing is chosen for them. Tests replace it.
+        self.hosted_fallback_prompt = self._hosted_fallback_dialog
         self._ngc_key = ""                              # this window only: never saved
         self._go(0)
 
@@ -187,12 +192,13 @@ class SetupWizard(QDialog):
         if self.report.path == "amd":
             return [
                 tr("With an NVIDIA mode, the next page sets up NVIDIA's engine by itself: it downloads NVIDIA's "
-                   "Video Effects and AR packages (2.1 GB) from NVIDIA, shows you NVIDIA's licence and, once you "
-                   "accept it, unpacks only the runtime files into {app}'s own folder: no installer runs and "
-                   "nothing asks for administrator rights. It also downloads nvdisasm (50 MB) from NVIDIA and, if "
-                   "it is not installed, AMD's HIP runtime (3.2 GB) from AMD. Every download and every file is "
-                   "checked against its pinned SHA-256, and the downloads are deleted once they are unpacked. Stop "
-                   "on that page pauses it.", app=APP_NAME),
+                   "Video Effects and AR packages (2.1 GB) from NVIDIA, and NVIDIA's Audio Effects runtime (1.1 GB, "
+                   "NVIDIA's files unmodified) from {app}'s own releases with no NVIDIA account, shows you NVIDIA's "
+                   "licence and, once you accept it, unpacks only the runtime files into {app}'s own folder: no "
+                   "installer runs and nothing asks for administrator rights. It also downloads nvdisasm (50 MB) "
+                   "from NVIDIA and, if it is not installed, AMD's HIP runtime (3.2 GB) from AMD. Every download and "
+                   "every file is checked against its pinned SHA-256, and the downloads are deleted once they are "
+                   "unpacked. Stop on that page pauses it.", app=APP_NAME),
                 tr("Licence (not something {app} can change, and not changed by accepting anything here): NVIDIA "
                    "licenses its Audio Effects, Video Effects and AR runtimes, and nvdisasm, for systems with NVIDIA "
                    "GPUs, and its licence prohibits replacing their CUDA libraries and translating their GPU code for "
@@ -200,11 +206,11 @@ class SetupWizard(QDialog):
                    "depends on your circumstances and local law. Details: docs/licensing.md.", app=APP_NAME),
             ]
         if self.report.path == "nvidia":
-            return [tr("With an NVIDIA mode, the next page downloads what is missing from NVIDIA and checks it "
-                       "against its pinned SHA-256: the Video Effects and AR packages are unpacked into {app}'s own "
-                       "folder once you accept NVIDIA's licence (no installer, no administrator rights); NVIDIA's "
-                       "Audio Effects installer is opened, and you accept NVIDIA's licence and Windows' permission "
-                       "prompt in it.", app=APP_NAME)]
+            return [tr("With an NVIDIA mode, the next page downloads what is missing and checks it against its "
+                       "pinned SHA-256: NVIDIA's Video Effects and AR packages from NVIDIA, and NVIDIA's Audio Effects "
+                       "runtime (NVIDIA's files unmodified) from {app}'s own releases. Once you accept NVIDIA's "
+                       "licence they are unpacked into {app}'s own folder: no installer, no administrator rights and "
+                       "no NVIDIA account.", app=APP_NAME)]
         return []
 
     def _page_components(self) -> QWidget:
@@ -254,11 +260,13 @@ class SetupWizard(QDialog):
         notes = self._next_notes()
         if r.path == "amd":
             notes.append(
-                tr("Audio Effects: NVIDIA's Audio Effects installer only installs on NVIDIA RTX GPUs, and {app} does "
-                   "not work around that check. NVIDIA also distributes Audio Effects through its NGC catalog, without "
-                   "an installer or a GPU check, to NVIDIA accounts: the setup gets it from there with your NGC API "
-                   "key, asked for once (a free NVIDIA Developer Program account is enough for the effects {app} "
-                   "uses). NVIDIA's Studio Voice models need NVIDIA AI Enterprise and are not set up.", app=APP_NAME))
+                tr("Audio Effects: NVIDIA's Audio Effects installer only installs on NVIDIA RTX GPUs, and the setup "
+                   "does not use it. It downloads NVIDIA's public Audio Effects runtime (1.6.1.2) from {app}'s own "
+                   "releases instead: NVIDIA's files, unmodified and "
+                   "checked one by one against NVIDIA's build, with NVIDIA's licence. No NVIDIA account or key is "
+                   "needed. If that package cannot be downloaded, the setup asks whether to use NVIDIA's NGC catalog "
+                   "with your own NGC API key instead. NVIDIA's Studio Voice models need NVIDIA AI Enterprise and are "
+                   "not set up.", app=APP_NAME))
         for n in notes:
             wl.addWidget(text(n, "Faint"))
         wl.addStretch(1)
@@ -334,6 +342,9 @@ class SetupWizard(QDialog):
     def _verdict_text(self, kind: str) -> str:
         v = self.verdicts.get(kind)
         if v is None:
+            if nvrt.hosted_available(kind):
+                return tr("not on this computer: the setup downloads NVIDIA's runtime, unmodified, from {app}'s "
+                          "releases (no NVIDIA account needed)", app=APP_NAME)
             if nvrt.ngc_available(kind):
                 return tr("not on this computer: the setup gets it from NVIDIA's NGC catalog with your NGC API key")
             if kind in nvrt.GPU_GATED and self._vendor() != "nvidia":
@@ -354,7 +365,8 @@ class SetupWizard(QDialog):
         if r.path in ("amd", "nvidia"):
             for kind in nvrt.KINDS:
                 v = self.verdicts.get(kind)
-                if not (v and v.usable) and (nvrt.installable(kind, self._vendor())[0] or nvrt.ngc_available(kind)):
+                if not (v and v.usable) and (nvrt.installable(kind, self._vendor())[0] or nvrt.hosted_available(kind)
+                                             or nvrt.ngc_available(kind)):
                     steps.append(kind)
         if r.path == "amd":
             if not r.nvdisasm:
@@ -373,7 +385,8 @@ class SetupWizard(QDialog):
             self.comp_rows[kind].setText(self._verdict_text(kind) if self._verified else tr("looking…"))
         steps = self._plan()
         names = {"hip": tr("AMD HIP runtime"), "nvdisasm": "nvdisasm",
-                 **{k: tr("NVIDIA {name} runtime", name=nvrt.NAMES[k]) if nvrt.extractable(k) else
+                 **{k: tr("NVIDIA {name} runtime", name=nvrt.NAMES[k])
+                    if nvrt.extractable(k) or nvrt.hosted_available(k) else
                     tr("NVIDIA {name} from NGC", name=nvrt.NAMES[k]) if nvrt.ngc_available(k) else
                     tr("NVIDIA {name} installer", name=nvrt.NAMES[k]) for k in nvrt.KINDS}}
         if not self._verified:
@@ -424,9 +437,10 @@ class SetupWizard(QDialog):
         installers = [s for s in steps if s in nvrt.KINDS]
         tools = [s for s in steps if s not in nvrt.KINDS]
         errors: list[str] = []
-        # how each NVIDIA runtime arrives: unpacked from its package, from NGC, or NVIDIA's installer
-        routes = {k: "package" if nvrt.extractable(k) else "ngc" if nvrt.ngc_available(k) else "installer"
-                  for k in installers}
+        # how each NVIDIA runtime arrives: unpacked from NVIDIA's package, from our release (NVIDIA's
+        # files, unmodified), from NGC, or NVIDIA's installer
+        routes = {k: "package" if nvrt.extractable(k) else "hosted" if nvrt.hosted_available(k)
+                  else "ngc" if nvrt.ngc_available(k) else "installer" for k in installers}
         if "ngc" in routes.values() and not self._ngc_key:
             self._ngc_key = (self.ngc_key_prompt() or "").strip()
         if not self._ngc_key:
@@ -441,6 +455,7 @@ class SetupWizard(QDialog):
         key = self._ngc_key
         ready = {k: threading.Event() for k in installers}
         failed: set[str] = set()
+        unavailable: dict[str, str] = {}        # kind -> why our package could not be downloaded
 
         def describe(step: str, e: Exception) -> str:
             name = f"NVIDIA {nvrt.NAMES[step]}" if step in nvrt.KINDS else step       # product names
@@ -455,15 +470,20 @@ class SetupWizard(QDialog):
             try:
                 for k in installers:
                     try:
-                        if routes[k] == "ngc":
+                        if routes[k] == "hosted":
+                            nvrt.fetch_hosted_package(k, emit, cancelled)
+                        elif routes[k] == "ngc":
                             nvrt.fetch_ngc_package(k, key, emit, cancelled)
                         else:
                             nvrt.fetch_installer(k, emit, cancelled)
                     except components.Cancelled:
                         raise
                     except Exception as e:  # noqa: BLE001
-                        failed.add(k)
-                        errors.append(describe(k, e))
+                        if routes[k] == "hosted":
+                            unavailable[k] = str(e)        # the user chooses what instead
+                        else:
+                            failed.add(k)
+                            errors.append(describe(k, e))
                     finally:
                         ready[k].set()
                 for step in tools:
@@ -500,7 +520,7 @@ class SetupWizard(QDialog):
             self.engine.state.update_settings(nvidia_licences_accepted=accepted)
             return True
 
-        def stepper(name: str):
+        def stepper(name: str, ours: bool = False):
             shown = [-1]
 
             def step(what: str, n: int, total: int) -> None:
@@ -508,12 +528,26 @@ class SetupWizard(QDialog):
                 if pct != shown[0]:
                     shown[0] = pct
                     self.installer_state.emit(
-                        tr("Checking NVIDIA's {name} package: {pct}%", name=name, pct=pct) if what.startswith("checking")
+                        (tr("Checking {app}'s {name} package: {pct}%", app=APP_NAME, name=name, pct=pct) if ours else
+                         tr("Checking NVIDIA's {name} package: {pct}%", name=name, pct=pct))
+                        if what.startswith("checking")
                         else tr("Unpacking NVIDIA's {name} runtime into {app}'s folder: {pct}%", name=name,
                                 pct=pct, app=APP_NAME))
             return step
 
-        def from_ngc(k: str) -> None:
+        def from_release(k: str) -> None:
+            """Our package of NVIDIA's unmodified runtime: NVIDIA's licence from it, then every file
+            out of it against NVIDIA's pinned build."""
+            name = nvrt.NAMES[k]
+            licence_text, lic = nvrt.hosted_licence(k)
+            if not licence_ok(k, licence_text, lic):
+                return
+            v = nvrt.install_from_hosted(k, stepper(name, ours=True), cancelled)
+            if not v.usable:
+                errors.append(tr("NVIDIA {name}: the unpacked runtime did not check out ({detail})", name=name,
+                                 detail=v.detail or v.status))
+
+        def from_ngc(k: str, key: str) -> None:
             name = nvrt.NAMES[k]
             pdf, lic = nvrt.ngc_licence(k)
             if not licence_ok(k, pdf, lic):
@@ -543,10 +577,38 @@ class SetupWizard(QDialog):
                 errors.append(tr("NVIDIA {name}: the unpacked runtime did not check out ({detail})", name=name,
                                  detail=v.detail or v.status))
 
+        def installer(k: str) -> None:
+            self.installer_state.emit(tr("NVIDIA's {name} installer is open: accept NVIDIA's licence and "
+                                         "Windows' permission prompt in it. {app} continues when it closes.",
+                                         name=nvrt.NAMES[k], app=APP_NAME))
+            v = nvrt.install(k, vendor, None, cancelled)
+            if v is None or not v.usable:
+                errors.append(tr("NVIDIA {name}: the installer closed without installing it", name=nvrt.NAMES[k]))
+
+        def fallback(k: str) -> None:
+            """Our package could not be downloaded: the user is told why and chooses what instead
+            (NVIDIA's NGC catalog with their own key, or NVIDIA's installer on an NVIDIA GPU), or
+            leaves the runtime out. Nothing else is tried for them."""
+            name = nvrt.NAMES[k]
+            how, given = self._ask_fallback(k, unavailable[k])
+            if how == "ngc" and given:
+                self._ngc_key = given                      # this window only: never saved
+                self.installer_state.emit(tr("Downloading NVIDIA's {name} package from NVIDIA's NGC catalog; "
+                                             "NVIDIA's licence is shown when it has downloaded.", name=name))
+                nvrt.fetch_ngc_package(k, given, emit, cancelled)
+                from_ngc(k, given)
+            elif how == "installer" and nvrt.installable(k, vendor)[0]:
+                installer(k)
+            else:
+                errors.append(tr("NVIDIA {name}: {app}'s package could not be downloaded ({why}), so it was not "
+                                 "set up", name=name, app=APP_NAME, why=unavailable[k]))
+
         def installs():
             for k in installers:
                 if len(installers) > 1 or tools:
                     self.installer_state.emit(
+                        tr("Downloading NVIDIA's {name} runtime from {app}'s releases; NVIDIA's licence is shown "
+                           "when it has downloaded.", name=nvrt.NAMES[k], app=APP_NAME) if routes[k] == "hosted" else
                         tr("Downloading NVIDIA's {name} package; NVIDIA's licence is shown when it has downloaded.",
                            name=nvrt.NAMES[k]) if routes[k] in ("package", "ngc") else
                         tr("Downloading NVIDIA's {name} installer; it opens when it has downloaded.",
@@ -556,22 +618,17 @@ class SetupWizard(QDialog):
                     break
                 if k in failed:
                     continue
-                if routes[k] in ("package", "ngc"):
-                    try:
-                        unpack(k) if routes[k] == "package" else from_ngc(k)
-                    except components.Cancelled:
-                        break
-                    except Exception as e:  # noqa: BLE001
-                        errors.append(describe(k, e))
-                    continue
-                self.installer_state.emit(tr("NVIDIA's {name} installer is open: accept NVIDIA's licence and "
-                                             "Windows' permission prompt in it. {app} continues when it closes.",
-                                             name=nvrt.NAMES[k], app=APP_NAME))
                 try:
-                    v = nvrt.install(k, vendor, None, cancelled)
-                    if v is None or not v.usable:
-                        errors.append(tr("NVIDIA {name}: the installer closed without installing it",
-                                         name=nvrt.NAMES[k]))
+                    if k in unavailable:
+                        fallback(k)
+                    elif routes[k] == "hosted":
+                        from_release(k)
+                    elif routes[k] == "package":
+                        unpack(k)
+                    elif routes[k] == "ngc":
+                        from_ngc(k, key)
+                    else:
+                        installer(k)
                 except components.Cancelled:
                     break
                 except Exception as e:  # noqa: BLE001
@@ -621,10 +678,25 @@ class SetupWizard(QDialog):
     def _ngc_key_dialog(self) -> str:
         """NVIDIA distributes Audio Effects without an installer to signed-in NGC accounts: ask for the
         user's NGC API key once. It is used for this setup only and never saved."""
+        return self._ngc_dialog("", False)[1]
+
+    def _hosted_fallback_dialog(self, kind: str, why: str) -> tuple[str, str]:
+        """Our package could not be downloaded: say why, and offer NVIDIA's NGC catalog (the user's own
+        key) and, on an NVIDIA GPU, NVIDIA's installer. Leaving the runtime out is always offered."""
+        return self._ngc_dialog(tr("{app}'s package of NVIDIA's {name} runtime could not be downloaded: {why}. "
+                                   "You can get the runtime from NVIDIA instead, or leave it out and run the "
+                                   "setup again later.", app=APP_NAME, name=nvrt.NAMES[kind], why=why),
+                                nvrt.installable(kind, self._vendor())[0])
+
+    def _ngc_dialog(self, why: str, installer: bool) -> tuple[str, str]:
+        """("ngc", key) once a key is given and Continue pressed, ("installer", "") for NVIDIA's
+        installer (offered when `installer`), ("", "") otherwise."""
         d = QDialog(self)
         d.setWindowTitle(tr("NVIDIA NGC API key"))
-        d.resize(620, 360)
+        d.resize(620, 400 if why else 360)
         lay = QVBoxLayout(d)
+        if why:
+            lay.addWidget(text(why, "Muted"))
         lay.addWidget(text(tr(
             "NVIDIA distributes its Audio Effects runtime without an installer and without a GPU check through its "
             "NGC catalog, to NVIDIA accounts. A free NVIDIA Developer Program account is enough for the effects "
@@ -648,12 +720,19 @@ class SetupWizard(QDialog):
         skip.clicked.connect(d.reject)
         go.clicked.connect(d.accept)
         row.addWidget(skip)
+        chosen = [""]
+        if installer:
+            inst = QPushButton(tr("Open NVIDIA's installer"))
+            inst.clicked.connect(lambda: (chosen.__setitem__(0, "installer"), d.accept()))
+            row.addWidget(inst)
         row.addWidget(go)
         lay.addLayout(row)
         ok = d.exec() == QDialog.Accepted
-        key = field.text().strip() if ok else ""
+        key = field.text().strip() if ok and not chosen[0] else ""
         field.clear()
-        return key
+        if chosen[0] == "installer":
+            return "installer", ""
+        return ("ngc", key) if key else ("", "")
 
     def _on_installer_state(self, what: str) -> None:
         self.installer_label.setText(what)
@@ -675,8 +754,25 @@ class SetupWizard(QDialog):
         finally:
             ev.set()
 
+    def _ask_fallback(self, kind: str, why: str) -> tuple[str, str]:
+        """From a setup thread: ask on the interface thread what to do instead of our package."""
+        ev, box = threading.Event(), {}
+        self.fallback_needed.emit(kind, why, ev, box)
+        while not ev.wait(0.2):
+            if self._cancel:
+                return "", ""
+        return box.get("answer") or ("", "")
+
+    def _on_fallback_needed(self, kind: str, why: str, ev, box) -> None:
+        try:
+            how, key = self.hosted_fallback_prompt(kind, why)
+            box["answer"] = (str(how or ""), str(key or ""))
+        finally:
+            ev.set()
+
     def _licence_dialog(self, kind: str, licence) -> bool:
-        names = " and ".join(nvrt.NAMES[k] for k in nvrt.KINDS if nvrt.extractable(k) or nvrt.ngc_available(k)) \
+        names = " and ".join(nvrt.NAMES[k] for k in nvrt.KINDS
+                             if nvrt.extractable(k) or nvrt.hosted_available(k) or nvrt.ngc_available(k)) \
             or nvrt.NAMES[kind]
         d = QDialog(self)
         d.setWindowTitle(tr("NVIDIA's licence"))
