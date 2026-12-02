@@ -853,7 +853,7 @@ def installable(kind: str, gpu_vendor: str) -> tuple[bool, str]:
         return False, "NVIDIA's runtime installers are for Windows"
     if kind in GPU_GATED and gpu_vendor != "nvidia":
         return False, ("NVIDIA's Audio Effects installer checks for an NVIDIA RTX GPU and stops on any other "
-                       "GPU; OpenBroadcast does not work around that check")
+                       "GPU, so it is not used on this one")
     return True, ""
 
 

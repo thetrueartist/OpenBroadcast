@@ -27,6 +27,10 @@ on:
         description: "publish the package on its release once it checks out"
         type: boolean
         default: false
+      check:
+        description: "then set it up from the published release on Windows and Linux, as the app does"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -74,3 +78,38 @@ jobs:
       - name: Clean up
         if: always()
         run: rm -rf "$RUNNER_TEMP/nvidia" "$RUNNER_TEMP/package"
+
+  # the published package, from its public release, set up by the app's own code on a fresh Windows
+  # and Linux machine: interrupted and resumed, every file checked, no credential, no NGC or NVIDIA
+  # request, no process started (tests/test_hosted_live.py); on Linux without root
+  release-check:
+    needs: package
+    if: github.event_name == 'workflow_dispatch' && inputs.check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: System packages (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libegl1 libxkbcommon0
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: The published package, as the setup gets it
+        env:
+          OPENBROADCAST_LIVE_RELEASE: "1"
+          OPENBROADCAST_EXPECT_STANDARD_USER: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          python scripts/runtime_package.py published afx
+          python -m pytest -q -rA tests/test_hosted_live.py

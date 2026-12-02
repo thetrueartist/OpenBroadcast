@@ -370,6 +370,90 @@ def test_publishing_refuses_a_package_that_does_not_check_out(tool, monkeypatch)
         rp.publish("afx", z)
 
 
+
+# -- without the window (OpenBroadcastCLI --setup-runtime afx) --------------------------------------
+
+@pytest.fixture
+def cli(release, monkeypatch, tmp_path):
+    from openbroadcast.core.state import StateStore
+    from openbroadcast.setup import headless
+    monkeypatch.setattr(nvrt, "hosted_available", lambda kind: True)
+    monkeypatch.setattr(nvrt, "install", lambda *a, **k: pytest.fail("NVIDIA's installer was used"))
+
+    def run(answer: str = "", state=None):
+        import io
+        out = io.StringIO()
+        state = state or StateStore(tmp_path / "state.json", autosave=False)
+        code = headless.setup_runtime("afx", state, io.StringIO(answer), out)
+        return code, out.getvalue(), state
+    run.codes = headless
+    return run
+
+
+def test_without_the_window_the_runtime_is_set_up_once_the_user_types_accept(cli):
+    code, out, state = cli("accept\n")
+    assert code == cli.codes.OK, out
+    assert "NVIDIA SOFTWARE LICENSE AGREEMENT" in out and "Type accept" in out
+    assert "administrator rights:" in out
+    assert nvrt.verify("afx", nvrt.private_dir("afx")).usable
+    assert LICENCE_ID in state.setting("nvidia_licences_accepted")
+    # the app uses it from now on, as after the setup in the window
+    from openbroadcast import nvidia
+    assert state.setting("nvidia_afx_dir") == str(nvrt.private_dir("afx").resolve())
+    assert nvidia.afx_runtime_dir(state.setting("nvidia_afx_dir")) == nvrt.private_dir("afx").resolve()
+    assert all(auth is None for _, _, auth in _Release.seen)
+    assert not nvrt.hosted_package_path("afx").exists()
+
+
+@pytest.mark.parametrize("answer", ["", "\n", "yes\n", "no\n"])
+def test_without_the_window_anything_but_accept_sets_nothing_up(cli, answer):
+    code, out, state = cli(answer)
+    assert code == cli.codes.DECLINED and "nothing was set up" in out
+    assert not nvrt.private_dir("afx").exists()
+    assert not state.setting("nvidia_licences_accepted")
+
+
+def test_without_the_window_a_licence_accepted_before_is_not_asked_again(cli):
+    code, out, state = cli("accept\n")
+    assert code == cli.codes.OK
+    import shutil
+    shutil.rmtree(nvrt.private_dir("afx"))
+    code, out, _ = cli("", state)                                       # nothing typed this time
+    assert code == cli.codes.OK and "Type accept" not in out and "accepted on" in out
+
+
+def test_without_the_window_a_runtime_already_set_up_is_not_downloaded_again(cli):
+    assert cli("accept\n")[0] == cli.codes.OK
+    _Release.seen.clear()
+    code, out, _ = cli("")
+    assert code == cli.codes.OK and "already set up" in out and _Release.seen == []
+
+
+def test_without_the_window_an_unavailable_package_is_reported_and_nothing_else_is_tried(cli):
+    _Release.status = 404
+    code, out, state = cli("accept\n")
+    assert code == cli.codes.UNAVAILABLE and "HTTP 404" in out and "Nothing was set up" in out
+    assert not nvrt.private_dir("afx").exists() and not state.setting("nvidia_licences_accepted")
+
+
+def test_without_the_window_there_is_no_package_off_windows(monkeypatch):
+    import io
+    from openbroadcast.setup import headless
+    monkeypatch.setattr(nvrt.sys, "platform", "linux")
+    out = io.StringIO()
+    assert headless.setup_runtime("afx", None, io.StringIO(), out) == headless.UNAVAILABLE
+    assert "for Windows" in out.getvalue()
+
+
+def test_the_command_line_runs_the_setup_without_the_window(monkeypatch):
+    from openbroadcast import __main__ as entry
+    from openbroadcast.setup import headless
+    seen = []
+    monkeypatch.setattr(headless, "setup_runtime", lambda kind: seen.append(kind) or 0)
+    assert entry.main(["--setup-runtime", "afx"]) == 0 and seen == ["afx"]
+    with pytest.raises(SystemExit):
+        entry.main(["--setup-runtime", "vfx"])
+
 # -- what ships ------------------------------------------------------------------------------------
 
 def test_the_shipped_pin_is_the_packaging_tools_package_of_nvidias_pinned_build():

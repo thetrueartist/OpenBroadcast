@@ -8,6 +8,8 @@
   openbroadcast --process FILE --effects noise_removal,background_blur [--out DIR]
   openbroadcast --selftest      quick environment report
   openbroadcast --worker-selftest   start the NVIDIA worker with its test stand-in (launch and transport)
+  openbroadcast --setup-runtime afx set up NVIDIA's Audio Effects from OpenBroadcast's package, without
+                                the window (NVIDIA's licence is shown; type "accept" to accept it)
 """
 from __future__ import annotations
 
@@ -43,12 +45,14 @@ def _selftest() -> int:
     # imported once the engine is chosen (a missing module here fails the build's smoke test)
     import importlib
     from . import nvidia
+    from .core.state import StateStore
+    s = StateStore(autosave=False).settings()          # the folders the setup chose, as the app uses them
     rep["nvidia_engine"] = {
         "modules": [m for m in ("afx", "vfx", "ar", "stack")
                     if importlib.import_module(f".nvidia.{m}", __package__)],
-        "audio_runtime": str(nvidia.afx_runtime_dir() or ""),
-        "video_runtime": str(nvidia.vfx_runtime_dir() or ""),
-        "ar_runtime": str(nvidia.ar_runtime_dir() or "")}
+        "audio_runtime": str(nvidia.afx_runtime_dir(s.get("nvidia_afx_dir") or None) or ""),
+        "video_runtime": str(nvidia.vfx_runtime_dir(s.get("nvidia_vfx_dir") or None) or ""),
+        "ar_runtime": str(nvidia.ar_runtime_dir(s.get("nvidia_ar_dir") or None) or "")}
     # the bundled compatibility layer: ZLUDA and the translator executable, and whether the latter runs
     from .nvidia import runtime_env
     tr = runtime_env.translator_exe()
@@ -138,6 +142,7 @@ def main(argv=None) -> int:
     ap.add_argument("--mcp-stdio", action="store_true")
     ap.add_argument("--download-models", action="store_true")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--setup-runtime", metavar="KIND", choices=["afx"])
     ap.add_argument("--process", nargs="+")
     ap.add_argument("--effects", default="noise_removal")
     ap.add_argument("--out", default=None)
@@ -149,6 +154,11 @@ def main(argv=None) -> int:
         return run_stdio_bridge()
     if args.selftest:
         return _selftest()
+    if args.setup_runtime:
+        from .core.log import setup_logging
+        setup_logging()
+        from .setup.headless import setup_runtime
+        return setup_runtime(args.setup_runtime)
     if args.download_models:
         from .core import models
         from .core.log import setup_logging

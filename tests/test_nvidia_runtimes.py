@@ -265,7 +265,7 @@ def test_the_audio_effects_installer_is_not_offered_on_other_gpus(monkeypatch):
     monkeypatch.setattr(nvrt.sys, "platform", "win32")
     assert nvrt.installable("afx", "nvidia") == (True, "")
     ok, why = nvrt.installable("afx", "amd")
-    assert not ok and "RTX" in why and "does not work around" in why
+    assert not ok and "RTX" in why and "not used on this one" in why
     assert nvrt.installable("vfx", "amd")[0] and nvrt.installable("ar", "amd")[0]
 
 
