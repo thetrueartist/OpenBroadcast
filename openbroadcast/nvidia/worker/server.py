@@ -32,7 +32,7 @@ FAKE_ENV = "OPENBROADCAST_WORKER_FAKE"
 #: what each kind of object may be asked to do
 METHODS = {
     "afx": {"configure", "process", "reset"},
-    "vfx": {"matte", "blur", "denoise", "composite", "remove", "superres"},
+    "vfx": {"matte", "blur", "denoise", "composite", "remove", "superres", "chain"},
     "ar": {"face_boxes", "eye_contact"},
 }
 
@@ -96,6 +96,23 @@ class _FakeVideo:
         import cv2
         h, w = frame.shape[:2]
         return cv2.resize(frame, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_NEAREST)
+
+    def chain(self, frame, steps, background=None, want_matte=False):
+        out, m = frame, None
+        for op, p in steps:
+            if op == "denoise":
+                out = self.denoise(out, p.get("strength", 1.0))
+            elif op == "matte":
+                m = self.matte(out)
+            elif op == "blur":
+                out = self.blur(out, m, p.get("strength", 0.5))
+            elif op == "composite":
+                out = self.composite(out, m, background)
+            elif op == "remove":
+                out = self.remove(out, m, p.get("color", (0, 0, 0)))
+            elif op == "superres":
+                out = self.superres(out, p["scale"])
+        return out, (m if want_matte else None)
 
     def face_boxes(self, frame):
         return [(10.0, 20.0, 30.0, 40.0)]
@@ -210,9 +227,16 @@ def serve(conn) -> None:
                 if method == "configure":
                     getattr(obj, method)(args)
                     res = None
+                elif method == "chain":
+                    steps = [(str(op), dict(prm)) for op, prm in args.get("steps", [])]
+                    res = obj.chain(arrays[0], steps, background=arrays[1] if len(arrays) > 1 else None,
+                                    want_matte=bool(args.get("want_matte")))
                 else:
                     res = getattr(obj, method)(*arrays, **args)
-                if isinstance(res, np.ndarray):
+                if isinstance(res, tuple):           # several images (chain: frame, matte or None)
+                    outs = [r for r in res if isinstance(r, np.ndarray)]
+                    protocol.send(conn, {"ok": True, "arrays": protocol.pack(buf, outs)})
+                elif isinstance(res, np.ndarray):
                     protocol.send(conn, {"ok": True, "arrays": protocol.pack(buf, [res])})
                 else:
                     value = [list(map(float, b)) for b in res] if isinstance(res, list) else None

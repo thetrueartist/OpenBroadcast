@@ -93,15 +93,17 @@ class Channel:
         r = self.request({"op": "open", "kind": kind, "params": params}, timeout)
         return int(r["id"]), r.get("info") or {}
 
-    def call(self, oid: int, method: str, arrays=(), args=None, timeout: float = 5.0, out_bytes: int = 0):
+    def call(self, oid: int, method: str, arrays=(), args=None, timeout: float = 5.0, out_bytes: int = 0,
+             all_arrays: bool = False):
         arrays = [np.asarray(a) for a in arrays]
         shm = self._block(max(protocol.need(arrays), out_bytes)) if (arrays or out_bytes) else None
         specs = protocol.pack(shm.buf, arrays) if shm is not None else []
         r = self.request({"op": "call", "id": oid, "method": method, "shm": shm.name if shm else "",
                           "arrays": specs, "args": args or {}}, timeout)
         if r.get("arrays"):
-            return protocol.unpack(shm.buf, r["arrays"])[0]
-        return r.get("value")
+            got = protocol.unpack(shm.buf, r["arrays"])
+            return got if all_arrays else got[0]
+        return [] if all_arrays else r.get("value")
 
     def close(self) -> None:
         try:
@@ -322,6 +324,21 @@ class VideoProxy(_FrameProxy):
 
 
     SUPERRES_SCALES = (4 / 3, 1.5, 2.0, 3.0, 4.0)
+
+    def chain(self, frame, steps: list, background=None, want_matte: bool = False):
+        """Several NVIDIA effects in one call, the frame staying in GPU memory in the worker
+        (MaxineVideo.chain): one round trip and one upload and download per frame."""
+        h, w = frame.shape[:2]
+        scale = next((float(p["scale"]) for op, p in steps if op == "superres"), 1.0)
+        out_bytes = int(round(h * scale)) * int(round(w * scale)) * 3 + h * w * 4 + 64
+        arrays = [frame] + ([background] if background is not None else [])
+        key = ("chain", tuple(frame.shape), tuple(op for op, _ in steps))
+        timeout = self.frame_timeout if key in self._seen else self.open_timeout
+        got = self.ch.call(self.id, "chain", arrays, {"steps": [[op, dict(p)] for op, p in steps],
+                                                       "want_matte": bool(want_matte)},
+                           timeout, out_bytes, all_arrays=True)
+        self._seen.add(key)
+        return got[0], (got[1].astype(np.float32) if len(got) > 1 else None)
 
     def superres(self, frame, scale: float, mode: int = 1):
         h, w = frame.shape[:2]

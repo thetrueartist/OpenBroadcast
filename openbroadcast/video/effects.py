@@ -57,6 +57,11 @@ class VideoEffect:
     #: set by the runner in NVIDIA only mode
     _strict = False
 
+    def chain_steps(self, w: int, h: int) -> Optional[dict]:
+        """This effect as steps of NVIDIA's GPU chain (MaxineVideo.chain), or None if it cannot
+        be one: {"steps": [...], "detail": str, optional "background", "want_matte", "resize"}."""
+        return None
+
     def strict_precheck(self, hub) -> Optional[str]:
         """In NVIDIA only mode, why this effect cannot run on NVIDIA's runtime at all (so that no
         open model is even started for it), or None if it can try."""
@@ -121,6 +126,9 @@ class VideoNoiseRemoval(VideoEffect):
 
     def reset(self) -> None:
         self.prev = None
+
+    def chain_steps(self, w: int, h: int) -> Optional[dict]:
+        return {"steps": [("denoise", {"strength": self.strength})], "detail": "Denoising"}
 
     def process(self, frame, ctx):
         maxine = getattr(ctx.hub, "maxine", None)
@@ -686,6 +694,20 @@ class Background(VideoEffect):
                 return self._bg_cache
         return None
 
+    def chain_steps(self, w: int, h: int) -> Optional[dict]:
+        matte = ("matte", {"mode": 1 if self.mode == "performance" else 0})
+        if self.effect_id == "background_blur":
+            return {"steps": [matte, ("blur", {"strength": self.strength})], "detail": "GreenScreen matte, BackgroundBlur"}
+        if self.effect_id == "background_replace":
+            b = self._background(w, h)
+            if b is None:
+                return {"steps": [matte, ("blur", {"strength": self.strength})],
+                        "detail": "GreenScreen matte, BackgroundBlur (no image chosen)"}
+            return {"steps": [matte, ("composite", {})], "background": b,
+                    "detail": "GreenScreen matte, NvCVImage_Composite"}
+        return {"steps": [matte, ("remove", {"color": list(self.fill)})], "want_matte": True,
+                "detail": "GreenScreen matte, NvCVImage_CompositeOverConstant"}
+
     def _blur(self, frame: np.ndarray, m: np.ndarray) -> np.ndarray:
         h, w = frame.shape[:2]
         ds = 4
@@ -946,6 +968,21 @@ class SuperResolution(VideoEffect):
     def reset(self) -> None:
         if self._ai is not None and not self._ai.ok:
             self._ai = None  # retry after models are downloaded
+
+    def chain_steps(self, w: int, h: int) -> Optional[dict]:
+        size = self.output_size(w, h)
+        if size is None:
+            return {"steps": [], "detail": "unchanged size"}
+        want = size[1] / h
+        scales = (4 / 3, 1.5, 2.0, 3.0, 4.0)
+        s = min((x for x in scales if x >= want - 1e-3), default=max(scales))
+        out = (int(round(w * s)), int(round(h * s)))
+        detail = f"SuperRes x{s:.3g}"
+        res = {"steps": [("superres", {"scale": s, "mode": 1 if self.mode == "quality" else 0})], "detail": detail}
+        if out != size:
+            res["resize"] = size
+            res["detail"] += f", resized to {size[0]}x{size[1]} by OpenBroadcast"
+        return res
 
     def _nvidia(self, frame, size, maxine):
         """NVIDIA's SuperRes at its supported factor closest to the requested size (at least the

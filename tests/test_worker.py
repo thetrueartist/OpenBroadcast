@@ -235,3 +235,15 @@ def test_amd_launch_configures_zluda_and_the_translator(monkeypatch, tmp_path):
     assert e["ZLUDA_CC"] == "8.6" and e["SASSLIFT_NVDISASM"] == str(nvd) and e["HIP_PATH"] == str(hip)
     assert e["SASSLIFT_CACHE_DIR"].startswith(str(tmp_path / "home"))
     assert e["PATH"].split(runtime_env.os.pathsep)[0] == str(hip / "bin")
+
+
+def test_video_chain_is_one_round_trip(client):
+    v = VideoProxy(client, "unused")
+    f = np.random.default_rng(1).integers(0, 255, (180, 320, 3), dtype=np.uint8)
+    out, m = v.chain(f, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}), ("blur", {"strength": 0.5}),
+                         ("superres", {"scale": 2.0})], want_matte=True)
+    assert out.shape == (360, 640, 3) and m.shape == f.shape[:2] and m.dtype == np.float32
+    np.testing.assert_array_equal(out[::2, ::2], 255 - f // 2)   # the stand-in's denoise then blur
+    bg = np.zeros_like(f)
+    out, m = v.chain(f, [("matte", {}), ("composite", {})], background=bg)
+    assert m is None and np.array_equal(out, bg)

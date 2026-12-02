@@ -683,3 +683,81 @@ def test_video_super_resolution_uses_nvidia_superres(vfx_runtime):
     info = runner.engine_info()["video_super_resolution"]
     assert out.shape[0] == 60 and "x2" in info["detail"] and "resized" in info["detail"]
     runner.hub.maxine.close()
+
+
+def test_a_chain_on_the_gpu_matches_the_effects_one_by_one(vfx_runtime):
+    """chain() keeps the frame in GPU memory between NVIDIA's effects (one upload, one download)
+    and must give exactly what running them one at a time through host memory gives."""
+    from openbroadcast.nvidia.vfx import MaxineVideo, NvVFXError
+    mv = MaxineVideo(vfx_runtime)
+    f = _frame(36, 64, 9)
+    d = mv.denoise(f, 1.0)
+    m = mv.matte(d)
+    out, matte = mv.chain(f, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}), ("blur", {"strength": 0.5})],
+                          want_matte=True)
+    np.testing.assert_array_equal(out, mv.blur(d, m, 0.5))
+    np.testing.assert_array_equal(matte, m)
+    bg = _frame(36, 64, 11)
+    out, _ = mv.chain(f, [("matte", {"mode": 0}), ("composite", {})], background=bg)
+    np.testing.assert_array_equal(out, mv.composite(f, mv.matte(f), bg))
+    out, _ = mv.chain(f, [("matte", {"mode": 0}), ("remove", {"color": (0, 255, 0)}), ("superres", {"scale": 2.0})])
+    np.testing.assert_array_equal(out, mv.superres(mv.remove(f, mv.matte(f), (0, 255, 0)), 2.0))
+    with pytest.raises(NvVFXError, match="needs a matte"):
+        mv.chain(f, [("blur", {"strength": 0.5})])
+    with pytest.raises(NvVFXError, match="last step"):
+        mv.chain(f, [("superres", {"scale": 2.0}), ("denoise", {})])
+    mv.close()
+
+
+def test_the_camera_pipeline_chains_consecutive_nvidia_effects(vfx_runtime):
+    """Video noise removal then background blur run as one GPU pass (MaxineVideo.chain) when both
+    are on: the output equals running them one at a time, and both report NVIDIA and the pass."""
+    from openbroadcast.core import engines
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    from openbroadcast.video.pipeline import EffectRunner
+    mv = MaxineVideo(vfx_runtime)
+    calls = []
+    real_chain = mv.chain
+    mv.chain = lambda *a, **k: calls.append(a[1]) or real_chain(*a, **k)
+    runner = EffectRunner(realtime=True)
+    runner.hub.nvidia_requested = True
+    runner.hub.maxine = mv
+    runner.update({"video_noise_removal": {"strength": 0.8}, "background_blur": {"strength": 0.5, "mode": "quality"}})
+    f = _frame(36, 64, 3)
+    out, _ = runner.process(f.copy())
+    assert len(calls) == 1 and [op for op, _ in calls[0]] == ["denoise", "matte", "blur"]
+    d = mv.denoise(f, 0.8)
+    np.testing.assert_array_equal(out, mv.blur(d, mv.matte(d), 0.5))
+    info = runner.engine_info()
+    assert all(v["engine"] == engines.NVIDIA and "one GPU pass" in v["detail"] for v in info.values()), info
+    mv.chain = real_chain
+    mv.close()
+
+
+def test_a_failing_chain_falls_back_to_one_effect_at_a_time():
+    from openbroadcast.core import engines
+    from openbroadcast.video.pipeline import EffectRunner
+
+    class Maxine:
+        def chain(self, *a, **k):
+            raise RuntimeError("chain broke")
+
+        def denoise(self, f, s):
+            return f
+
+        def matte(self, f, mode=0):
+            return np.ones(f.shape[:2], np.float32)
+
+        def blur(self, f, m, s):
+            return f
+
+        def close(self):
+            pass
+    runner = EffectRunner(realtime=True)
+    runner.hub.nvidia_requested = True
+    runner.hub.maxine = Maxine()
+    runner.update({"video_noise_removal": {"strength": 0.8}, "background_blur": {"strength": 0.5}})
+    runner.process(np.zeros((36, 64, 3), np.uint8))
+    info = runner.engine_info()
+    assert info["video_noise_removal"]["detail"] == "Denoising"          # ran on its own, still NVIDIA
+    assert info["background_blur"]["engine"] == engines.NVIDIA

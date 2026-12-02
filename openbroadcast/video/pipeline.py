@@ -76,7 +76,18 @@ class EffectRunner:
         ctx = self.hub.context(frame)
         out = frame
         strict = bool(getattr(self.hub, "strict", False) and getattr(self.hub, "nvidia_requested", False))
+        groups = self._chain_groups(effs) if getattr(self.hub, "nvidia_requested", False) else {}
+        chained: set = set()
         for eid, eff in effs:
+            if eid in chained:
+                continue
+            if eid in groups:                       # a run of NVIDIA effects, in one GPU pass
+                ctx.frame = out
+                done = self._run_chain(groups[eid], ctx)
+                if done:
+                    chained |= done
+                    out = ctx.frame
+                    continue
             t0 = time.perf_counter()
             eff._strict = strict
             if strict:
@@ -100,6 +111,60 @@ class EffectRunner:
             alpha = cv2.resize(alpha, (out.shape[1], out.shape[0]))
         self.last_alpha = alpha
         return out, alpha
+
+    #: effects NVIDIA's runtime can run back to back on the GPU (MaxineVideo.chain)
+    CHAINABLE = ("video_noise_removal", "background_blur", "background_replace", "background_remove",
+                 "video_super_resolution")
+
+    def _chain_groups(self, effs: list) -> dict:
+        """{first effect id: [(id, effect), ...]} for each run of two or more consecutive effects
+        NVIDIA's runtime can run back to back on the GPU, when its runtime offers chain()."""
+        maxine = getattr(self.hub, "maxine", None)
+        if maxine is None or not hasattr(maxine, "chain"):
+            return {}
+        groups, cur = {}, []
+        for eid, eff in effs + [(None, None)]:
+            if eid in self.CHAINABLE:
+                cur.append((eid, eff))
+                continue
+            if len(cur) >= 2:
+                groups[cur[0][0]] = cur
+            cur = []
+        return groups
+
+    def _run_chain(self, group: list, ctx) -> set:
+        """One group as one chain: one upload, one download (and one call to the worker) per frame
+        instead of one per effect. Returns the ids it processed, or nothing if the group cannot be
+        chained or the chain fails; the per-effect path then runs it and falls back or reports the
+        failure as usual."""
+        maxine = getattr(self.hub, "maxine", None)
+        frame = ctx.frame
+        h, w = frame.shape[:2]
+        plan = [(eid, eff, eff.chain_steps(w, h)) for eid, eff in group]
+        if maxine is None or any(p is None for _, _, p in plan):
+            return set()
+        steps = [st for _, _, p in plan for st in p["steps"]]
+        background = next((p["background"] for _, _, p in plan if p.get("background") is not None), None)
+        want_matte = any(p.get("want_matte") for _, _, p in plan)
+        resize = next((p["resize"] for _, _, p in plan if p.get("resize")), None)
+        t0 = time.perf_counter()
+        try:
+            out, matte = maxine.chain(frame, steps, background=background, want_matte=want_matte)
+        except Exception as e:  # noqa: BLE001
+            log.warning("NVIDIA chain failed (%s); running the effects one at a time", e)
+            return set()
+        if resize is not None:
+            out = cv2.resize(out, resize, interpolation=cv2.INTER_LANCZOS4)
+        names = ", ".join(p["detail"].split(",")[0] for _, _, p in plan)
+        ms = (time.perf_counter() - t0) * 1000 / len(plan)
+        for eid, eff, p in plan:
+            eff.last_engine = engines.info(engines.NVIDIA, f"{p['detail']}; one GPU pass: {names}")
+            if p.get("want_matte") and matte is not None:
+                ctx.alpha = matte
+                eff.last_alpha = matte
+            self.timings[eid] = 0.8 * self.timings.get(eid, 0.0) + 0.2 * ms
+        ctx.frame = out
+        return {eid for eid, _, _ in plan}
 
     def reset(self) -> None:
         for e in self._effects.values():
