@@ -104,11 +104,23 @@ and never put one in the repository or a build.
 
 Downloads are deleted once they are unpacked. NVIDIA's licences permit redistribution as part of an
 application, but license the runtimes to run only on NVIDIA Platforms (AI Product-Specific Terms
-§8.15), and the NGC copy is for the user's personal use only (§1.2.8). Hosting them on
-OpenBroadcast's releases for the AMD path was investigated and is not permitted without NVIDIA's
-written permission (`docs/licensing.md`, "Hosting NVIDIA's runtimes on OpenBroadcast's releases").
-So nothing of NVIDIA's goes into the repository, a release or the installer unless the owner
-decides otherwise after establishing the permissions.
+§8.15), and the NGC copy is for the user's personal use only (§1.2.8). Hosting our own packages
+of NVIDIA's files on OpenBroadcast's releases remains the desired architecture wherever
+redistribution is permitted. For the AMD path, permission is not established (`docs/licensing.md`,
+"Hosting NVIDIA's runtimes on OpenBroadcast's releases"). So nothing of NVIDIA's goes into the
+repository, a release or the installer, and the setup keeps acquiring NVIDIA's files from NVIDIA,
+unless the owner decides otherwise after establishing the permissions.
+
+NVIDIA's licence terms are contract, not statute. The unresolved legal questions are recorded once,
+concisely, in `docs/licensing.md` ("Legal position"). They cover:
+- contract versus copyright;
+- the distribution grant;
+- CDPA s50B, s50BA and s296A;
+- consumer law.
+
+Do not reopen the whole investigation in every session, and do not present NVIDIA's contractual
+position as settled law. Licensing research does not block work on the independent compatibility
+technology (owner's decision, December 2026).
 
 The developer test tools in `compat/` that unpack NVIDIA's installers with 7-Zip stay, as
 developer and testing tools only (owner's decision, December 2026), on condition that they are
