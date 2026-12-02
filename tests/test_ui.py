@@ -256,6 +256,7 @@ def _video_runtimes(monkeypatch, tmp_path):
         exe.parent.mkdir(parents=True, exist_ok=True)
         exe.write_bytes(b"MZ")
         return exe
+    log.files = files
     monkeypatch.setattr(nvrt, "fetch_installer", fetch_installer)
     monkeypatch.setattr(nvrt, "run_installer", run_installer)
     monkeypatch.setattr(components, "install_hip", install_hip)
@@ -274,7 +275,7 @@ def test_setup_installs_video_effects_and_ar_with_no_click(app, engine, monkeypa
     w = SetupWizard(engine, theme.palette("dark"))
     w._go(1)
     notes = " ".join(lb.text() for lb in w.stack.widget(1).findChildren(type(w.status)))
-    assert "opens each as soon as it has downloaded" in notes        # said before anything downloads
+    assert "unpacks only the runtime files" in notes and "administrator" in notes   # said beforehand
     assert "outside NVIDIA's licence" in notes
     w._go(1)
     assert not w.next.isEnabled()                    # the page cannot be left while it works
@@ -420,3 +421,71 @@ def test_a_long_device_name_does_not_push_the_live_panel_off_screen(app, engine,
         w.hotkeys.stop()
         w.close()
         w.deleteLater()
+
+
+def _packages(monkeypatch, tmp_path):
+    """As _video_runtimes, with NVIDIA's Video Effects and AR packages unpackable (stand-ins for
+    nvidia_runtimes.licence and .extract; tests/test_packages.py covers the real ones)."""
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log, pf = _video_runtimes(monkeypatch, tmp_path)
+    man = nvrt.manifest()
+    for k in ("vfx", "ar"):
+        man[k][0]["package"] = {"stand-in": True}
+    monkeypatch.setattr(nvrt, "run_installer", lambda path: pytest.fail(f"an installer ran: {path}"))
+    licence_sha = "ab" * 32                       # the same licence in both packages, as NVIDIA ships them
+
+    def licence(kind):
+        assert ("download", kind) in log          # read from the downloaded package
+        return "NVIDIA SOFTWARE LICENSE AGREEMENT\n1. LICENSE", licence_sha
+
+    def extract(kind, progress=None, cancelled=lambda: False):
+        log.append(("unpack", kind))
+        nvrt.fetch_installer(kind)
+        dest = nvrt.private_dir(kind)
+        for n, b in log.files[kind].items():
+            (dest / n).parent.mkdir(parents=True, exist_ok=True)
+            (dest / n).write_bytes(b)
+        return nvrt.verify(kind, dest)
+    monkeypatch.setattr(nvrt, "licence", licence)
+    monkeypatch.setattr(nvrt, "extract", extract)
+    return log, licence_sha
+
+
+def test_video_effects_and_ar_are_unpacked_after_one_licence_without_any_installer(app, engine, monkeypatch,
+                                                                                   tmp_path):
+    """No installer, no administrator rights: NVIDIA's licence is shown once (both packages carry the
+    same one), then both runtimes are unpacked into this user's folder, checked and used."""
+    from openbroadcast.setup import nvidia_runtimes as nvrt
+    log, licence_sha = _packages(monkeypatch, tmp_path)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    asked = []
+    w.licence_prompt = lambda kind, text: asked.append((kind, text.splitlines()[0])) or True
+    w._go(1)
+    w._go(1)
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert asked == [("vfx", "NVIDIA SOFTWARE LICENSE AGREEMENT")]
+    assert [k for what, k in log if what == "unpack"] == ["vfx", "ar"]
+    for k in ("vfx", "ar"):
+        assert Path(engine.state.setting(f"nvidia_{k}_dir")) == nvrt.private_dir(k).resolve()
+        assert "every file verified" in w.comp_rows[k].text()
+    assert licence_sha in engine.state.setting("nvidia_licences_accepted")
+    assert w.status.text() == "Done." and not w._plan()
+    w.reject()
+
+
+def test_a_declined_licence_sets_nothing_up(app, engine, monkeypatch, tmp_path):
+    log, _ = _packages(monkeypatch, tmp_path)
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.setup_wizard import SetupWizard
+    w = SetupWizard(engine, theme.palette("dark"))
+    w.licence_prompt = lambda kind, text: False
+    w._go(1)
+    w._go(1)
+    _wait(app, lambda: w._auto_started and not w._running and w._verified and not w._busy)
+    assert not [k for what, k in log if what == "unpack"]
+    assert "NVIDIA Video Effects: NVIDIA's licence was not accepted" in w.status.text()
+    assert w._plan()[:2] == ["vfx", "ar"] and not engine.state.setting("nvidia_vfx_dir")
+    assert not engine.state.setting("nvidia_licences_accepted")
+    w.reject()

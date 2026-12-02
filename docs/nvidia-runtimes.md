@@ -9,21 +9,29 @@ limit exists is in [licensing.md](licensing.md) ("What the setup automates, and 
 
 | Component | NVIDIA GPU | AMD GPU |
 |---|---|---|
-| AMD HIP runtime | not needed | downloaded and unpacked |
+| AMD HIP runtime | not needed | downloaded and unpacked (skipped when AMD's HIP SDK is installed) |
 | nvdisasm | not needed | downloaded from NVIDIA; `nvdisasm.exe` and its licence kept |
-| Video Effects 0.7.6 | NVIDIA's installer downloaded and opened | NVIDIA's installer downloaded and opened |
-| AR 0.8.7 | NVIDIA's installer downloaded and opened | NVIDIA's installer downloaded and opened |
+| Video Effects 0.7.6 | NVIDIA's package downloaded, NVIDIA's licence shown, runtime unpacked | the same |
+| AR 0.8.7 | NVIDIA's package downloaded, NVIDIA's licence shown, runtime unpacked | the same |
 | Audio Effects 1.6.1.2 | NVIDIA's installer downloaded and opened | **not possible**: see below |
 
-NVIDIA's installers are downloaded first, and each opens as soon as it has downloaded, while the
-other downloads continue: the questions come first, and the long downloads (HIP is 3.2 GB) need no
-one. Each NVIDIA installer shows NVIDIA's licence and asks Windows for administrator permission;
-accept both. That is all you do. When an installer closes, the setup finds what it installed,
-checks every file and uses it. **Stop** pauses; the downloads resume where they stopped when you
-press **Set up automatically** or open the setup again. If you decline Windows' prompt, the setup
-says so and one press of **Set up automatically** opens the installer again.
+**Video Effects and AR: no installer, no administrator rights.**
+1. The setup downloads NVIDIA's own packages (2.1 GB) and checks their SHA-256.
+2. It shows you the licence they carry, the same text NVIDIA's installer would show. Both packages
+   carry the same licence, so you accept it once.
+3. Once you accept, it unpacks only the runtime's libraries, models and licence documents into
+   OpenBroadcast's own folder (`%LOCALAPPDATA%\openbroadcast\runtimes\vfx` and `...\ar`, 3.1 GB
+   together), checking every file against NVIDIA's pinned hashes.
+4. It deletes the downloaded packages.
 
-After an update from 1.1.2 or older, the setup opens once more by itself if NVIDIA's Video Effects
+Nothing goes into Program Files or the registry, and nothing asks Windows for permission. To remove
+the runtimes, delete those folders. If you decline the licence, nothing is set up from those
+packages.
+
+The downloads continue meanwhile (HIP is 3.2 GB and needs no one). **Stop** pauses; the downloads
+resume where they stopped when you press **Set up automatically** or open the setup again.
+
+After an update from an older version, the setup opens once more by itself if NVIDIA's Video Effects
 or AR runtime is not set up yet.
 
 ## Audio Effects on an AMD GPU
@@ -100,16 +108,18 @@ The NVIDIA Audio Effects row on the Components page says one of:
 
 ### Where OpenBroadcast loads NVIDIA's runtimes from
 
-Only from folders no other standard user of the computer can change: Program Files (where NVIDIA's
-installers put the runtimes) and OpenBroadcast's own folder in your profile. A runtime found or
+Only from folders no other standard user of the computer can change: OpenBroadcast's own folder in
+your profile (where the setup unpacks Video Effects and AR) and Program Files (where NVIDIA's
+installers put the runtimes). A runtime found or
 chosen anywhere else is checked and then copied there; a folder set by an older version that is not
 in one of those places is not used until the setup has checked and copied it, and the effect says
 so.
 
 ## Video Effects and AR by hand
 
-The setup does this for you. To do it yourself instead, download and run NVIDIA's installers,
-accept the licence, then run the setup again:
+The setup does this for you, without running these installers. If you install them yourself
+instead (they ask for administrator rights and install into Program Files), run the setup again
+afterwards and it finds and checks what they installed:
 
 | Runtime | Installer | Size, SHA-256 | Installs to |
 |---|---|---|---|

@@ -3,13 +3,15 @@
 1. This computer: GPU, driver, the bundled compatibility layer, what is already installed.
 2. Engine mode: NVIDIA preferred (recommended, experimental), NVIDIA only (strict), open models.
 3. Components: finds NVIDIA's runtimes on this computer and checks every file against NVIDIA's pinned
-   builds, then starts by itself every permitted step that is still needed: NVIDIA's own installers
-   for the runtimes that are missing (downloaded from NVIDIA, checked, and opened so that NVIDIA's
-   installer shows NVIDIA's licence and Windows asks for permission), and on an AMD GPU AMD's HIP
-   runtime and NVIDIA's nvdisasm (downloaded and checked). NVIDIA's installers open as soon as each
-   has downloaded, so the only questions come first; the long downloads continue meanwhile and after.
-   What it installs is found, checked and saved. What cannot be automated, and why, is said on the
-   page; the page before says what this page will download.
+   builds, then starts by itself every permitted step that is still needed: NVIDIA's Video Effects
+   and AR packages (downloaded from NVIDIA and checked; once the user accepts the licence NVIDIA's
+   installer shows, shown here, the runtime files are unpacked into this user's own folder, with no
+   installer run and no administrator rights), NVIDIA's Audio Effects installer on an NVIDIA GPU
+   (opened so that it shows NVIDIA's licence and Windows asks for permission), and on an AMD GPU
+   AMD's HIP runtime and NVIDIA's nvdisasm. The licence question comes as soon as the first package
+   has downloaded; the long downloads continue meanwhile and after. What is set up is checked file
+   by file and saved, and downloaded packages are deleted. What cannot be automated, and why, is
+   said on the page; the page before says what this page will download.
 4. Check: starts the NVIDIA worker and loads NVIDIA's models, showing what runs.
 
 The mode is saved only when the user finishes or picks it; closing the dialog changes nothing.
@@ -20,8 +22,8 @@ import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QLabel, QProgressBar,
-                               QPushButton, QRadioButton, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QLabel, QPlainTextEdit,
+                               QProgressBar, QPushButton, QRadioButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from ..branding import APP_NAME
 from ..core import modes
@@ -36,7 +38,8 @@ OK, MISSING = "✔", "✖"
 #: Video Effects or AR runtime is not set up is then offered the setup once more (needs_setup_again).
 #: 2: 1.1.3 installs NVIDIA's Video Effects and AR runtimes by itself (1.1.0 and 1.1.1 could not
 #: check any runtime, the list of NVIDIA's builds was missing from them).
-SETUP_REVISION = 2
+#: 3: 1.1.4 unpacks them without an installer or administrator rights.
+SETUP_REVISION = 3
 ERROR_CANCELLED = 1223              # Windows: the user declined the permission prompt
 
 
@@ -61,6 +64,7 @@ class SetupWizard(QDialog):
     finished_task = Signal(str, str)        # task, error ("" when it succeeded)
     verdicts_ready = Signal(object)         # {kind: Verdict or None}
     installer_state = Signal(str)           # what NVIDIA's installer step is doing ("" when none)
+    licence_needed = Signal(str, str, object, object)   # kind, licence text, threading.Event, answer box
 
     def __init__(self, engine, colors, parent=None):
         super().__init__(parent)
@@ -99,6 +103,8 @@ class SetupWizard(QDialog):
         self.finished_task.connect(self._on_task_done)
         self.verdicts_ready.connect(self._on_verdicts)
         self.installer_state.connect(self._on_installer_state)
+        self.licence_needed.connect(self._on_licence_needed)
+        self.licence_prompt = self._licence_dialog      # (kind, text) -> accepted; tests replace it
         self._go(0)
 
     # -- pages -------------------------------------------------------------------------------------
@@ -177,11 +183,12 @@ class SetupWizard(QDialog):
         if self.report.path == "amd":
             return [
                 tr("With an NVIDIA mode, the next page sets up NVIDIA's engine by itself: it downloads NVIDIA's "
-                   "Video Effects and AR installers (2.1 GB) from NVIDIA and opens each as soon as it has "
-                   "downloaded, then AMD's HIP runtime (3.2 GB) from AMD and nvdisasm (50 MB) from NVIDIA. Each "
-                   "download is checked against its pinned SHA-256. In NVIDIA's installers, accept NVIDIA's "
-                   "licence and Windows' permission prompt yourself; {app} then finds, checks and uses what they "
-                   "install. Stop on that page pauses it.", app=APP_NAME),
+                   "Video Effects and AR packages (2.1 GB) from NVIDIA, shows you NVIDIA's licence and, once you "
+                   "accept it, unpacks only the runtime files into {app}'s own folder: no installer runs and "
+                   "nothing asks for administrator rights. It also downloads nvdisasm (50 MB) from NVIDIA and, if "
+                   "it is not installed, AMD's HIP runtime (3.2 GB) from AMD. Every download and every file is "
+                   "checked against its pinned SHA-256, and the downloads are deleted once they are unpacked. Stop "
+                   "on that page pauses it.", app=APP_NAME),
                 tr("Licence (not something {app} can change, and not changed by accepting anything here): NVIDIA "
                    "licenses its Audio Effects, Video Effects and AR runtimes, and nvdisasm, for systems with NVIDIA "
                    "GPUs, and its licence prohibits replacing their CUDA libraries and translating their GPU code for "
@@ -189,10 +196,11 @@ class SetupWizard(QDialog):
                    "depends on your circumstances and local law. Details: docs/licensing.md.", app=APP_NAME),
             ]
         if self.report.path == "nvidia":
-            return [tr("With an NVIDIA mode, the next page downloads NVIDIA's installers for the runtimes that are "
-                       "missing from NVIDIA, checks each against its pinned SHA-256 and opens it. Accept NVIDIA's "
-                       "licence and Windows' permission prompt in it yourself; {app} then finds, checks and uses "
-                       "what it installed.", app=APP_NAME)]
+            return [tr("With an NVIDIA mode, the next page downloads what is missing from NVIDIA and checks it "
+                       "against its pinned SHA-256: the Video Effects and AR packages are unpacked into {app}'s own "
+                       "folder once you accept NVIDIA's licence (no installer, no administrator rights); NVIDIA's "
+                       "Audio Effects installer is opened, and you accept NVIDIA's licence and Windows' permission "
+                       "prompt in it.", app=APP_NAME)]
         return []
 
     def _page_components(self) -> QWidget:
@@ -357,7 +365,8 @@ class SetupWizard(QDialog):
             self.comp_rows[kind].setText(self._verdict_text(kind) if self._verified else tr("looking…"))
         steps = self._plan()
         names = {"hip": tr("AMD HIP runtime"), "nvdisasm": "nvdisasm",
-                 **{k: tr("NVIDIA {name} installer", name=nvrt.NAMES[k]) for k in nvrt.KINDS}}
+                 **{k: tr("NVIDIA {name} runtime", name=nvrt.NAMES[k]) if nvrt.extractable(k) else
+                    tr("NVIDIA {name} installer", name=nvrt.NAMES[k]) for k in nvrt.KINDS}}
         if not self._verified:
             self.plan_label.setText("")
         elif steps:
@@ -446,15 +455,54 @@ class SetupWizard(QDialog):
                 for ev in ready.values():
                     ev.set()
 
+        def unpack(k: str) -> None:
+            name = nvrt.NAMES[k]
+            licence_text, lic = nvrt.licence(k)
+            accepted = dict(self.engine.state.setting("nvidia_licences_accepted") or {})
+            if lic not in accepted:
+                self.installer_state.emit(tr("NVIDIA's licence for {name} is shown: accept it to set it up.",
+                                             name=name))
+                if not self._ask_licence(k, licence_text):
+                    errors.append(tr("NVIDIA {name}: NVIDIA's licence was not accepted, so it was not set up",
+                                     name=name))
+                    return
+                accepted[lic] = time.strftime("%Y-%m-%d")
+                self.engine.state.update_settings(nvidia_licences_accepted=accepted)
+            shown = [-1]
+
+            def step(what: str, n: int, total: int) -> None:
+                pct = int(100 * n / total) if total else 0
+                if pct != shown[0]:
+                    shown[0] = pct
+                    self.installer_state.emit(
+                        tr("Checking NVIDIA's {name} package: {pct}%", name=name, pct=pct) if what.startswith("checking")
+                        else tr("Unpacking NVIDIA's {name} runtime into {app}'s folder: {pct}%", name=name,
+                                pct=pct, app=APP_NAME))
+            v = nvrt.extract(k, step, cancelled)
+            if not v.usable:
+                errors.append(tr("NVIDIA {name}: the unpacked runtime did not check out ({detail})", name=name,
+                                 detail=v.detail or v.status))
+
         def installs():
             for k in installers:
                 if len(installers) > 1 or tools:
-                    self.installer_state.emit(tr("Downloading NVIDIA's {name} installer; it opens when it has "
-                                                 "downloaded.", name=nvrt.NAMES[k]))
+                    self.installer_state.emit(
+                        tr("Downloading NVIDIA's {name} package; NVIDIA's licence is shown when it has downloaded.",
+                           name=nvrt.NAMES[k]) if nvrt.extractable(k) else
+                        tr("Downloading NVIDIA's {name} installer; it opens when it has downloaded.",
+                           name=nvrt.NAMES[k]))
                 ready[k].wait()
                 if self._cancel:
                     break
                 if k in failed:
+                    continue
+                if nvrt.extractable(k):
+                    try:
+                        unpack(k)
+                    except components.Cancelled:
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(describe(k, e))
                     continue
                 self.installer_state.emit(tr("NVIDIA's {name} installer is open: accept NVIDIA's licence and "
                                              "Windows' permission prompt in it. {app} continues when it closes.",
@@ -483,6 +531,47 @@ class SetupWizard(QDialog):
     def _on_installer_state(self, what: str) -> None:
         self.installer_label.setText(what)
         self.installer_label.setVisible(bool(what))
+
+    def _ask_licence(self, kind: str, licence_text: str) -> bool:
+        """From a setup thread: show NVIDIA's licence on the interface thread and wait for the answer
+        (no answer, when the setup is stopped or closed meanwhile)."""
+        ev, box = threading.Event(), {}
+        self.licence_needed.emit(kind, licence_text, ev, box)
+        while not ev.wait(0.2):
+            if self._cancel:
+                return False
+        return bool(box.get("ok"))
+
+    def _on_licence_needed(self, kind: str, licence_text: str, ev, box) -> None:
+        try:
+            box["ok"] = bool(self.licence_prompt(kind, licence_text))
+        finally:
+            ev.set()
+
+    def _licence_dialog(self, kind: str, licence_text: str) -> bool:
+        names = " and ".join(nvrt.NAMES[k] for k in nvrt.KINDS if nvrt.extractable(k)) or nvrt.NAMES[kind]
+        d = QDialog(self)
+        d.setWindowTitle(tr("NVIDIA's licence"))
+        d.resize(760, 640)
+        lay = QVBoxLayout(d)
+        lay.addWidget(text(tr("NVIDIA's {names} packages come with this licence: it is the text NVIDIA's installer "
+                              "shows. Accept it to unpack the runtime into {app}'s own folder; Decline sets up "
+                              "nothing from them. Accepting it here does not change what it allows (see the Engine "
+                              "mode page).", names=names, app=APP_NAME), "Muted"))
+        body = QPlainTextEdit(licence_text)
+        body.setReadOnly(True)
+        lay.addWidget(body, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        no = QPushButton(tr("Decline"))
+        yes = QPushButton(tr("Accept"))
+        yes.setObjectName("Primary")
+        no.clicked.connect(d.reject)
+        yes.clicked.connect(d.accept)
+        row.addWidget(no)
+        row.addWidget(yes)
+        lay.addLayout(row)
+        return d.exec() == QDialog.Accepted
 
     def _on_progress(self, what: str, n: int, total: int) -> None:
         if total:

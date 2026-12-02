@@ -21,11 +21,19 @@ default, or the user's Downloads) is copied into the data folder, file by file f
 and hashed again as it is copied, and the copy is what OpenBroadcast uses. A file planted or swapped
 in the original folder therefore never reaches the worker.
 
-Installing: NVIDIA's own installer, downloaded from NVIDIA and checked against its pinned SHA-256,
-then started so that NVIDIA's installer shows NVIDIA's licence and installs as it always does.
+Unpacking (Video Effects, AR): NVIDIA's pinned package, downloaded from NVIDIA and checked against
+its SHA-256, is not run. The setup shows the licence NVIDIA's installer shows (taken from the package
+and checked against its pinned SHA-256); once the user accepts it, only the runtime's libraries and
+models are read out of the package (nsis.py: each at its recorded place, bounded, hashed) into this
+user's data folder, a protected folder. No administrator rights, nothing outside the user's
+profile, and the package is deleted once the runtime is in place. NVIDIA's Video Effects and AR
+packages make no hardware check, so nothing is worked around by not running them (docs/licensing.md).
+
+Installing (Audio Effects on an NVIDIA GPU): NVIDIA's own installer, downloaded and checked the same
+way, then started so that NVIDIA's installer shows NVIDIA's licence and installs as it always does.
 OpenBroadcast never accepts NVIDIA's licence for the user, never runs an installer silently, and
 never unpacks an installer to get around a check it makes: the Audio Effects installer refuses GPUs
-other than NVIDIA RTX ones, so on any other GPU it is not offered (docs/licensing.md).
+other than NVIDIA RTX ones, so on any other GPU it is not offered.
 """
 from __future__ import annotations
 
@@ -44,7 +52,8 @@ from typing import Callable, Iterable, Optional
 
 from ..core.paths import data_dir
 from ..nvidia import resolved_trusted
-from . import components
+from . import components, nsis
+from .rtf import rtf_to_text
 
 Progress = Callable[[str, int, int], None]
 
@@ -435,15 +444,21 @@ def secure(kind: str, v: Verdict, progress: Optional[Progress] = None,
         for name in LICENCE_FILES:
             if (src / name).is_file() and not (src / name).is_symlink():
                 shutil.copyfile(src / name, staging / name)
-        (staging / ".openbroadcast-source").write_text(
-            json.dumps({"version": v.version, "build": v.build, "copied_from": str(src)}), encoding="utf-8")
-        if dest.exists():
-            shutil.rmtree(dest)
-        os.replace(staging, dest)
+        _commit(staging, dest, digests, {"version": v.version, "build": v.build, "copied_from": str(src)})
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    known = _load_cache()                          # the copy is known good: no need to hash it again
+    return verify(kind, dest)
+
+
+def _commit(staging: Path, dest: Path, digests: dict, source: dict) -> None:
+    """Put a checked staging folder in place of dest (one rename on the same drive) and remember the
+    hashes of what is in it, so it is not hashed again."""
+    (staging / ".openbroadcast-source").write_text(json.dumps(source), encoding="utf-8")
+    if dest.exists():
+        shutil.rmtree(dest)
+    os.replace(staging, dest)
+    known = _load_cache()
     for name, sha in digests.items():
         st = _stat_key(dest / name)
         if st:
@@ -452,7 +467,87 @@ def secure(kind: str, v: Verdict, progress: Optional[Progress] = None,
         _cache_file().write_text(json.dumps(known), encoding="utf-8")
     except OSError:
         pass
-    return verify(kind, dest)
+
+
+# -- unpacking -------------------------------------------------------------------------------------
+
+def extractable(kind: str) -> bool:
+    """Whether the pinned build's package can be unpacked instead of run (its file places are known)."""
+    try:
+        return "package" in pinned(kind)
+    except (KeyError, StopIteration, ManifestMissing):
+        return False
+
+
+def package_path(kind: str) -> Path:
+    return components.downloads_dir() / installer_download(kind).name
+
+
+def _inside(root: Path, name: str) -> Path:
+    """root/name for a name from the pinned list: relative, '/'-separated, no '..', no drive."""
+    parts = name.split("/")
+    if not name or name.startswith("/") or "\\" in name or ":" in name or any(p in ("", ".", "..") for p in parts):
+        raise nsis.PackageError(f"refusing the file name {name!r}")
+    return root.joinpath(*parts)
+
+
+def licence(kind: str) -> tuple[str, str]:
+    """(text, SHA-256) of the licence NVIDIA's installer in the downloaded package shows, checked
+    against the pinned hash before it is shown."""
+    pkg = pinned(kind)["package"]
+    lic = pkg["licence"]
+    with open(package_path(kind), "rb") as f:
+        hdr = nsis.read_header(f, *pkg["header"])
+    raw = hdr[lic["start"]:lic["end"]]
+    if hashlib.sha256(raw).hexdigest() != lic["sha256"]:
+        raise nsis.PackageError("the licence in the package is not the one recorded for it")
+    return rtf_to_text(raw), lic["sha256"]
+
+
+def extract(kind: str, progress: Optional[Progress] = None,
+            cancelled: Callable[[], bool] = lambda: False) -> Verdict:
+    """Unpack the pinned build's libraries, models and licence documents from NVIDIA's downloaded
+    package into this user's data folder, check every file, and delete the package. The caller has
+    shown NVIDIA's licence (licence()) and the user has accepted it."""
+    build = pinned(kind)
+    pkg = build["package"]
+    exe = fetch_installer(kind, progress, cancelled)         # the exact pinned package, hashed again
+    items = [(n, sha, size, *pkg["blocks"][n]) for n, (sha, size) in build["files"].items()]
+    items += [(n, sha, size, off, comp, stored) for n, (sha, size, off, comp, stored) in pkg.get("docs", {}).items()]
+    need = sum(i[2] for i in items)
+    dest = private_dir(kind)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(dest.parent).free < need + (256 << 20):
+        raise IOError(f"unpacking NVIDIA {NAMES[kind]} needs {need / 1e9:.1f} GB free on that drive")
+    staging = dest.with_name(dest.name + ".unpacking")
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    label = f"unpacking NVIDIA {NAMES[kind]}"
+    done = 0
+    digests = {}
+    try:
+        with open(exe, "rb") as f:
+            for name, sha, size, off, comp, stored in items:
+                target = _inside(staging, name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                base = done
+                with open(target, "wb") as out:
+                    nsis.copy_block(f, off, bool(comp), stored, size, sha, out, cancelled,
+                                    (lambda n, b=base, st=stored, sz=size: progress(label, b + n * sz // st, need))
+                                    if progress else None)
+                done += size
+                if name in build["files"]:
+                    digests[name] = sha
+        _commit(staging, dest, digests, {"version": build["version"], "build": build["build"],
+                                         "unpacked_from": exe.name, "sha256": installer_download(kind).sha256})
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    v = verify(kind, dest)
+    if v.usable:
+        exe.unlink(missing_ok=True)                  # the runtime is in place: the package is not kept
+    return v
 
 
 # -- installing ------------------------------------------------------------------------------------

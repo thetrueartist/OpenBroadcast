@@ -49,6 +49,9 @@ DEFAULT_SETTINGS = {
     "setup_completed": False,
     # the setup revision last finished or offered (ui/setup_wizard.SETUP_REVISION)
     "setup_revision": 0,
+    # NVIDIA licences the user accepted in the setup before a package was unpacked: {SHA-256 of the
+    # licence text NVIDIA's installer shows: date}
+    "nvidia_licences_accepted": {},
     # 1.0's per-engine choice, kept only to migrate it (core/modes.migrate)
     "audio_engine": "openbroadcast",
     "nvidia_afx_dir": "",

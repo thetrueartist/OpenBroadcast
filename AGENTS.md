@@ -74,12 +74,26 @@ model is producing the output: per-effect reporting names the engine that actual
 
 The setup does every permitted step itself, with the user's part kept to what only the user can do
 (see "What the setup automates" in `docs/licensing.md`). It finds NVIDIA's runtimes, proves every
-file against NVIDIA's pinned builds, configures them, downloads NVIDIA's own installers and
-`nvdisasm` from NVIDIA (pinned by SHA-256), and starts NVIDIA's installers so that the user accepts
-NVIDIA's licence there. It never accepts a licence for the user, never runs an installer silently,
-and never unpacks an installer to avoid a check it makes (so NVIDIA's Audio Effects installer, which
-refuses non-RTX GPUs, is not used on them). Keep licence restrictions, technical measures and the
-user's own acts distinct in the interface and the documentation.
+file against NVIDIA's pinned builds, configures them, and downloads NVIDIA's own packages and
+`nvdisasm` from NVIDIA (pinned by SHA-256). It never accepts a licence for the user, never runs an
+installer silently, and never unpacks an installer to avoid a check it makes. So NVIDIA's Audio
+Effects installer, which refuses non-RTX GPUs, is not used on them, and is only ever run as NVIDIA
+ships it. Keep licence restrictions, technical measures and the user's own acts distinct in the
+interface and the documentation.
+
+OpenBroadcast is self-contained: no administrator rights and no machine-wide changes where they can
+be avoided (owner's decision, December 2026). For Video Effects and AR, whose packages make no
+hardware check, the setup does not run NVIDIA's installer. It:
+- shows the licence the package carries (the text NVIDIA's installer shows, checked against its
+  pinned SHA-256);
+- once the user accepts, reads only the runtime's files out of the package (`setup/nsis.py`: each
+  at its recorded place, bounded and hashed) into the user's own protected folder;
+- verifies every file, configures the runtime and deletes the package.
+
+Downloads are deleted once they are unpacked. NVIDIA's licences permit redistribution only within
+conditions OpenBroadcast does not meet (platform scope, public repository, §1.7 obligations;
+`docs/licensing.md`), so nothing of NVIDIA's goes into the repository, a release or the installer
+unless the owner decides otherwise after establishing the permissions.
 
 The developer test tools in `compat/` that unpack NVIDIA's installers with 7-Zip stay, as
 developer and testing tools only (owner's decision, December 2026), on condition that they are

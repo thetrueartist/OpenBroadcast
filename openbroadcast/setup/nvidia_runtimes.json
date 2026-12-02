@@ -248,6 +248,223 @@
       "62b0975b7fe2940bfb367e257d734ef1a7cd512fcf3b53a5660082c742b244bb",
       42161152
      ]
+    },
+    "package": {
+     "format": "nsis",
+     "header": [
+      185884,
+      32661,
+      190539
+     ],
+     "blocks": {
+      "NVCVImage.dll": [
+       335822,
+       1,
+       205256
+      ],
+      "NVVideoEffects.dll": [
+       541082,
+       1,
+       4830441
+      ],
+      "cublas64_12.dll": [
+       5371527,
+       1,
+       68432427
+      ],
+      "cublasLt64_12.dll": [
+       73803958,
+       1,
+       371220919
+      ],
+      "cudart64_12.dll": [
+       445024881,
+       1,
+       165773
+      ],
+      "libcrypto-3-x64.dll": [
+       445190658,
+       1,
+       1861323
+      ],
+      "models/AIGS_288x512_86_m0.engine.trtpkg": [
+       646084831,
+       0,
+       20641344
+      ],
+      "models/AIGS_288x512_86_m0_1_4_8.engine.trtpkg": [
+       666726179,
+       0,
+       20301328
+      ],
+      "models/AIGS_288x512_86_m1.engine.trtpkg": [
+       687027511,
+       0,
+       9493392
+      ],
+      "models/AIGS_288x512_86_m1_1_4_8.engine.trtpkg": [
+       696520907,
+       0,
+       8391216
+      ],
+      "models/AIGS_288x512_86_m2.engine.trtpkg": [
+       704912127,
+       0,
+       20609620
+      ],
+      "models/AIGS_288x512_86_m2_1_4_8.engine.trtpkg": [
+       725521751,
+       0,
+       20286372
+      ],
+      "models/AIGS_288x512_86_m3.engine.trtpkg": [
+       745808127,
+       0,
+       9076644
+      ],
+      "models/AIGS_288x512_86_m3_1_4_8.engine.trtpkg": [
+       754884775,
+       0,
+       8547012
+      ],
+      "models/AR-agg-86.engine.trtpkg": [
+       763431791,
+       0,
+       1005152
+      ],
+      "models/AR-con-86.engine.trtpkg": [
+       764436947,
+       0,
+       946032
+      ],
+      "models/Denoise-agg-86.engine.trtpkg": [
+       765382983,
+       0,
+       1019792
+      ],
+      "models/Denoise-con-86.engine.trtpkg": [
+       766402779,
+       0,
+       1018736
+      ],
+      "models/SR_2x_agg_86.engine.trtpkg": [
+       767421519,
+       0,
+       823024
+      ],
+      "models/SR_2x_con_86.engine.trtpkg": [
+       768244547,
+       0,
+       823024
+      ],
+      "models/SR_3x_agg_86.engine.trtpkg": [
+       769067575,
+       0,
+       1544448
+      ],
+      "models/SR_3x_con_86.engine.trtpkg": [
+       770612027,
+       0,
+       1655568
+      ],
+      "models/SR_4x_agg_86.engine.trtpkg": [
+       772267599,
+       0,
+       1597152
+      ],
+      "models/SR_4x_con_86.engine.trtpkg": [
+       773864755,
+       0,
+       1552160
+      ],
+      "nppc64_12.dll": [
+       447051985,
+       1,
+       111470
+      ],
+      "nppial64_12.dll": [
+       447163459,
+       1,
+       8272648
+      ],
+      "nppicc64_12.dll": [
+       455436111,
+       1,
+       2876965
+      ],
+      "nppidei64_12.dll": [
+       458313080,
+       1,
+       4373612
+      ],
+      "nppig64_12.dll": [
+       462686696,
+       1,
+       27204279
+      ],
+      "nppim64_12.dll": [
+       489890979,
+       1,
+       5574550
+      ],
+      "nppist64_12.dll": [
+       495465533,
+       1,
+       24706629
+      ],
+      "nppitc64_12.dll": [
+       520172166,
+       1,
+       1892823
+      ],
+      "nvinfer_10.dll": [
+       522064993,
+       1,
+       88320960
+      ],
+      "nvinfer_plugin_10.dll": [
+       610385957,
+       1,
+       13780181
+      ],
+      "nvonnxparser_10.dll": [
+       624166142,
+       1,
+       1260844
+      ],
+      "nvrtc-builtins64_121.dll": [
+       625426990,
+       1,
+       1218127
+      ],
+      "nvrtc64_120_0.dll": [
+       626645121,
+       1,
+       18030341
+      ]
+     },
+     "docs": {
+      "ThirdPartyLicenses.txt": [
+       "207b323c79c8d73a1570378597b77dd6ce15d05d0391d9c4d1aef628490bbe70",
+       1383377,
+       644675466,
+       1,
+       519531
+      ],
+      "NVIDIA Maxine EULA.pdf": [
+       "a22811660592e3efec09f135f54e56c50f4470a2414cf8383730ab2bee2efd29",
+       956770,
+       645195760,
+       1,
+       889067
+      ]
+     },
+     "licence": {
+      "title": "NVIDIA Software License Agreement (v. June 5, 2024) with the Product-Specific Terms for NVIDIA AI Products (v. June 13, 2024)",
+      "start": 6272,
+      "end": 187800,
+      "sha256": "0f39cb5defabf311a169da7b993fefa59076d151dd5b32cffeaca6cbc5013533"
+     }
     }
    }
   ],
@@ -431,6 +648,248 @@
       "b60e90c05c548b501fa063a6d870b79b1b1cb605b019795b9d8332087f36c096",
       59669504
      ]
+    },
+    "package": {
+     "format": "nsis",
+     "header": [
+      185884,
+      32844,
+      191036
+     ],
+     "blocks": {
+      "NVCVImage.dll": [
+       334987,
+       1,
+       206288
+      ],
+      "cublas64_12.dll": [
+       541279,
+       1,
+       68432427
+      ],
+      "cublasLt64_12.dll": [
+       68973710,
+       1,
+       371220919
+      ],
+      "cudart64_12.dll": [
+       440194633,
+       1,
+       165773
+      ],
+      "cufft64_10.dll": [
+       440360410,
+       1,
+       171741891
+      ],
+      "cufft64_11.dll": [
+       612102305,
+       1,
+       121123637
+      ],
+      "cufftw64_10.dll": [
+       733225946,
+       1,
+       123136
+      ],
+      "cufftw64_11.dll": [
+       733349086,
+       1,
+       124828
+      ],
+      "libcrypto-3-x64.dll": [
+       733473918,
+       1,
+       1861323
+      ],
+      "models/bodypose_3d_fp16_batch8_mode0_86.engine.trtpkg": [
+       1009763602,
+       0,
+       39888212
+      ],
+      "models/bodypose_3d_fp16_batch8_mode1_86.engine.trtpkg": [
+       1049651818,
+       0,
+       25235700
+      ],
+      "models/bodypose_3d_fp16_mode0_86.engine.trtpkg": [
+       1074887522,
+       0,
+       38641540
+      ],
+      "models/bodypose_3d_fp16_mode1_86.engine.trtpkg": [
+       1113529066,
+       0,
+       23247524
+      ],
+      "models/bodypose_fullupperbody_3d_fp16_batch8_mode0_86.engine.trtpkg": [
+       1136776594,
+       0,
+       39586884
+      ],
+      "models/bodypose_fullupperbody_3d_fp16_mode0_86.engine.trtpkg": [
+       1176363482,
+       0,
+       38748004
+      ],
+      "models/face_detection_86.engine.trtpkg": [
+       1215111490,
+       0,
+       6461924
+      ],
+      "models/face_expressions_fp16_mlp_86.engine.trtpkg": [
+       1221573418,
+       0,
+       1272244
+      ],
+      "models/face_model2.mtl": [
+       1342070592,
+       1,
+       154
+      ],
+      "models/face_model2.nvf": [
+       1339923458,
+       1,
+       2147130
+      ],
+      "models/face_model3.mtl": [
+       1344245219,
+       1,
+       313
+      ],
+      "models/face_model3.nvf": [
+       1342070750,
+       1,
+       2174465
+      ],
+      "models/faceland_126_maxbatch1_mode0_86.engine.trtpkg": [
+       1222845666,
+       0,
+       4083264
+      ],
+      "models/faceland_126_maxbatch1_mode1_86.engine.trtpkg": [
+       1226928934,
+       0,
+       4399824
+      ],
+      "models/faceland_fp16_rcn_mode0_86.engine.trtpkg": [
+       1231328762,
+       0,
+       3739584
+      ],
+      "models/faceland_fp16_rcn_mode1_86.engine.trtpkg": [
+       1235068350,
+       0,
+       4692864
+      ],
+      "models/gazeredir_decoder_fp16_86.engine.trtpkg": [
+       1239761218,
+       0,
+       9311972
+      ],
+      "models/gazeredir_encoder_fp16_86.engine.trtpkg": [
+       1249073194,
+       0,
+       36800612
+      ],
+      "models/peoplenet_fp16_86.engine.trtpkg": [
+       1285873810,
+       0,
+       7580132
+      ],
+      "models/peoplenet_fullupperbody_fp16_86.engine.trtpkg": [
+       1293453946,
+       0,
+       46469508
+      ],
+      "nppc64_12.dll": [
+       735335245,
+       1,
+       111470
+      ],
+      "nppial64_12.dll": [
+       735446719,
+       1,
+       8272648
+      ],
+      "nppidei64_12.dll": [
+       743719371,
+       1,
+       4373612
+      ],
+      "nppif64_12.dll": [
+       748092987,
+       1,
+       67732089
+      ],
+      "nppig64_12.dll": [
+       815825080,
+       1,
+       27204279
+      ],
+      "nppim64_12.dll": [
+       843029363,
+       1,
+       5574550
+      ],
+      "nvARPose.dll": [
+       848603917,
+       1,
+       797422
+      ],
+      "nvinfer_10.dll": [
+       849401343,
+       1,
+       88320960
+      ],
+      "nvinfer_plugin_10.dll": [
+       937722307,
+       1,
+       13780181
+      ],
+      "nvonnxparser_10.dll": [
+       951502492,
+       1,
+       1260844
+      ],
+      "nvrtc-builtins64_121.dll": [
+       952763340,
+       1,
+       1218127
+      ],
+      "nvrtc64_120_0.dll": [
+       953981471,
+       1,
+       18030341
+      ],
+      "nvvpi2.dll": [
+       972011816,
+       1,
+       36680404
+      ]
+     },
+     "docs": {
+      "ThirdPartyLicenses.txt": [
+       "01cf28228e885d51b7d1451a1af02d703b8a7d33aacb09699d18bf1b4e7ec5fa",
+       466617,
+       1008692224,
+       1,
+       181551
+      ],
+      "NVIDIA Maxine EULA.pdf": [
+       "a22811660592e3efec09f135f54e56c50f4470a2414cf8383730ab2bee2efd29",
+       956770,
+       1008874531,
+       1,
+       889067
+      ]
+     },
+     "licence": {
+      "title": "NVIDIA Software License Agreement (v. June 5, 2024) with the Product-Specific Terms for NVIDIA AI Products (v. June 13, 2024)",
+      "start": 6538,
+      "end": 188066,
+      "sha256": "0f39cb5defabf311a169da7b993fefa59076d151dd5b32cffeaca6cbc5013533"
+     }
     }
    }
   ]
