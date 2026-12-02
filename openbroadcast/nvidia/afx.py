@@ -15,7 +15,6 @@ import argparse
 import ctypes
 import json
 import logging
-import os
 import sys
 import time
 import wave
@@ -24,7 +23,7 @@ from typing import Optional
 
 import numpy as np
 
-from . import ENGINE
+from . import ENGINE, prepare_dll_search
 
 log = logging.getLogger("openbroadcast.nvidia.afx")
 
@@ -66,9 +65,7 @@ class NvAFX:
 
     def __init__(self, runtime_dir: Path, library: Optional[str] = None):
         path = Path(library) if library else Path(runtime_dir) / self.LIBRARY
-        if sys.platform == "win32":
-            # its dependencies (TensorRT, cuBLAS, cuFFT) sit beside it
-            os.add_dll_directory(str(path.parent))
+        prepare_dll_search(path.parent)          # its dependencies (TensorRT, cuBLAS, cuFFT) sit beside it
         self.lib = ctypes.CDLL(str(path))
         H, S, U, F = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint, ctypes.c_float
         sig = {

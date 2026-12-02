@@ -20,14 +20,13 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import os
 import sys
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
-from . import ENGINE
+from . import ENGINE, prepare_dll_search
 
 log = logging.getLogger("openbroadcast.nvidia.vfx")
 
@@ -63,8 +62,7 @@ class NvVFX:
 
     def __init__(self, runtime_dir: Path):
         runtime_dir = Path(runtime_dir)
-        if sys.platform == "win32":
-            os.add_dll_directory(str(runtime_dir))
+        prepare_dll_search(runtime_dir)
         cv = ctypes.CDLL(str(runtime_dir / self.LIBS[0]))
         vfx = ctypes.CDLL(str(runtime_dir / self.LIBS[1]))
         H, S, P = ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(NvCVImage)

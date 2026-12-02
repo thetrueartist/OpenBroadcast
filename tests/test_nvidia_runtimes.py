@@ -356,3 +356,34 @@ def test_the_shipped_manifest_matches_the_pinned_installers():
                 assert len(sha) == 64 and int(sha, 16) >= 0 and size > 0 and ".." not in name
             assert any(n.startswith("models/") for n in b["files"])
     assert not list((ROOT / "openbroadcast").rglob("*.trtpkg"))           # hashes only, no NVIDIA files
+
+
+def test_the_bundled_cpp_runtime_is_loaded_only_when_windows_lacks_it(tmp_path):
+    """NVIDIA's libraries import msvcp140.dll. Windows has it only with the Visual C++
+    Redistributable; otherwise the copy the installed app carries is used."""
+    from openbroadcast.nvidia import cpp_runtime_to_load
+    system, bundle = tmp_path / "System32", tmp_path / "_internal"
+    system.mkdir()
+    bundle.mkdir()
+    (bundle / "msvcp140.dll").write_bytes(b"MZ")
+    assert cpp_runtime_to_load(system, bundle) == [bundle / "msvcp140.dll"]
+    (system / "msvcp140.dll").write_bytes(b"MZ")
+    assert cpp_runtime_to_load(system, bundle) == []                  # Windows' own is used
+    assert cpp_runtime_to_load(tmp_path / "none", None) == []         # not the installed app
+
+
+@pytest.mark.parametrize("module, cls, arg", [("vfx", "NvVFX", "rt"), ("ar", "NvAR", "rt"), ("afx", "NvAFX", "rt")])
+def test_every_nvidia_library_loads_after_its_dll_search_is_prepared(module, cls, arg, tmp_path, monkeypatch):
+    import ctypes
+    import importlib
+    mod = importlib.import_module(f"openbroadcast.nvidia.{module}")
+    order = []
+    monkeypatch.setattr(mod, "prepare_dll_search", lambda d: order.append(("prepare", Path(d))))
+
+    def cdll(path, *a, **k):
+        order.append(("load", Path(path).name))
+        raise OSError("stop here")
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+    with pytest.raises(OSError, match="stop here"):
+        getattr(mod, cls)(tmp_path / arg)
+    assert order[0] == ("prepare", tmp_path / arg) and order[1][0] == "load"

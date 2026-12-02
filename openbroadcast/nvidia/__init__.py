@@ -21,6 +21,40 @@ ENGINE = "nvidia-maxine"
 _factories: dict = {"audio": None, "video": None, "ar": None}
 
 
+#: Microsoft's C++ runtime, which NVIDIA's libraries import (NVAudioEffects, NVVideoEffects, nvARPose)
+CPP_RUNTIME = ("msvcp140.dll",)
+
+
+def cpp_runtime_to_load(system_dir: Path, bundle_dir: Optional[Path]) -> list[Path]:
+    """The bundled copies of Microsoft's C++ runtime to load before NVIDIA's libraries: those
+    Windows does not have (it has them when the Visual C++ Redistributable is installed). The
+    installed app carries Microsoft's redistributable copy in its own folder, which is not on the
+    search path NVIDIA's libraries are loaded with; loaded once by full path, the loader reuses it."""
+    if bundle_dir is None:
+        return []
+    return [Path(bundle_dir) / n for n in CPP_RUNTIME
+            if not (Path(system_dir) / n).is_file() and (Path(bundle_dir) / n).is_file()]
+
+
+def prepare_dll_search(runtime_dir) -> None:
+    """Before loading NVIDIA's libraries from runtime_dir (Windows): their dependencies beside them
+    (TensorRT, cuBLAS, NPP...) and Microsoft's C++ runtime they import."""
+    import sys
+    if sys.platform != "win32":
+        return
+    import ctypes
+    os.add_dll_directory(str(runtime_dir))
+    system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    bundle = getattr(sys, "_MEIPASS", None)
+    for dll in cpp_runtime_to_load(system_dir, Path(bundle) if bundle else None):
+        try:
+            ctypes.WinDLL(str(dll))
+            logging.getLogger("openbroadcast.nvidia").info(
+                "loaded the bundled %s for NVIDIA's libraries (not installed in Windows)", dll.name)
+        except OSError as e:
+            logging.getLogger("openbroadcast.nvidia").warning("could not load the bundled %s: %s", dll, e)
+
+
 def set_factories(audio=None, video=None, ar=None) -> None:
     _factories.update(audio=audio, video=video, ar=ar)
 
