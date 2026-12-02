@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.1.7 (experimental)
+
+From the first run on an AMD GPU (RX 9070 XT, 1.1.6). There, the NVIDIA worker started under ZLUDA
+and the translator translated every module NVIDIA's Audio Effects loaded (106 loads, 75 distinct
+modules, repeats from its cache), but `NvAFX_Load` then reported `FAILED` and loading the combined
+noise and echo model crashed the worker (the app stayed up and said so per effect). Video Effects
+and AR never reached the worker. This release fixes what that run showed and records what is
+needed to find out why the load fails.
+
+### Fixes
+
+* Choosing an NVIDIA mode now starts the NVIDIA worker before the video effects pick their engine.
+  Before, the video engine was chosen first, so NVIDIA's Video Effects and AR were loaded in the
+  application itself, without ZLUDA, and NVIDIA refused (NvCV status -19).
+* On a GPU that is not NVIDIA's, NVIDIA's runtimes are never loaded in the application's own process:
+  they run only in the worker, under ZLUDA. If the worker is not running, each effect says so.
+* A failed NVIDIA call is not repeated on every frame: each effect logs it once and uses the open
+  model until NVIDIA's engine is reloaded (worker restart or settings change); the same for a failed
+  chain of video effects. Before, auto frame logged its failure about twenty times a second.
+
+### Diagnostics
+
+* The worker's log (`nvidia-worker.log`) now names each model it loads, how long that took, and why
+  it failed, with the stack; a crash in NVIDIA's code (an access violation) leaves every thread's
+  stack in it; a failing call is logged once.
+* NVIDIA's own Audio Effects log is turned on in the worker (`NvAFX_InitializeLogger`): it goes to the
+  worker's log or `nvafx.log`, depending on the runtime's version.
+* The app log records what the worker's CUDA driver reports (device, memory, compute capability).
+* Hardware test: **Record every CUDA call** runs the test's worker under ZLUDA's tracer. The export
+  adds a summary of the trace (call counts, every line reporting an error, the last calls before a
+  stop); the GPU modules in the trace are NVIDIA's code and are counted, never exported.
+* The export includes `nvafx.log`.
+
 ## 1.1.6 (experimental)
 
 ### NVIDIA's Audio Effects from OpenBroadcast's own release, no account or key
