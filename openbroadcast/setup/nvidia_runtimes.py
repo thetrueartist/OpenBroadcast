@@ -175,7 +175,7 @@ def _walk(root: Path, name: str, depth: int, budget: list[int]) -> Iterable[Path
             entries = list(os.scandir(d))
         except OSError:
             continue
-        if any(e.name.lower() == name.lower() and e.is_file() for e in entries):
+        if any(e.name.lower() == name.lower() and e.is_file(follow_symlinks=False) for e in entries):
             yield d
             continue
         if lvl < depth:
@@ -184,6 +184,21 @@ def _walk(root: Path, name: str, depth: int, budget: list[int]) -> Iterable[Path
                         and e.name.lower() not in ("node_modules", "appdata", "windows", "program files",
                                                    "program files (x86)", "programdata"):
                     stack.append((Path(e.path), lvl + 1))
+
+
+def _linked(p: Path, root: Optional[Path] = None) -> bool:
+    """Whether p, or a folder between root and p, is a symbolic link. Read with lstat, which does not
+    follow the link: a link on a USB drive or at a drive root can point at a network share, and
+    following it would connect to that share as this user (and hand it the user's login hash)."""
+    try:
+        while True:
+            if os.path.islink(p):
+                return True
+            if root is None or p == root or p.parent == p:
+                return False
+            p = p.parent
+    except OSError:
+        return True
 
 
 def candidates(kind: str, settings: Optional[dict] = None, search_user_folders: bool = True) -> list[Path]:
@@ -196,13 +211,14 @@ def candidates(kind: str, settings: Optional[dict] = None, search_user_folders: 
         if pf:
             raw.append(str(Path(pf) / PROGRAM_FILES[kind]))
     raw.append(str(data_dir() / "runtimes" / kind))
-    for drive in _drives():
-        raw += [str(drive / rel) for rel in TEST_LAYOUTS[kind]]
-        raw.append(str(drive / Path(PROGRAM_FILES[kind]).name))      # an installed folder, copied
     found: list[Path] = []
     seen: set[str] = set()
 
-    def add(p: Path) -> None:
+    def add(p: Path, root: Optional[Path] = None) -> None:
+        """root: p was found in a folder anyone may write to (a drive root, a USB drive, the user's
+        own folders): a link anywhere from root to the library is not followed."""
+        if root is not None and (_linked(p, root) or _linked(p / main) or _linked(p / "models")):
+            return
         try:
             key = str(p.resolve()).lower()
         except OSError:
@@ -214,16 +230,19 @@ def candidates(kind: str, settings: Optional[dict] = None, search_user_folders: 
     for c in raw:
         if c:
             add(Path(c))
+    for drive in _drives():
+        for rel in (*TEST_LAYOUTS[kind], Path(PROGRAM_FILES[kind]).name):   # test layouts, a copied folder
+            add(drive / rel, drive)
     if search_user_folders:
         budget = [4000]
         for root in _user_folders():
-            if root.is_dir():
+            if root.is_dir() and not _linked(root):
                 for d in _walk(root, main, 4, budget):
-                    add(d)
+                    add(d, root)
         budget = [600]                                     # USB drives can be slow: a shallow look
         for root in _removable_drives():
             for d in _walk(root, main, 2, budget):
-                add(d)
+                add(d, root)
     return found
 
 
@@ -331,6 +350,8 @@ def verify(kind: str, folder: Path | str, progress: Optional[Progress] = None,
            cancelled: Callable[[], bool] = lambda: False) -> Verdict:
     folder = Path(folder)
     main = main_library(kind)
+    if _linked(folder / main):
+        return Verdict(kind, str(folder), UNKNOWN, detail=f"{main} is a link, not NVIDIA's file")
     if not (folder / main).is_file():
         return Verdict(kind, str(folder), INCOMPLETE, detail=f"{main} is not in this folder", missing=[main])
     known = _load_cache()
@@ -347,6 +368,9 @@ def verify(kind: str, folder: Path | str, progress: Optional[Progress] = None,
         v = Verdict(kind, str(folder), VERIFIED, version=build["version"], build=build["build"])
         for name, (sha, size) in build["files"].items():
             p = folder / name
+            if _linked(p):                              # never followed: not NVIDIA's file as shipped
+                v.mismatched.append(name)
+                continue
             if not p.is_file():
                 if name.startswith("models/"):
                     if name.endswith(".trtpkg"):
@@ -395,6 +419,9 @@ LICENCE_FILES = ("ThirdPartyLicenses.txt", "EULA.txt", "NVIDIA Maxine EULA.pdf",
                  "Product-Specific-Terms-for-AI-Product-2024.06.13.pdf")
 
 
+LICENCE_LIMIT = 16 << 20
+
+
 def private_dir(kind: str) -> Path:
     return data_dir() / "runtimes" / kind
 
@@ -430,20 +457,25 @@ def secure(kind: str, v: Verdict, progress: Optional[Progress] = None,
             out.parent.mkdir(parents=True, exist_ok=True)
             h = hashlib.sha256()
             with open(src / name, "rb") as fin, open(out, "wb") as fout:
-                while chunk := fin.read(1 << 22):
+                left = size                             # never more than the pinned size is copied
+                while left and (chunk := fin.read(min(left, 1 << 22))):
                     if cancelled():
                         raise components.Cancelled()
                     h.update(chunk)
                     fout.write(chunk)
+                    left -= len(chunk)
                     done += len(chunk)
                     if progress:
                         progress(label, done, need)
-            if h.hexdigest() != sha or out.stat().st_size != size:
+                grew = bool(fin.read(1))
+            if grew or h.hexdigest() != sha or out.stat().st_size != size:
                 raise IOError(f"{name} in {src} changed after it was checked; nothing was copied")
             digests[name] = sha
-        for name in LICENCE_FILES:
-            if (src / name).is_file() and not (src / name).is_symlink():
-                shutil.copyfile(src / name, staging / name)
+        for name in LICENCE_FILES:                      # documents only: small, not links
+            doc = src / name
+            if not _linked(doc) and doc.is_file() and doc.stat().st_size <= LICENCE_LIMIT:
+                with open(doc, "rb") as fin, open(staging / name, "wb") as fout:
+                    fout.write(fin.read(LICENCE_LIMIT))
         _commit(staging, dest, digests, {"version": v.version, "build": v.build, "copied_from": str(src)})
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)

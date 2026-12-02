@@ -175,7 +175,7 @@ def report(settings: dict) -> Report:
     runtimes, missing_list = {}, None
     for kind in nvidia_runtimes.KINDS:
         try:
-            found = nvidia_runtimes.candidates(kind, settings)
+            found = nvidia_runtimes.candidates(kind, settings, search_user_folders=False)   # quick
         except nvidia_runtimes.ManifestMissing as e:      # a broken installation: say so, do not crash
             found, missing_list = [], str(e)
         runtimes[kind] = str(found[0]) if found else None

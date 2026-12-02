@@ -79,6 +79,7 @@ class SetupWizard(QDialog):
         self._verified = False
         self._auto_started = False          # the components page starts the setup once by itself
         self._result = ""                   # how the last setup run ended, shown once it is rechecked
+        self._closed = False                # the window was closed: nothing new is started
         lay = QVBoxLayout(self)
         lay.setContentsMargins(26, 22, 26, 18)
         self.stack = QStackedWidget()
@@ -278,8 +279,9 @@ class SetupWizard(QDialog):
         later runs reuse the remembered results). A verified runtime in a folder other users could
         change is copied into this user's data folder, hashed again as it is copied, and the copy
         is used (nvidia_runtimes.secure). `folders` checks only the given {kind: folder}."""
-        if self._busy:
+        if self._busy or self._closed:
             return
+        self._cancel = False                # a Stop ended the setup steps, not this check
         self._set_busy(True)
         self.status.setText(tr("Checking NVIDIA's runtimes on this computer…"))
         settings = self.engine.state.settings()
@@ -585,6 +587,8 @@ class SetupWizard(QDialog):
             self.bar.show()
 
     def _on_task_done(self, task: str, error: str) -> None:
+        if self._closed:
+            return
         self._running = False
         self._set_busy(False)
         self.bar.hide()
@@ -674,4 +678,5 @@ class SetupWizard(QDialog):
 
     def reject(self) -> None:          # closing mid-download stops it; nothing else is changed
         self._cancel = True
+        self._closed = True
         super().reject()

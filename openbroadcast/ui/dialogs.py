@@ -233,7 +233,9 @@ class MicTestDialog(QDialog):
         sf.write(os.path.join(folder, f"mic_test_{stamp}_processed.wav"), self.proc, 48000)
         self.engine.notify(tr("Saved audio samples to {folder}", folder=folder), "info")
 
-    def closeEvent(self, e):  # noqa: N802
+    def _release(self) -> None:
+        """Stop listening and recording and let go of the microphone, however the dialog ends: Esc
+        and the dialog's own buttons end it through done() without a close event."""
         self.monitor.stop()
         if self.engine.mic_route:
             for tap in (self.recorder.tap, self.monitor.tap):
@@ -241,6 +243,13 @@ class MicTestDialog(QDialog):
                     self.engine.mic_route.taps.remove(tap)
         if self.ab:
             self.ab.stop()
+
+    def done(self, r):  # noqa: D401
+        self._release()
+        super().done(r)
+
+    def closeEvent(self, e):  # noqa: N802
+        self._release()
         super().closeEvent(e)
 
 

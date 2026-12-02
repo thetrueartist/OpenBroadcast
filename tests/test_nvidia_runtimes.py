@@ -387,3 +387,70 @@ def test_every_nvidia_library_loads_after_its_dll_search_is_prepared(module, cls
     with pytest.raises(OSError, match="stop here"):
         getattr(mod, cls)(tmp_path / arg)
     assert order[0] == ("prepare", tmp_path / arg) and order[1][0] == "load"
+
+
+def _symlink(link: Path, target: Path, is_dir: bool = False) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(target, link, target_is_directory=is_dir)
+    except (OSError, NotImplementedError) as e:          # Windows without the symlink privilege
+        pytest.skip(f"cannot create a link here: {e}")
+
+
+def test_links_in_folders_anyone_can_write_are_not_followed(fake, tmp_path, monkeypatch):
+    """A link on a USB drive, at a drive root or in the user's folders can point at a network share;
+    following it would connect there as the user. Such links are not followed while searching."""
+    elsewhere = _runtime(tmp_path / "elsewhere" / "rt")
+    usb = tmp_path / "usb"
+    monkeypatch.setattr(nvrt, "_removable_drives", lambda: [usb])
+    _symlink(tmp_path / "drive" / "NVIDIA Video Effects", elsewhere, is_dir=True)      # a linked folder
+    half = _runtime(usb / "copy", {k: v for k, v in FILES.items() if k != "NVVideoEffects.dll"})
+    _symlink(half / "NVVideoEffects.dll", elsewhere / "NVVideoEffects.dll")            # a linked library
+    _symlink(tmp_path / "user" / "Downloads" / "rt", elsewhere, is_dir=True)
+    found = nvrt.candidates("vfx")
+    assert found == []
+    # the walk itself does not look through a linked library (stat follows it to the share)
+    assert list(nvrt._walk(usb, "NVVideoEffects.dll", 2, [100])) == []
+    real = _runtime(usb / "real")                                                       # found as before
+    assert nvrt.candidates("vfx") == [real]
+
+
+def test_a_pinned_file_that_is_a_link_is_never_followed(fake, tmp_path):
+    rt = _runtime(tmp_path / "rt")
+    target = _runtime(tmp_path / "other")
+    (rt / "NVCVImage.dll").unlink()
+    _symlink(rt / "NVCVImage.dll", target / "NVCVImage.dll")          # same content, through a link
+    v = nvrt.verify("vfx", rt)
+    assert v.status == nvrt.MODIFIED and v.mismatched == ["NVCVImage.dll"]
+    (rt / "NVVideoEffects.dll").unlink()
+    _symlink(rt / "NVVideoEffects.dll", target / "NVVideoEffects.dll")
+    assert "link" in nvrt.verify("vfx", rt).detail
+
+
+def test_secure_copies_no_more_than_the_pinned_size(fake, tmp_path, monkeypatch):
+    """A file that grows after it was checked (another user may change C:\\maxine) is cut off at its
+    pinned size, so it cannot fill the user's drive; oversized or linked licence documents are left."""
+    planted = _runtime(tmp_path / "drive" / "maxine" / "video" / "vfx")
+    v = nvrt.verify("vfx", planted)
+    size = len(FILES["models/SR_2x_con_86.engine.trtpkg"])
+    with open(planted / "models" / "SR_2x_con_86.engine.trtpkg", "r+b") as f:
+        f.truncate(size + (256 << 20))                                  # sparse: grows by 256 MB
+    seen = {}
+    real_rmtree = nvrt.shutil.rmtree
+
+    def rmtree(p, *a, **k):
+        f = Path(p) / "models" / "SR_2x_con_86.engine.trtpkg"
+        if f.exists():
+            seen["copied"] = f.stat().st_size
+        return real_rmtree(p, *a, **k)
+    monkeypatch.setattr(nvrt.shutil, "rmtree", rmtree)
+    with pytest.raises(IOError, match="changed after it was checked"):
+        nvrt.secure("vfx", v)
+    assert seen["copied"] <= size
+    (planted / "models" / "SR_2x_con_86.engine.trtpkg").write_bytes(FILES["models/SR_2x_con_86.engine.trtpkg"])
+    with open(planted / "EULA.txt", "wb") as f:
+        f.truncate(nvrt.LICENCE_LIMIT + 1)                              # too big to be a licence
+    _symlink(planted / "ThirdPartyLicenses.txt", tmp_path / "anything.txt")
+    v = nvrt.secure("vfx", nvrt.verify("vfx", planted))
+    assert v.usable and not (Path(v.path) / "EULA.txt").exists()
+    assert not (Path(v.path) / "ThirdPartyLicenses.txt").exists()

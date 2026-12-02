@@ -321,6 +321,12 @@ def test_stop_ends_the_setup_and_it_does_not_restart_by_itself(app, engine, monk
     assert w._plan() == ["hip"] and w.auto_btn.text() == "Set up automatically" and w.auto_btn.isEnabled()
     assert engine.state.setting("nvidia_vfx_dir") and engine.state.setting("nvidia_ar_dir")
     assert log.count(("download", "hip")) == 1                  # not started again by itself
+    # a later check is not stopped by that Stop (hashes not remembered, so they are computed again)
+    nvrt._cache_file().unlink(missing_ok=True)
+    w._verified = False
+    w._verify_all()
+    _wait(app, lambda: w._verified and not w._busy)
+    assert all("every file verified" in w.comp_rows[k].text() for k in ("vfx", "ar")), w.comp_rows["vfx"].text()
     w.reject()
 
 
@@ -393,6 +399,31 @@ def test_mic_test_listens_live_and_the_effects_switch_chooses_what_is_heard(app,
     assert not d.monitor.active and d.listen_note.text() == ""
     d.close()
     assert d.monitor.tap not in route.taps and d.recorder.tap not in route.taps
+    d.deleteLater()
+
+
+def test_the_mic_test_stops_listening_when_dismissed_with_escape(app, engine, monkeypatch):
+    """Esc ends the dialog through reject(), which has no close event: the microphone must still
+    stop playing on the speakers and be let go."""
+    from types import SimpleNamespace
+    from openbroadcast.audio import engine as audio_engine
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.dialogs import MicTestDialog
+
+    class _Stream:
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+    monkeypatch.setattr(audio_engine, "open_stream", lambda kind, dev, cb, ch: _Stream())
+    route = SimpleNamespace(running=True, taps=[], chain=SimpleNamespace(active_ids=[], latency=0))
+    monkeypatch.setattr(engine, "mic_route", route, raising=False)
+    d = MicTestDialog(engine, theme.palette("dark"))
+    d._toggle_listen()
+    assert d.monitor.active
+    d.reject()                                       # what Esc does
+    assert not d.monitor.active and route.taps == []
     d.deleteLater()
 
 
