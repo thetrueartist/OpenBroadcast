@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.1.4 (experimental)
+
+### NVIDIA's Video Effects and AR without installers or administrator rights
+
+* The setup no longer runs NVIDIA's Video Effects and AR installers. It downloads NVIDIA's pinned
+  packages and shows the licence they carry (the text NVIDIA's installer shows, taken from the
+  package and checked against its pinned SHA-256). Once the user accepts, it reads only the
+  runtime's libraries, models and licence documents out of the package into the user's own
+  OpenBroadcast folder: each file at its recorded place, with its size bounded and its SHA-256
+  checked, so a changed package or a decompression bomb is refused. No administrator prompt,
+  nothing in Program Files or the registry, and the packages are deleted afterwards. The two
+  packages carry the same licence, so it is accepted once; declining sets nothing up.
+* No 7-Zip or other unpacker is involved: where each file is in NVIDIA's pinned packages is
+  recorded by `scripts/nvidia_manifest.py` in `nvidia_runtimes.json`.
+* Audio Effects is unchanged: on an NVIDIA RTX GPU its installer runs as NVIDIA ships it; on any
+  other GPU it is not offered, because it checks the GPU.
+
+### Licensing
+
+* `docs/licensing.md` now states which licence each pinned runtime ships with: NVIDIA's Software
+  License Agreement (v. June 5, 2024) with the Product-Specific Terms for NVIDIA AI Products
+  (v. June 13, 2024), for all three. It compares them with NVIDIA's April 2021 Maxine SDK licence,
+  and keeps redistribution, hardware restrictions and technical access controls apart.
+  Redistribution is conditionally permitted (in Compatible Applications, with requirements), not
+  prohibited outright as the document said before. OpenBroadcast still ships none of NVIDIA's files,
+  because it does not meet those conditions.
+
 ## 1.1.3 (experimental)
 
 ### NVIDIA's Video Effects and AR set up with nothing to press
