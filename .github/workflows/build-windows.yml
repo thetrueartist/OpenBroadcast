@@ -197,10 +197,21 @@ jobs:
           # the account-free route must not need NGC or an NVIDIA login
           Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`n0.0.0.0 api.ngc.nvidia.com`n0.0.0.0 ngc.nvidia.com`n0.0.0.0 authn.nvidia.com`n0.0.0.0 login.nvgs.nvidia.com"
           Clear-DnsClientCache
+          # the account's profile, then every command in it with that account's own folders (a process
+          # started with other credentials can inherit this administrator's environment)
+          Start-Process cmd.exe -ArgumentList "/c exit" -Credential $cred -LoadUserProfile -WorkingDirectory $work -Wait
+          $userdir = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\obtester*" }).LocalPath
+          if (-not $userdir) { throw "no profile for obtester" }
+          $temp = "$userdir\AppData\Local\Temp"
+          if (-not (Test-Path $temp)) { New-Item -ItemType Directory $temp | Out-Null; icacls $temp /grant "obtester:(OI)(CI)F" | Out-Null }
           function As-Tester([string]$exe, [string]$argv, [string]$name, [int]$minutes) {
-            $p = Start-Process $exe -ArgumentList $argv -Credential $cred -LoadUserProfile -WorkingDirectory $work `
-                   -RedirectStandardInput "$work\accept.txt" -RedirectStandardOutput "$work\$name.out" `
-                   -RedirectStandardError "$work\$name.err" -PassThru
+            $bat = "$work\$name.cmd"
+            $lines = "@echo off", "set `"USERPROFILE=$userdir`"", "set `"LOCALAPPDATA=$userdir\AppData\Local`"",
+                     "set `"APPDATA=$userdir\AppData\Roaming`"", "set `"TEMP=$temp`"", "set `"TMP=$temp`"",
+                     "`"$exe`" $argv < `"$work\accept.txt`" > `"$work\$name.out`" 2> `"$work\$name.err`"",
+                     "exit /b %ERRORLEVEL%"
+            Set-Content $bat $lines -Encoding ascii
+            $p = Start-Process cmd.exe -ArgumentList "/c `"$bat`"" -Credential $cred -LoadUserProfile -WorkingDirectory $work -PassThru
             $null = $p.Handle
             if (-not $p.WaitForExit($minutes * 60000)) { $p.Kill(); throw "$name did not finish in $minutes minutes" }
             return $p.ExitCode
@@ -208,10 +219,9 @@ jobs:
           $rc = As-Tester "$work\setup.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /LOG=$work\install.log" "install" 10
           if ($rc -ne 0) {
             Get-Content "$work\install.log" -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+            Get-Content "$work\install.out", "$work\install.err" -ErrorAction SilentlyContinue | Write-Host
             throw "the installer failed for a standard user ($rc)"
           }
-          $userdir = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\obtester*" }).LocalPath
-          if (-not $userdir) { throw "no profile for obtester" }
           $app = "$userdir\AppData\Local\Programs\OpenBroadcast"
           if (-not (Test-Path "$app\OpenBroadcastCLI.exe")) { throw "not installed in $app" }
           $rc = As-Tester "$app\OpenBroadcastCLI.exe" "--setup-runtime afx" "setup" 30
