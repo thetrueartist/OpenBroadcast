@@ -12,9 +12,12 @@ ones NVIDIA Broadcast uses) on AMD hardware, through one installable application
 technically and legally permissible. Open models are the alternative and the fallback; they are not
 counted as NVIDIA's.
 
-> **Status: experimental.** The whole NVIDIA path has been built and tested offline (compilation,
-> stand-ins, interpreters) but **has not yet run on an AMD GPU**. The in-app hardware test is how it
-> gets validated. Until then nothing here claims that NVIDIA's models produce correct results on AMD.
+> **Status: experimental.** The first hardware test on an AMD GPU (RX 9070 XT) ran **NVIDIA's own
+> room echo removal model** with a result consistent with dereverberation (about 17.5 dB less
+> reverberation in pauses than its input), and 83 of the translator's 94 test kernels gave exactly
+> the expected results. It has not yet been compared with the same model's output on an NVIDIA GPU.
+> NVIDIA's noise removal did not load there, and Video Effects and AR were not yet reached; the
+> in-app hardware test is how the rest gets validated.
 
 > **Licensing.** NVIDIA licenses its runtimes to run on systems with NVIDIA GPUs only, and allows them
 > to be redistributed inside an application only within that scope; translating NVIDIA's GPU code for
@@ -73,9 +76,9 @@ flowchart LR
 
 | Broadcast feature | NVIDIA's original model | in the app | open model (alternative) | on AMD hardware |
 |---|---|---|---|---|
-| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | not yet tested |
-| Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | not yet tested |
-| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | not yet tested |
+| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | did not load (RX 9070 XT) |
+| Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | ran on RX 9070 XT, output consistent with dereverberation |
+| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashed while loading (RX 9070 XT) |
 | Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | not yet tested |
 | Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | not yet tested |
 | Video noise removal | VFX Denoising | yes | temporal + spatial filter | not yet tested |

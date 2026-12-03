@@ -17,7 +17,7 @@ similar.
 | **M** mock | NVIDIA's unmodified runtime ran against this project's mock CUDA driver under Wine. NVIDIA's loader, model decryption, TensorRT deserialisation and the processing loop ran for real; GPU kernels did **not** run, so outputs are meaningless |
 | **C** compiles | every GPU module the run loaded (PTX as shipped, or SASS translated by this project) compiled to a gfx1201 code object with ZLUDA's compiler |
 | **V** validated | an instruction or construct gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model on this project's own CUDA kernels (in an interpreter, not on a GPU) |
-| **H** hardware | ran on an AMD GPU with correct output. **Nothing has reached this level yet**: no GPU has been available. |
+| **H** hardware | ran on an AMD GPU with correct output. First hardware run: RX 9070 XT (gfx1201), OpenBroadcast 1.1.6, 2 December 2026; see the rows below. Correct output is judged against the clean reference, not yet against NVIDIA's own output on an NVIDIA GPU. |
 
 Offline compilation, mock runs and interpreter validation are not evidence that anything runs on
 AMD hardware. Parity is not claimed for any feature until it reaches **H** and its output is
@@ -48,10 +48,10 @@ and SASS-only kernels translated out of those the run used.
 
 | Broadcast feature | NVIDIA component (public) | mock run [M] | GPU code [C] | hardware [H] | open issues |
 |---|---|---|---|---|---|
-| Microphone noise removal | AFX denoiser_48k | whole file processed | 50/50 modules; 37/37 kernels | not tested | needs part B on hardware |
+| Microphone noise removal | AFX denoiser_48k | whole file processed | 50/50 modules; 37/37 kernels | RX 9070 XT: `NvAFX_Load` reported FAILED after its modules were translated | why is not known yet: 1.1.7 records NVIDIA's own log and, optionally, every CUDA call |
 | Speaker noise removal | AFX denoiser_48k on the speaker route | as above | as above | not tested | routing is the application's job (see below) |
-| Room echo removal | AFX dereverb_48k | whole file processed | 48/48; 38/38 | not tested | |
-| Noise and echo removal | AFX dereverb_denoiser_48k | whole file processed | 44/44; 31/31 | not tested | |
+| Room echo removal | AFX dereverb_48k | whole file processed | 48/48; 38/38 | **RX 9070 XT: ran.** Against the same reverberant input (both aligned with the clean speech): SI-SDR −10.3 dB vs −11.3 dB, pause floor −59.7 vs −42.2 dBFS (17.5 dB less reverberation); output finite; 76 ms output delay | not yet compared with NVIDIA's output on an NVIDIA GPU |
+| Noise and echo removal | AFX dereverb_denoiser_48k | whole file processed | 44/44; 31/31 | RX 9070 XT: the worker crashed (access violation) while loading it | 1.1.7 records the crash's stack |
 | Studio Voice | none public | - | - | - | **not available**: no Studio Voice model in any public AFX package |
 | Audio super resolution (not a Broadcast feature) | AFX superres_16kto48k | stops in initialisation (NULL call after the driver's integrity check) | 34/34 of what loaded; 18/18 kernels | not tested | the crash needs a backtrace; the 10 kernels refused before were `__sinf` misread as a MUFU refinement and the `-ftz` division slow path, both handled now |
 | Background removal | VFX GreenScreen, modes 0-3, + NvCVImage_CompositeOverConstant | runs, compositing included | mode 0 52/52, 14/14; mode 1 67/67, 22/22; mode 2 53/53, 14/14; mode 3 65/65, 20/20; with compositing 53/53, 14/14 | not tested | |

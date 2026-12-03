@@ -33,6 +33,22 @@ needed to find out why the load fails.
   stop); the GPU modules in the trace are NVIDIA's code and are counted, never exported.
 * The export includes `nvafx.log`.
 
+### The hardware test, after the first run on an RX 9070 XT
+
+* Its first run showed the GPU path working and **NVIDIA's dereverb model (dereverb_48k) running on
+  the AMD GPU**: against the same input, about 17.5 dB less reverberation in speech pauses and 1 dB
+  higher SI-SDR. The translator's test kernels gave 83 of 94 expected results.
+* Each NVIDIA model check now runs in a worker of its own. In that run the combined noise and echo
+  model crashed its worker, and every check after it (Video Effects, AR) failed with the same crash
+  instead of running.
+* Audio scores align the input with the clean speech as they align the output, so the improvement
+  compares like with like. The first run reported +37 dB for the dereverb model because the
+  reverberant input was scored unaligned; the real improvement was about 1 dB in SI-SDR.
+* The translator's test kernels are checked after one launch, not after the 201 launches of the
+  timing loop: three of the 11 kernels reported wrong were atomics showing exactly 201 times the
+  expected result (NvidiaTranslator's hardware harness; the pinned build is updated once it passes
+  NvidiaTranslator's gates).
+
 ## 1.1.6 (experimental)
 
 ### NVIDIA's Audio Effects from OpenBroadcast's own release, no account or key
