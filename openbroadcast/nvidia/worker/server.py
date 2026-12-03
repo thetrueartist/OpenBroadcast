@@ -28,6 +28,8 @@ import numpy as np
 from . import protocol
 
 FAKE_ENV = "OPENBROADCAST_WORKER_FAKE"
+#: stack of each thread that serves a connection (and so calls into NVIDIA's runtimes)
+STACK_BYTES = 256 << 20
 
 #: what each kind of object may be asked to do
 METHODS = {
@@ -297,6 +299,11 @@ def serve(conn) -> None:
         b.close()
 
 
+def large_stacks() -> None:
+    """Every thread started from now on gets STACK_BYTES of stack."""
+    threading.stack_size(STACK_BYTES)
+
+
 def _watch_parent(pid: int) -> None:
     """Exit when the application exits, however it ends."""
     if sys.platform == "win32":
@@ -330,6 +337,10 @@ def main(argv=None) -> int:
         faulthandler.enable(file=sys.stderr, all_threads=True)
     except Exception:  # noqa: BLE001
         pass
+    # NVIDIA's loaders, and the compiler ZLUDA runs under them, recurse deeply: on the RX 9070 XT the
+    # combined noise and echo model overflowed the 1.9 MiB stack these threads had. The address
+    # space is only reserved; pages are committed as they are used.
+    large_stacks()
     print(f"worker {os.getpid()} listening", file=sys.stderr, flush=True)
     while True:
         try:

@@ -119,6 +119,17 @@ class Channel:
             self.shm = None
 
 
+def crash_summary(lines: list) -> str:
+    """From the worker's log: the fatal exception its crash handler recorded and what it was loading
+    then ("stack overflow while loading afx noise_and_echo_removal"), or "" if it recorded none."""
+    fatal = next((i for i in range(len(lines) - 1, -1, -1) if "fatal exception" in lines[i].lower()), None)
+    if fatal is None:
+        return ""
+    what = lines[fatal].split(":", 1)[-1].strip()
+    doing = next((ln.split(" ", 1)[-1] for ln in reversed(lines[:fatal]) if " loading " in f" {ln}"), "")
+    return f"{what} in NVIDIA's code" + (f" while {doing}" if doing else "")
+
+
 class WorkerClient:
     def __init__(self, launch: LaunchSpec, log_path: Optional[Path] = None):
         self.launch = launch
@@ -195,7 +206,7 @@ class WorkerClient:
         if self.log_path and self.log_path.is_file():
             try:
                 lines = self.log_path.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-                tail = " | ".join(lines[-3:])
+                tail = crash_summary(lines) or " | ".join(lines[-3:])
             except OSError:
                 pass
         hexcode = f" (0x{code & 0xFFFFFFFF:08X})" if code and code > 255 or (code or 0) < 0 else ""

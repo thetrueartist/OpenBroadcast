@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import shutil
 import os
 import platform
 import statistics
@@ -48,6 +49,20 @@ def trace_dir() -> Path:
     """Where ZLUDA's trace goes when the test records CUDA calls (outside the run, so the raw trace,
     which holds NVIDIA's GPU modules, is never exported; export() adds a summary)."""
     return runs_dir() / "zluda-trace"
+
+
+def trace_source(root: Path) -> Optional[Path]:
+    """The folder the run's trace is in: the one the test asked for, or, if ZLUDA's launcher used its
+    own default instead (%TEMP%\\zluda), that one when it was written after the run started."""
+    if trace_dir().is_dir() and any(trace_dir().iterdir()):
+        return trace_dir()
+    import tempfile
+    alt = Path(tempfile.gettempdir()) / "zluda"
+    started = (root / "state.json").stat().st_mtime - 6 * 3600 if (root / "state.json").is_file() else 0
+    if (root / "state.json").is_file() and alt.is_dir() and any(
+            p.stat().st_mtime >= started for p in alt.iterdir()):
+        return alt
+    return None
 
 
 def runs_dir() -> Path:
@@ -82,7 +97,15 @@ class Run:
         try:
             st = json.loads(self.state_path.read_text(encoding="utf-8"))
             if isinstance(st, dict) and isinstance(st.get("stages"), dict):
-                return st
+                if st.get("app") == f"{APP_NAME} {APP_VERSION}":
+                    return st
+                # results of another version say nothing about this one: they are kept aside, and
+                # the run starts again (1.1.7 "continued" a 1.1.6 run and re-made its report)
+                self.log(f"earlier results are from {st.get('app')}: starting again")
+                old = self.root.with_name(f"{self.root.name}-{str(st.get('app', 'earlier')).split()[-1]}")
+                shutil.rmtree(old, ignore_errors=True)
+                self.root.rename(old)
+                self.root.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError):
             pass
         return {"app": f"{APP_NAME} {APP_VERSION}", "started": dt.datetime.now().isoformat(timespec="seconds"),
@@ -489,7 +512,8 @@ def export(root: Path) -> Path:
         for f in extra:
             if f.is_file() and f.stat().st_size < 50 << 20:
                 zf.writestr(f"app-logs/{f.name}", redact(f.read_text(encoding="utf-8", errors="replace"), pats))
-        if trace_dir().is_dir():
+        src = trace_source(root)
+        if src is not None:
             from .zluda_trace import summarize
-            zf.writestr("zluda-trace-summary.txt", redact(summarize(trace_dir()), pats))
+            zf.writestr("zluda-trace-summary.txt", redact(summarize(src), pats))
     return z

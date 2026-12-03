@@ -66,11 +66,11 @@ _logging = False
 
 def nvidia_log(lib) -> Optional[int]:
     """Turn on NVIDIA's own log of what the runtime does (why a model does not load, say), once per
-    process, when OPENBROADCAST_NVAFX_LOG names a file. NvAFX_InitializeLogger(level, target,
-    filename, callback, userdata) numbers its targets differently across SDK releases (1 is standard
-    error in older ones, a file in newer ones), so target 1 with a file name logs either way: to the
-    worker's log or to that file. Level 2 is warnings and errors, or everything. Returns NVIDIA's
-    status, or None when not turned on."""
+    process, when OPENBROADCAST_NVAFX_LOG is set. NvAFX_InitializeLogger(level, target, filename,
+    callback, userdata): in the pinned 1.6 runtimes target 1 is a file (it created the named file on
+    an RX 9070 XT, but left it empty when the worker crashed: a file is buffered), so target 0,
+    standard error, is used: unbuffered, into the worker's log. Level 3 is everything. Returns
+    NVIDIA's status, or None when not turned on."""
     global _logging
     path = os.environ.get(LOG_ENV)
     if _logging or not path or not hasattr(lib, "NvAFX_InitializeLogger"):
@@ -81,7 +81,7 @@ def nvidia_log(lib) -> Optional[int]:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     name = path.encode("mbcs", "replace") if sys.platform == "win32" else os.fsencode(path)
     _logging = True
-    rc = fn(2, 1, name, None, None)
+    rc = fn(3, 0, name, None, None)
     log.info("NVIDIA's Audio Effects log turned on (status %s)", rc)
     return rc
 

@@ -215,7 +215,7 @@ def test_nvidias_audio_effects_log_is_turned_on_once_for_the_worker(monkeypatch,
     assert afx.nvidia_log(Lib) == 0
     assert afx.nvidia_log(Lib) is None                                   # once per process
     (level, target, name, cb, user), = calls
-    assert (level, target, cb, user) == (2, 1, None, None) and name.endswith(b"nvafx.log")
+    assert (level, target, cb, user) == (3, 0, None, None)       # everything, to standard error and name.endswith(b"nvafx.log")
     assert (tmp_path / "logs").is_dir()                                  # NVIDIA's logger needs the folder
     monkeypatch.setattr(afx, "_logging", False)
     assert afx.nvidia_log(object()) is None                              # a runtime without the logger
@@ -348,3 +348,46 @@ def test_each_model_check_gets_its_own_worker_so_one_crash_does_not_fail_the_res
     assert inf["video"]["status"] == "fail"                                 # its worker went down
     assert "ar" not in inf and inf["ar_face_boxes"]["status"] == "not_hardware"
     assert len({id(c) for _, c in used}) == len(used) == 5                # a worker for each
+
+
+# -- second run (1.1.7): a stack overflow in NVIDIA's load, and an empty NVIDIA log ------------------
+
+def test_a_crash_is_reported_by_its_cause_and_what_was_loading():
+    from openbroadcast.nvidia.worker.client import crash_summary
+    log = ["worker 6008 listening", "14:58:11 loaded afx room_echo_removal in 27.7 s",
+           "14:58:11 loading afx noise_and_echo_removal", "Windows fatal exception: stack overflow", "",
+           "Current thread 0x00001590 (most recent call first):", '  File "launcher.py", line 7 in <module>']
+    assert crash_summary(log) == "stack overflow in NVIDIA's code while loading afx noise_and_echo_removal"
+    assert crash_summary(["worker 1 listening"]) == ""
+
+
+def test_threads_that_call_nvidias_runtimes_get_a_large_stack(monkeypatch):
+    """They had the executable's 1.9 MiB; NVIDIA's combined model overflowed it on an RX 9070 XT."""
+    import inspect
+
+    from openbroadcast.nvidia.worker import server
+    sizes = []
+    monkeypatch.setattr(server.threading, "stack_size", lambda n=None: sizes.append(n))
+    server.large_stacks()
+    assert sizes == [server.STACK_BYTES] and server.STACK_BYTES >= 64 << 20
+    main = inspect.getsource(server.main)                # before the first serving thread is started
+    assert main.index("large_stacks()") < main.index("target=serve")
+
+
+def test_a_run_from_another_version_is_not_continued(tmp_path, monkeypatch):
+    """After the upgrade to 1.1.7, Start "continued" the 1.1.6 run: every stage was "done in an
+    earlier run" and the old report was made again."""
+    import json
+
+    from openbroadcast.validation import runner
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    root = tmp_path / "latest"
+    root.mkdir()
+    (root / "state.json").write_text(json.dumps({"app": "OpenBroadcast 1.1.6", "stages": {"gpu": {"status": "pass"}}}))
+    said = []
+    r = runner.Run(root, {}, said.append)
+    assert r.state["stages"] == {} and not r.done("gpu")
+    assert any("1.1.6" in m for m in said)
+    assert (tmp_path / "latest-1.1.6" / "state.json").is_file()         # kept aside, not lost
+    r._save()
+    assert runner.Run(root, {}, said.append).state["app"] == r.state["app"]   # the same version resumes

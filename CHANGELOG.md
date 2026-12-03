@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.8 (experimental)
+
+From 1.1.7 on the RX 9070 XT: the crash while loading NVIDIA's combined noise and echo model is a
+stack overflow inside NVIDIA's load call, on a thread with the executable's 1.9 MiB stack.
+
+* The threads that call NVIDIA's runtimes get a 256 MiB stack (reserved, committed as used). Whether
+  the recursion is deep or endless is not known yet; if it is endless the crash remains and the
+  recording of CUDA calls shows where.
+* NVIDIA's own Audio Effects log goes to the worker's log unbuffered, at every level. As a file it
+  was empty after the crash.
+* A crash is reported by its cause and what was loading ("stack overflow in NVIDIA's code while
+  loading afx noise_and_echo_removal"), not by the last lines of the crash dump.
+* The hardware test no longer continues a run made by another version: after the upgrade, Start
+  skipped every stage as "done in an earlier run" and re-made the 1.1.6 report. Earlier results are
+  kept aside (`latest-<version>`).
+* The export's trace summary also finds a trace in ZLUDA's default folder.
+
 ## 1.1.7 (experimental)
 
 From the first run on an AMD GPU (RX 9070 XT, 1.1.6). There, the NVIDIA worker started under ZLUDA
