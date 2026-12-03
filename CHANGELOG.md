@@ -5,7 +5,7 @@
 From 1.1.7 on the RX 9070 XT: the crash while loading NVIDIA's combined noise and echo model is a
 stack overflow inside NVIDIA's load call, on a thread with the executable's 1.9 MiB stack.
 
-* The threads that call NVIDIA's runtimes get a 256 MiB stack (reserved, committed as used). Whether
+* The threads that call NVIDIA's runtimes get a 128 MiB stack (reserved, committed as used). Whether
   the recursion is deep or endless is not known yet; if it is endless the crash remains and the
   recording of CUDA calls shows where.
 * NVIDIA's own Audio Effects log goes to the worker's log unbuffered, at every level. As a file it

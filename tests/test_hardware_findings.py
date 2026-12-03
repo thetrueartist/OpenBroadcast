@@ -369,7 +369,16 @@ def test_threads_that_call_nvidias_runtimes_get_a_large_stack(monkeypatch):
     sizes = []
     monkeypatch.setattr(server.threading, "stack_size", lambda n=None: sizes.append(n))
     server.large_stacks()
-    assert sizes == [server.STACK_BYTES] and server.STACK_BYTES >= 64 << 20
+    assert sizes == [server.STACK_BYTES] and 64 << 20 <= server.STACK_BYTES < 256 << 20   # CPython's Windows limit
+
+    def refuse(n=None):
+        sizes.append(n)
+        if n > 64 << 20:
+            raise ValueError("size not valid")
+    sizes.clear()
+    monkeypatch.setattr(server.threading, "stack_size", refuse)
+    server.large_stacks()                                # a refused size falls back, never ends the worker
+    assert sizes == [server.STACK_BYTES, 64 << 20]
     main = inspect.getsource(server.main)                # before the first serving thread is started
     assert main.index("large_stacks()") < main.index("target=serve")
 

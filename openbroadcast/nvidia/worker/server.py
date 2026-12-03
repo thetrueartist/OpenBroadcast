@@ -29,7 +29,7 @@ from . import protocol
 
 FAKE_ENV = "OPENBROADCAST_WORKER_FAKE"
 #: stack of each thread that serves a connection (and so calls into NVIDIA's runtimes)
-STACK_BYTES = 256 << 20
+STACK_BYTES = 128 << 20          # Python on Windows accepts less than 256 MiB
 
 #: what each kind of object may be asked to do
 METHODS = {
@@ -300,8 +300,13 @@ def serve(conn) -> None:
 
 
 def large_stacks() -> None:
-    """Every thread started from now on gets STACK_BYTES of stack."""
-    threading.stack_size(STACK_BYTES)
+    """Every thread started from now on gets STACK_BYTES of stack, or the most the platform accepts."""
+    for size in (STACK_BYTES, 64 << 20, 16 << 20):
+        try:
+            threading.stack_size(size)
+            return
+        except (ValueError, RuntimeError):
+            continue
 
 
 def _watch_parent(pid: int) -> None:
