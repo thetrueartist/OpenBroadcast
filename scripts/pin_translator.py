@@ -12,7 +12,9 @@ inputs. This script, run by a maintainer with read access to that repository (th
     python scripts/pin_translator.py --commit <sha> --gates <gates-run>/gates.json
 
 A revision is pinned only if its gate run (NvidiaTranslator's benchmarks/gates.py) passed on a clean
-checkout of that commit, and the artifact's own build record names the same commit, unmodified.
+checkout of that commit, and the artifact's own build record names the same commit, unmodified. A
+gate that asks for review (a changed corpus, say) needs `--reviewed "what was checked"`, which is
+recorded with the pin.
 """
 from __future__ import annotations
 
@@ -41,10 +43,13 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--commit", required=True, help="full commit SHA")
     ap.add_argument("--gates", required=True, type=Path)
+    ap.add_argument("--reviewed", default="", help="what was checked for the gates that ask for review")
     a = ap.parse_args(argv)
     gates = json.loads(a.gates.read_text())
     if gates.get("result") == "fail" or gates.get("commit") != a.commit or gates.get("dirty"):
         sys.exit("the gate run must have passed on a clean checkout of this exact commit")
+    if gates.get("result") == "review" and not a.reviewed.strip():
+        sys.exit("the gate run asks for review: say what was checked with --reviewed")
     runs = gh(f"repos/{REPO}/actions/runs?head_sha={a.commit}&per_page=20")["workflow_runs"]
     run = next((r for r in runs if r["name"] == "CI" and r["conclusion"] == "success"), None)
     if run is None:
@@ -71,7 +76,8 @@ def main(argv=None) -> int:
            "artifact": {"name": ARTIFACT, "ci_run": run["id"], "sha256": digest, "size": len(data)},
            "build": build,
            "gates": {"result": gates["result"], "baseline": gates.get("baseline"),
-                     "summary": {g["name"]: g["status"] for g in gates.get("gates", [])}}}
+                     "summary": {g["name"]: g["status"] for g in gates.get("gates", [])},
+                     **({"reviewed": a.reviewed.strip()} if gates.get("result") == "review" else {})}}
     (DEST / "PIN.json").write_text(json.dumps(pin, indent=1) + "\n", encoding="utf-8")
     print(f"pinned {a.commit[:12]}: {ARTIFACT} from CI run {run['id']}, {len(data)} bytes, sha256 {digest}")
     return 0
