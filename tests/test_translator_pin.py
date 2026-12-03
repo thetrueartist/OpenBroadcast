@@ -30,10 +30,16 @@ def test_artifact_was_built_from_the_pinned_commit_unmodified():
 
 
 def test_pin_records_a_passing_gate_run():
+    """The gates the brief names (tests, validation, saved regressions, fuzzing, AMD offline compiles)
+    passed and none failed. A gate that asks for review (a changed corpus) is accepted only with a
+    record of what was checked: scripts/pin_translator.py refuses to pin without one."""
     g = PIN["gates"]
-    assert g["result"] == "pass"
+    assert g["result"] in ("pass", "review")
     for gate in ("tests", "differential validation", "saved regressions", "fuzzing", "AMD offline compilation"):
         assert g["summary"].get(gate) == "pass", gate
+    assert "fail" not in g["summary"].values()
+    if g["result"] == "review":
+        assert len(g.get("reviewed", "")) > 40, "a reviewed pin says what was checked"
 
 
 def test_no_translator_source_in_this_repository():
