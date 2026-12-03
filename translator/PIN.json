@@ -1,21 +1,21 @@
 {
  "repository": "thetrueartist/nvidiatranslator (private)",
- "commit": "66c73eba09b516ec733b54ee7f0f6b5826ca61ad",
- "pinned": "2026-12-02",
+ "commit": "6f69be56679246b23d65a56d9ea8bac984b7d52f",
+ "pinned": "2026-12-03",
  "artifact": {
   "name": "sasslift-Windows",
-  "ci_run": 46778551164,
-  "sha256": "36296fa1b380d90ef88cd2bfbcd3d86ecdae169dabe1dda348d60c2a1522cff6",
-  "size": 23020571
+  "ci_run": 47003736119,
+  "sha256": "76698e7fa0fb6a40eb3822e47df254753de4906366ee71a49e32a1d5546f4058",
+  "size": 23022362
  },
  "build": {
   "version": "0.1.0",
-  "source_digest": "4d8b70f4f9dcb2d244f3c10ea7d71e4f3226ee53c6a76ee0b813a0167e5abe10",
-  "commit": "66c73eba09b516ec733b54ee7f0f6b5826ca61ad",
+  "source_digest": "3f9095b0e03ce105c4c4d1e863065e185e15fa2e9111d7fcf89835b92707379b",
+  "commit": "6f69be56679246b23d65a56d9ea8bac984b7d52f",
   "dirty": false
  },
  "gates": {
-  "result": "pass",
+  "result": "review",
   "baseline": "docs/baseline/2026-12-01",
   "summary": {
    "tests": "pass",
@@ -24,10 +24,11 @@
    "fuzzing": "pass",
    "AMD offline compilation": "pass",
    "coverage": "pass",
-   "corpus and expected outputs": "pass",
+   "corpus and expected outputs": "review",
    "lift time per SASS instruction": "pass",
    "lifted PTX size relative to NVIDIA's": "pass",
    "lifted PTX lines per SASS instruction": "pass"
-  }
+  },
+  "reviewed": "corpus.zip regenerated for the atomics fix: every data.npz (inputs and expected outputs) byte-identical to the baseline corpus; lifted.ptx changed only in atomic_float_add, atomic_generic, atomic_int_ops and reductions (generic atom, 64-bit compare-and-swap address) and in every file's header comment (package name)"
  }
 }

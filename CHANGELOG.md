@@ -44,10 +44,19 @@ needed to find out why the load fails.
 * Audio scores align the input with the clean speech as they align the output, so the improvement
   compares like with like. The first run reported +37 dB for the dereverb model because the
   reverberant input was scored unaligned; the real improvement was about 1 dB in SI-SDR.
+
+### Translator: NvidiaTranslator 6f69be5 (pinned; its gates passed)
+
 * The translator's test kernels are checked after one launch, not after the 201 launches of the
   timing loop: three of the 11 kernels reported wrong were atomics showing exactly 201 times the
-  expected result (NvidiaTranslator's hardware harness; the pinned build is updated once it passes
-  NvidiaTranslator's gates).
+  expected result.
+* Two translation defects the run found, which the translator's own validation could not see:
+  NVIDIA's generic atomics (`ATOM`, `RED`) were translated as global ones, so an atomic on a
+  shared-memory pointer hung the GPU; and a compare-and-swap's 64-bit address was cut to 32 bits.
+  Both are fixed, and its interpreter now lays memory out as a GPU does (global memory above 4 GiB,
+  apart from shared memory), so validation fails without either fix. Its gates: 225 tests, 60/60
+  validated, 41/41 regressions, 400 fuzzed kernels without a mismatch, 90/90 compiled for gfx1201;
+  its test corpus changed only in the lifted code of four atomic kernels (no expected output).
 
 ## 1.1.6 (experimental)
 
