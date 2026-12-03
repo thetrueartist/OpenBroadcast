@@ -158,6 +158,14 @@ class Run:
             self.client.start(timeout=300)
         return self.client
 
+    def _fresh_worker(self):
+        """A new worker for one model check: a crash, or a failed load that leaves NVIDIA's runtime in
+        a bad state, then affects only that check (in 1.1.6 one crash failed every check after it)."""
+        if self.client is not None:
+            self.client.stop()
+            self.client = None
+        return self._worker()
+
     def _stage_gpu(self) -> dict:
         c = self._worker()
         cuda = c.hello.get("cuda") or {}
@@ -244,6 +252,7 @@ class Run:
                 results[eid] = {"status": "skipped", "why": "NVIDIA's Audio Effects runtime is not set up"}
                 continue
             try:
+                c = self._fresh_worker()
                 p = AudioProxy(c, eid, str(rts["afx"]))
                 p.configure({"strength": 1.0})
                 out, ms = [], []
@@ -266,6 +275,7 @@ class Run:
         frame = _test_frame()
         if rts["vfx"]:
             try:
+                c = self._fresh_worker()
                 v = VideoProxy(c, str(rts["vfx"]))
                 checks = {"matte": lambda: v.matte(frame), "denoise": lambda: v.denoise(frame, 1.0),
                           "blur": lambda: v.blur(frame, np.full(frame.shape[:2], 0.5, np.float32), 0.8),
@@ -280,6 +290,7 @@ class Run:
             results["video"] = {"status": "skipped", "why": "NVIDIA's Video Effects runtime is not set up"}
         if rts["ar"]:
             try:
+                c = self._fresh_worker()
                 a = ARProxy(c, str(rts["ar"]))
                 results["ar_face_boxes"] = _frame_case(lambda: a.face_boxes(frame), frame, "face_boxes", fake, None)
                 results["ar_eye_contact"] = _frame_case(lambda: a.eye_contact(frame), frame, "eye_contact", fake,

@@ -117,11 +117,15 @@ def activity(clean: np.ndarray, frame: int = 480) -> np.ndarray:
 
 
 def score(clean: np.ndarray, noisy: np.ndarray, denoised: np.ndarray) -> dict:
+    """The output and the input are each aligned with the clean speech before they are compared,
+    so the improvement compares like with like. (A reverberant input is delayed by its room: scored
+    unaligned, it made 1.1.6's report claim +37 dB for an output 1 dB better than its input.)"""
     n = min(len(clean), len(noisy))
     clean, noisy = clean[:n], noisy[:n]
     den, lag = align(clean, denoised)
-    m = min(len(clean), len(den))
-    clean_m, noisy_m, den = clean[:m], noisy[:m], den[:m]
+    noisy_a, noisy_lag = align(clean, noisy)
+    m = min(len(clean), len(den), len(noisy_a))
+    clean_m, noisy_m, den = clean[:m], noisy_a[:m], den[:m]
     act = activity(clean_m)
     frame = 480
     k = len(act) * frame
@@ -130,6 +134,7 @@ def score(clean: np.ndarray, noisy: np.ndarray, denoised: np.ndarray) -> dict:
     floor = lambda x: float(10 * np.log10(np.mean(x[:k][pause] ** 2) + 1e-12)) if pause.any() else None  # noqa: E731
     rep = {
         "lag_samples": lag,
+        "input_lag_samples": noisy_lag,
         "si_sdr_noisy_db": si_sdr(clean_m, noisy_m),
         "si_sdr_denoised_db": si_sdr(clean_m, den),
         "pause_floor_noisy_dbfs": floor(noisy_m),

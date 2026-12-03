@@ -279,3 +279,72 @@ def test_the_export_adds_the_trace_summary_not_the_trace(tmp_path, monkeypatch):
         assert not any("module_" in n for n in names)
         assert "CUDA_ERROR_LAUNCH_FAILED" in zf.read("zluda-trace-summary.txt").decode()
         assert all(b"SECRET" not in zf.read(n) for n in names)
+
+
+# -- the hardware test: honest scores, and one worker per model ------------------------------------
+
+def test_an_input_delayed_by_its_room_is_scored_aligned_like_the_output():
+    """1.1.6 scored a reverberant input without aligning it, and so reported +37 dB for an output
+    that was 1 dB better than its input. An output identical to its input must score ~0 dB."""
+    from openbroadcast.validation import quality as q
+    rng = np.random.default_rng(3)
+    clean = rng.standard_normal(48000).astype(np.float32)
+    delayed = np.concatenate([np.zeros(300, np.float32), clean])[:48000] + 0.05 * rng.standard_normal(48000).astype(np.float32)
+    s = q.score(clean, delayed, delayed)
+    assert abs(s["si_sdr_improvement_db"]) < 0.5, s
+    assert s["input_lag_samples"] == s["lag_samples"] == 300
+
+
+def test_each_model_check_gets_its_own_worker_so_one_crash_does_not_fail_the_rest(tmp_path, monkeypatch):
+    """As on the RX 9070 XT: the combined noise and echo model takes its worker down; then the video
+    checks' worker goes down too. Each later check still runs, on a worker of its own."""
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")
+    from openbroadcast.nvidia.worker import client as wc
+    from openbroadcast.validation import runner
+    rt = tmp_path / "home" / "runtimes"
+    for k in ("afx", "vfx", "ar"):
+        (rt / k / "models").mkdir(parents=True)
+    root = Path(__file__).resolve().parents[1]
+
+    def spec():
+        return wc.LaunchSpec(wc.default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(root)},
+                             str(root))
+
+    def crash(c):
+        c.proc.kill()
+        c.proc.wait()
+    used = []
+    real_audio, real_video, real_ar = wc.AudioProxy, wc.VideoProxy, wc.ARProxy
+
+    def audio(c, eid, folder, *a, **k):
+        used.append(("afx", c))
+        assert c.alive(), eid
+        if eid == "noise_and_echo_removal":           # NVIDIA's code takes this worker down
+            crash(c)
+            raise wc.WorkerError("the NVIDIA worker stopped with exit code 3221225477 (0xC0000005)")
+        return real_audio(c, eid, folder, *a, **k)
+
+    def video(c, folder, *a, **k):
+        used.append(("vfx", c))
+        assert c.alive()
+        v = real_video(c, folder, *a, **k)
+        crash(c)                                       # and this one goes down after loading
+        return v
+
+    def ar(c, folder, *a, **k):
+        used.append(("ar", c))
+        assert c.alive()
+        return real_ar(c, folder, *a, **k)
+    monkeypatch.setattr(wc, "AudioProxy", audio)
+    monkeypatch.setattr(wc, "VideoProxy", video)
+    monkeypatch.setattr(wc, "ARProxy", ar)
+    r = runner.Run(tmp_path / "run", {"nvidia_afx_dir": str(rt / "afx"), "nvidia_vfx_dir": str(rt / "vfx"),
+                                     "nvidia_ar_dir": str(rt / "ar")}, lambda m: None, launch=spec)
+    st = r.run(stages=("environment", "gpu", "inference"))
+    inf = st["stages"]["inference"]["details"]
+    assert inf["noise_removal"]["status"] == inf["room_echo_removal"]["status"] == "not_hardware"
+    assert inf["noise_and_echo_removal"]["status"] == "fail"
+    assert inf["video"]["status"] == "fail"                                 # its worker went down
+    assert "ar" not in inf and inf["ar_face_boxes"]["status"] == "not_hardware"
+    assert len({id(c) for _, c in used}) == len(used) == 5                # a worker for each
