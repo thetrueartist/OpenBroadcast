@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Three patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Four patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -8,9 +8,23 @@ git -C ZLUDA checkout eb89ae3b23b2abaf8480e496fdd5d51f0651d330
 git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-and-tensorrt.patch
 git -C ZLUDA apply ../compat/zluda-patches/0002-translate-sass-only-modules.patch
 git -C ZLUDA apply ../compat/zluda-patches/0003-shared-memory-in-global-memory.patch
+git -C ZLUDA apply ../compat/zluda-patches/0004-cross-stream-event-waits.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0004: a stream that waits for another stream's event
+
+TensorRT runs NVIDIA's combined noise and echo model on several streams, each waiting for events
+recorded on the others (`cuStreamWaitEvent`). HIP records such a wait as a dependency between the
+two streams and follows the dependencies recursively. On an RX 9070 XT the worker died during the
+model's second pass with a stack overflow inside `amdhip64_7.dll`: the same return address 43 times
+at the top of the stack, on a thread with a 128 MiB stack.
+
+With this patch `cuStreamWaitEvent` waits for the event on the host (`hipEventSynchronize`) and
+records nothing. That is stronger than what was asked for: what the stream launches next cannot
+start before the event. A stream being captured into a graph keeps HIP's dependency, since nothing
+runs during a capture and waiting there is an error. Not yet run on a GPU.
 
 ## 0003: kernels that ask for more shared memory than the GPU has
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.14 (experimental)
+
+From 1.1.13 on the RX 9070 XT. The crash report added there answered the question about the combined
+noise and echo model: exception 0xC00000FD (stack overflow) at `amdhip64_7.dll+0x3193e6`, with
+`amdhip64_7.dll+0x3193eb` 43 times at the top of the stack, on the loading thread (128 MiB of stack),
+after the model's last launch on a stream that had just been made to wait for two events of other
+streams. The 1.1.7 report of a stack overflow in NVIDIA's code was this, seen from Python.
+
+* ZLUDA patch 0004 (`compat/zluda-patches`): `cuStreamWaitEvent` waits for the event on the host and
+  records no dependency between streams in HIP; a stream being captured keeps HIP's dependency.
+* GreenScreen: with the whole device waited for after every launch, the error still arrives at the
+  second launch of the int8 max-pooling kernel (1152 blocks), whose logged arguments keep it inside
+  its buffers. Open.
+* FaceBoxDetection: unchanged in that run. It uses the same kind of cross-stream waits, so this
+  release may change it.
+
 ## 1.1.13 (experimental)
 
 From 1.1.12 on the RX 9070 XT, with each kernel's arguments in the log:

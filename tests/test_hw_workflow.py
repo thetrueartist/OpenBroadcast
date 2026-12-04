@@ -48,6 +48,12 @@ def test_the_shared_memory_patch_has_what_the_hardware_test_relies_on():
         assert needed in patch, needed
 
 
+def test_cross_stream_waits_are_done_on_the_host_except_in_a_capture():
+    patch = (build_zluda_windows.PATCH_DIR / "0004-cross-stream-event-waits.patch").read_text()
+    assert "hipEventSynchronize(event)" in patch and "hipStreamIsCapturing" in patch
+    assert "hipStreamWaitEvent(stream, event, flags)" in patch          # still there for captures
+
+
 def test_a_given_folder_is_used_only_if_built_from_these_patches(tmp_path):
     good = _fake_zluda(tmp_path / "good", build_zluda_windows.build_stamp())
     folder, how = zluda_fetch.locate(tmp_path, zluda=str(good), allow_build=False, allow_download=False)

@@ -1,0 +1,28 @@
+diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
+index e1affd6..f242c6a 100644
+--- a/zluda/src/impl/stream.rs
++++ b/zluda/src/impl/stream.rs
+@@ -89,7 +89,22 @@ pub(crate) fn wait_event(
+     event: hipEvent_t,
+     flags: ::core::ffi::c_uint,
+ ) -> hipError_t {
+-    unsafe { hipStreamWaitEvent(stream, event, flags) }
++    // HIP records "this stream waits for that event" as a dependency between streams and follows
++    // those dependencies recursively. A program that keeps making streams wait for each other's
++    // events (TensorRT running a network on several streams) ended in unbounded recursion inside
++    // amdhip64 on Windows, a stack overflow, on its second pass. Waiting for the event here, on the
++    // host, is stronger than what was asked for and leaves HIP nothing to follow. A stream that is
++    // being captured into a graph keeps the dependency: nothing runs yet, and waiting is an error.
++    unsafe {
++        let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++        let capturing = !stream.0.is_null()
++            && hipStreamIsCapturing(stream, &mut status).is_ok()
++            && status == hipStreamCaptureStatus::hipStreamCaptureStatusActive;
++        if !capturing && flags == 0 && hipEventSynchronize(event).is_ok() {
++            return Ok(());
++        }
++        hipStreamWaitEvent(stream, event, flags)
++    }
+ }
+ 
+ pub(crate) fn query(stream: hipStream_t) -> hipError_t {
