@@ -1,5 +1,5 @@
 diff --git a/zluda/src/impl/function.rs b/zluda/src/impl/function.rs
-index b4761e1..a5a6810 100644
+index b4761e1..f4976ed 100644
 --- a/zluda/src/impl/function.rs
 +++ b/zluda/src/impl/function.rs
 @@ -1,13 +1,241 @@
@@ -263,7 +263,7 @@ index b4761e1..a5a6810 100644
          _ => {}
      }
      unsafe { hipFuncGetAttribute(pi, mem::transmute(cu_attrib), func.base) }?;
-@@ -80,6 +319,18 @@ const CU_LAUNCH_PARAM_BUFFER_SIZE: usize = 0x02;
+@@ -80,6 +319,93 @@ const CU_LAUNCH_PARAM_BUFFER_SIZE: usize = 0x02;
  const CU_LAUNCH_PARAM_END: usize = 0x00;
  const HIP_LAUNCH_PARAM_END: usize = 0x03;
  
@@ -279,10 +279,85 @@ index b4761e1..a5a6810 100644
 +    })
 +}
 +
++/// Whether this kernel has not been launched with this grid and block before.
++fn first_launch(what: &str) -> bool {
++    use std::hash::{Hash, Hasher};
++    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
++    let mut hasher = std::collections::hash_map::DefaultHasher::new();
++    what.hash(&mut hasher);
++    match SEEN.lock() {
++        Ok(mut seen) => seen.get_or_insert_with(Default::default).insert(hasher.finish()),
++        Err(_) => false,
++    }
++}
++
++/// The first bytes of up to eight kernel arguments, as hex strings: 192 bytes of the first (the
++/// parameter structure of a library kernel) and 32 of the others. The driver is not told how many
++/// arguments a kernel has or how large they are, so memory is read in a way that fails instead of
++/// faulting, and an entry may run past its argument into whatever follows it.
++unsafe fn peek_arguments(kernel_params: *mut *mut c_void) -> String {
++    let pointers = peek(kernel_params.cast(), 8 * mem::size_of::<usize>());
++    let mut out = Vec::new();
++    for (index, chunk) in pointers.chunks_exact(mem::size_of::<usize>()).enumerate() {
++        let address = usize::from_le_bytes(chunk.try_into().unwrap());
++        if address == 0 {
++            break;
++        }
++        let bytes = peek(address as *const u8, if index == 0 { 192 } else { 32 });
++        if bytes.is_empty() {
++            break;
++        }
++        out.push(format!(
++            "\"{}\"",
++            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
++        ));
++    }
++    out.join(",")
++}
++
++/// Up to `len` bytes at `address`, fewer or none where the memory cannot be read.
++#[cfg(windows)]
++unsafe fn peek(address: *const u8, len: usize) -> Vec<u8> {
++    #[link(name = "kernel32")]
++    extern "system" {
++        fn GetCurrentProcess() -> *mut c_void;
++        fn ReadProcessMemory(
++            process: *mut c_void,
++            address: *const c_void,
++            buffer: *mut c_void,
++            size: usize,
++            read: *mut usize,
++        ) -> i32;
++    }
++    let mut size = len;
++    while size >= 4 {
++        let mut buffer = vec![0u8; size];
++        let mut read = 0usize;
++        if ReadProcessMemory(
++            GetCurrentProcess(),
++            address.cast(),
++            buffer.as_mut_ptr().cast(),
++            size,
++            &mut read,
++        ) != 0
++            && read == size
++        {
++            return buffer;
++        }
++        size /= 2;
++    }
++    Vec::new()
++}
++
++#[cfg(not(windows))]
++unsafe fn peek(_address: *const u8, _len: usize) -> Vec<u8> {
++    Vec::new()
++}
++
  pub(crate) unsafe fn launch_kernel(
      f: &Function,
      grid_dim_x: ::core::ffi::c_uint,
-@@ -93,6 +344,62 @@ pub(crate) unsafe fn launch_kernel(
+@@ -93,6 +419,68 @@ pub(crate) unsafe fn launch_kernel(
      kernel_params: *mut *mut ::core::ffi::c_void,
      extra: *mut *mut ::core::ffi::c_void,
  ) -> hipError_t {
@@ -299,7 +374,13 @@ index b4761e1..a5a6810 100644
 +            .as_ref()
 +            .is_some_and(|shared| shared.needed(shared_mem_bytes))
 +    );
-+    sass_translator::report(format!(r#"{{"status":"launching",{what}}}"#).as_bytes());
++    // the arguments, once for each kernel and grid: what a fault or a hang is reproduced from
++    let arguments = if first_launch(&what) {
++        format!(r#","arguments":[{}]"#, peek_arguments(kernel_params))
++    } else {
++        String::new()
++    };
++    sass_translator::report(format!(r#"{{"status":"launching",{what}{arguments}}}"#).as_bytes());
 +    let result = launch_kernel_unchecked(
 +        f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
 +        shared_mem_bytes, stream, kernel_params, extra,
@@ -345,7 +426,7 @@ index b4761e1..a5a6810 100644
      if let Some(extra) = extra.cast::<[usize; 5]>().as_ref() {
          match extra {
              [CU_LAUNCH_PARAM_BUFFER_POINTER, pointer, CU_LAUNCH_PARAM_BUFFER_SIZE, size, CU_LAUNCH_PARAM_END] =>
-@@ -105,7 +412,7 @@ pub(crate) unsafe fn launch_kernel(
+@@ -105,7 +493,7 @@ pub(crate) unsafe fn launch_kernel(
                      HIP_LAUNCH_PARAM_END,
                  ];
                  hipModuleLaunchKernel(
@@ -354,7 +435,7 @@ index b4761e1..a5a6810 100644
                      grid_dim_x,
                      grid_dim_y,
                      grid_dim_z,
-@@ -122,7 +429,7 @@ pub(crate) unsafe fn launch_kernel(
+@@ -122,7 +510,7 @@ pub(crate) unsafe fn launch_kernel(
          }
      } else {
          hipModuleLaunchKernel(
@@ -363,7 +444,7 @@ index b4761e1..a5a6810 100644
              grid_dim_x,
              grid_dim_y,
              grid_dim_z,
-@@ -149,7 +456,20 @@ pub(crate) unsafe fn set_attribute(
+@@ -149,7 +537,20 @@ pub(crate) unsafe fn set_attribute(
          }
          _ => {}
      }

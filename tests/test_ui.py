@@ -55,6 +55,38 @@ def test_main_window_builds(app, engine, monkeypatch):
     w.deleteLater()
 
 
+def test_an_added_background_can_be_removed_from_the_list_but_a_built_in_one_cannot(app, engine, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
+    import numpy as np
+    import cv2
+    from openbroadcast.core import backgrounds
+    from openbroadcast.ui.main_window import MainWindow
+    mine = tmp_path / "mine.png"
+    cv2.imwrite(str(mine), np.zeros((40, 60, 3), np.uint8))
+    shipped = tmp_path / "shipped.png"                           # stands in for a built-in background
+    cv2.imwrite(str(shipped), np.full((40, 60, 3), 90, np.uint8))
+    monkeypatch.setattr(backgrounds, "builtin_paths", lambda: [str(shipped)])
+    e = engine
+    e.state.update_settings(show_walkthrough=False, gateway_enabled=False, setup_completed=True,
+                            background_images=[str(mine)])
+    w = MainWindow(e, start_minimized=True)
+    picker = w.live.bg_picker
+    builtin = backgrounds.builtin_paths()
+    assert str(mine) in picker.buttons and builtin and builtin[0] in picker.buttons
+    picker._pick(str(mine))
+    assert e.state.effect("background_replace")["imagePath"] == str(mine)
+    picker.remove(builtin[0])                                   # not removable
+    assert builtin[0] in picker.buttons
+    picker.remove(str(mine))
+    assert str(mine) not in picker.buttons and e.state.setting("background_images", []) == []
+    assert e.state.effect("background_replace")["imagePath"] == builtin[0]   # no longer the removed one
+    assert mine.is_file()                                       # the file itself is the user's
+    w.quitting = True
+    w.hotkeys.stop()
+    w.close()
+    w.deleteLater()
+
+
 def test_dialogs_build(app, engine):
     from openbroadcast.ui import theme
     from openbroadcast.ui.dialogs import ModelsDialog, WalkthroughDialog

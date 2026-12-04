@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.12 (experimental)
+
+From 1.1.11 on the RX 9070 XT, with every launch named and waited for: noise removal and room echo
+removal ran again, 98 of 103 translator kernel runs gave the expected results (nine of nine with
+shared memory in global memory), and the three failures now have names.
+
+* GreenScreen: `sm72_xmma_pooling_IMMA_NCxHW32_generic_kMAX_execute_kernel_trt` ran with a grid of
+  2304 blocks and failed with one of 1152 (HIP error 719); everything after it fails because the
+  device is in an error state.
+* FaceBoxDetection: the last launch before the worker stopped answering is
+  `sm50_xmma_fprop_conv3d_c1_k1_…`.
+* The combined noise and echo model: the worker's access violation follows the launch of
+  `__myl_NegExpAddDiv_…`, a kernel translated from machine code.
+
+The pooling kernel's PTX compiles to IR that matches it statement for statement, so its arguments
+are needed next.
+
+* ZLUDA patch 0003: with `ZLUDA_CHECK_LAUNCHES=1` the first launch of each kernel with a given grid
+  and block also logs the first bytes of its arguments, read in a way that cannot fault.
+* Replace: a background the user added can be removed from the list from its right-click menu. The
+  file is not deleted, and built-in backgrounds cannot be removed.
+
 ## 1.1.11 (experimental)
 
 From 1.1.10 on the RX 9070 XT: NVIDIA's noise removal ran for the first time (SI-SDR 5.0 to 12.1 dB

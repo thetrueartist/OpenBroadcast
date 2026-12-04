@@ -295,7 +295,7 @@ class LivePage(QWidget):
         cur = card.values.get("imagePath", "")
         if cur and cur not in paths and os.path.isfile(cur):
             paths.append(cur)
-        picker = BackgroundPicker(paths, cur, self.c)
+        picker = BackgroundPicker(paths, cur, self.c, fixed=backgrounds.builtin_paths())
         picker.picked.connect(lambda path: self._param_changed("background_replace", {"imagePath": path}))
 
         def added(path):
@@ -305,6 +305,17 @@ class LivePage(QWidget):
                 self.engine.state.update_settings(background_images=imgs)
                 picker.set_paths(backgrounds.builtin_paths() + imgs)
         picker.added.connect(added)
+
+        def removed(path):
+            # off the list only: the file is the user's and stays where it is
+            imgs = [x for x in self.engine.state.setting("background_images", []) if x != path]
+            self.engine.state.update_settings(background_images=imgs)
+            left = backgrounds.builtin_paths() + [x for x in imgs if os.path.isfile(x)]
+            if picker.current == path:
+                picker.current = left[0] if left else ""
+                self._param_changed("background_replace", {"imagePath": picker.current})
+            picker.set_paths(left)
+        picker.removed.connect(removed)
         self.bg_picker = picker
         return picker
 

@@ -2,7 +2,7 @@
 
 APP_NAME = "OpenBroadcast"
 APP_ID = "openbroadcast"
-APP_VERSION = "1.1.11"
+APP_VERSION = "1.1.12"
 APP_DESCRIPTION = "AI-powered camera, microphone and speaker effects for AMD (and any) GPUs"
 ORG_NAME = "OpenBroadcast"
 

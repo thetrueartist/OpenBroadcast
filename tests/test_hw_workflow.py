@@ -44,7 +44,7 @@ def test_the_shared_memory_patch_has_what_the_hardware_test_relies_on():
     for needed in ("ZLUDA_SHARED_MEMORY_LIMIT", '"status":"shared_in_global_launch"',
                    '"status":"shared_in_global_unusable"', '"status":"shared_in_global_error"',
                    "hipStreamIsCapturing", '.arg("--shared-in-global")', "ZLUDA_CHECK_LAUNCHES",
-                   '"status":"launching"', '"status":"launch_fault"'):
+                   '"status":"launching"', '"status":"launch_fault"', '"arguments":['):
         assert needed in patch, needed
 
 

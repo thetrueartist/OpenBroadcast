@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import (Property, QEasingCurve, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt,
                             QTimer, Signal)
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QMenu,
                                QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider, QToolButton,
                                QVBoxLayout, QWidget)
 
@@ -489,14 +489,18 @@ class FilePickRow(QWidget):
 
 
 class BackgroundPicker(QWidget):
-    """Thumbnail grid of backgrounds + 'Add image/video'."""
+    """Thumbnail grid of backgrounds + 'Add image/video'. A background the user added can be taken
+    off the list again from its right-click menu (the file itself is not touched); the built-in
+    ones (`fixed`) cannot."""
 
     picked = Signal(str)
     added = Signal(str)
+    removed = Signal(str)
 
-    def __init__(self, paths: list[str], current: str, colors: dict, parent=None):
+    def __init__(self, paths: list[str], current: str, colors: dict, parent=None, fixed=()):
         super().__init__(parent)
         self.c = colors
+        self.fixed = set(fixed)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(6)
@@ -524,6 +528,10 @@ class BackgroundPicker(QWidget):
             b.setStyleSheet(f"QToolButton{{border:2px solid transparent;border-radius:6px;background:{self.c['input']}}}"
                             f"QToolButton:checked{{border:2px solid {self.c['accent']}}}")
             b.clicked.connect(lambda _=False, path=p: self._pick(path))
+            if p not in self.fixed:
+                b.setToolTip(os.path.basename(p) + "\n" + tr("Right-click to remove from this list"))
+                b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                b.customContextMenuRequested.connect(lambda pos, path=p, btn=b: self._menu(path, btn, pos))
             self.grid.addWidget(b, i // cols, i % cols)
             self.buttons[p] = b
         add = QToolButton()
@@ -540,6 +548,18 @@ class BackgroundPicker(QWidget):
         for p, b in self.buttons.items():
             b.setChecked(p == path)
         self.picked.emit(path)
+
+    def _menu(self, path: str, button, pos):
+        menu = QMenu(self)
+        act = menu.addAction(tr("Remove from this list"))
+        if menu.exec(button.mapToGlobal(pos)) is act:
+            self.remove(path)
+
+    def remove(self, path: str):
+        """Take a background the user added off the list."""
+        if path in self.fixed or path not in self.buttons:
+            return
+        self.removed.emit(path)
 
     def _add(self):
         p, _ = QFileDialog.getOpenFileName(self, tr("Add background"), "",
