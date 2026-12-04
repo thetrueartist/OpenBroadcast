@@ -3,7 +3,7 @@
 ; PyInstaller 6 puts data files under _internal\
 #define HaveVcam FileExists(AddBackslash(SourcePath) + "..\dist\OpenBroadcast\_internal\vcam\UnityCaptureFilter64.dll")
 #ifndef AppVersion
-  #define AppVersion "1.1.12"
+  #define AppVersion "1.1.13"
 #endif
 
 [Setup]

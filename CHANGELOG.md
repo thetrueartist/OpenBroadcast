@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.13 (experimental)
+
+From 1.1.12 on the RX 9070 XT, with each kernel's arguments in the log:
+
+* GreenScreen's max-pooling kernel, launched with the arguments logged for its failing launch (16
+  channel groups, 72 × 128 outputs from 144 × 256 inputs, a 2 × 2 window), reads and writes inside
+  its buffers on paper. The error reported at its launch is therefore likely to come from one of the
+  int8 convolution kernels launched before it, arriving after their stream had been waited for; the
+  same was seen in 1.1.10, where an error surfaced at a copy after a successful wait.
+* The combined noise and echo model completes one pass of its 80 kernel launches and dies in the
+  second, without a line from the worker's fault handler.
+* No kernel that the translator refuses is looked up by NVIDIA's runtimes in these runs.
+
+Changes, all in the diagnostic mode (**Record every CUDA call**):
+
+* ZLUDA patch 0003: an access violation or stack overflow anywhere in the worker writes a `crash`
+  line with the exception, the address it concerned, and the module and offset of the faulting
+  instruction and of the return addresses on the stack. The exception is not handled.
+* After each launch the device is waited for as well as the launch's stream.
+
 ## 1.1.12 (experimental)
 
 From 1.1.11 on the RX 9070 XT, with every launch named and waited for: noise removal and room echo
