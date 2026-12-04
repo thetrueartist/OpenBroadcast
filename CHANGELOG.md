@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.10 (experimental)
+
+From 1.1.9 on the RX 9070 XT: shared-memory sizes of 71,680 to 81,920 bytes were accepted and
+kernels were launched with them, so the variants are found and used. NVIDIA's noise removal still
+failed to load, with `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` from the first such launch.
+
+* TensorRT launches its kernels into a stream that is being captured into a CUDA graph. ZLUDA patch
+  0003 waited for the device before changing a variant's buffer, which is an error inside a capture.
+  It no longer waits there. The stride and block count only grow and a replaced buffer is kept until
+  the module is unloaded, so a launch replayed from a graph still finds its slices.
+* 1.1.9 was built with an earlier draft of patch 0003: no `shared_in_global_launch` log line and no
+  `ZLUDA_SHARED_MEMORY_LIMIT`. Its hardware test therefore reported all nine kernels as
+  `VARIANT_NOT_USED`, whatever happened. `tests/test_hw_workflow.py` now checks the patch has what
+  the hardware test relies on.
+* A failing step (waiting, allocating, writing the configuration) is logged with HIP's error
+  (`shared_in_global_error`).
+* Still open from that run: a launch failure in Video Effects after the first 81,920-byte kernel,
+  face detection not answering, and the crash in the combined audio model. This build's log lines
+  and the nine known-answer kernels are what will separate a fault in the variants from one elsewhere.
+
 ## 1.1.9 (experimental)
 
 From 1.1.8 on the RX 9070 XT: 88 of the translator's 94 kernels gave the expected results, and

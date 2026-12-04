@@ -1,8 +1,10 @@
 diff --git a/zluda/src/impl/function.rs b/zluda/src/impl/function.rs
-index b4761e1..6f5825a 100644
+index b4761e1..6fd689e 100644
 --- a/zluda/src/impl/function.rs
 +++ b/zluda/src/impl/function.rs
-@@ -2,12 +2,172 @@ use crate::r#impl::driver;
+@@ -1,13 +1,240 @@
+-use crate::r#impl::driver;
++use crate::r#impl::{driver, sass_translator};
  use cuda_types::cuda::{CUerror, CUfunction, CUfunction_attribute, CUkernel};
  use dark_api::FunctionArgInfo;
  use hip_runtime_sys::*;
@@ -28,6 +30,7 @@ index b4761e1..6f5825a 100644
 +/// lift.GSHARED_SUFFIX and ptx_gshared.py); a module without them behaves as before. Block b,
 +/// counted x + nx * (y + ny * z), uses the slice at address + b * bytes.
 +pub(crate) struct GlobalShared {
++    name: String,
 +    variant: hipFunction_t,
 +    config: hipDeviceptr_t,
 +    static_bytes: u64,
@@ -40,7 +43,10 @@ index b4761e1..6f5825a 100644
 +    address: hipDeviceptr_t,
 +    bytes: u64,
 +    stride: u64,
++    blocks: u64,
 +    stream: usize,
++    /// buffers that were replaced by larger ones
++    retired: Vec<hipDeviceptr_t>,
 +}
 +
 +const GLOBAL_SHARED_SUFFIX: &str = "__gshared";
@@ -54,24 +60,41 @@ index b4761e1..6f5825a 100644
 +        let name = name.to_str().ok()?;
 +        let variant_name = CString::new(format!("{name}{GLOBAL_SHARED_SUFFIX}")).ok()?;
 +        let config_name = CString::new(format!("{name}{GLOBAL_SHARED_CONFIG}")).ok()?;
-+        let mut config = hipDeviceptr_t(std::ptr::null_mut());
-+        let mut bytes = 0usize;
-+        unsafe { hipModuleGetGlobal(&mut config, &mut bytes, module, config_name.as_ptr()) }.ok()?;
-+        if config.0.is_null() || bytes != 3 * mem::size_of::<u64>() {
-+            return None;
-+        }
 +        let mut variant = unsafe { mem::zeroed() };
 +        unsafe { hipModuleGetFunction(&mut variant, module, variant_name.as_ptr()) }.ok()?;
++        // the module has the variant: from here on a failure is worth a line in the log
++        let unusable = |why: &str| -> Option<Self> {
++            sass_translator::report(
++                format!(r#"{{"status":"shared_in_global_unusable","kernel":"{name}","reason":"{why}"}}"#)
++                    .as_bytes(),
++            );
++            None
++        };
++        let mut config = hipDeviceptr_t(std::ptr::null_mut());
++        let mut bytes = 0usize;
++        if unsafe { hipModuleGetGlobal(&mut config, &mut bytes, module, config_name.as_ptr()) }
++            .is_err()
++            || config.0.is_null()
++        {
++            return unusable("the configuration variable was not found in the module");
++        }
++        if bytes != 3 * mem::size_of::<u64>() {
++            return unusable("the configuration variable has another size");
++        }
 +        let mut static_bytes = 0u64;
-+        unsafe {
++        if unsafe {
 +            hipMemcpyDtoH(
 +                (&mut static_bytes as *mut u64).cast(),
 +                hipDeviceptr_t(config.0.cast::<u64>().add(2).cast()),
 +                mem::size_of::<u64>(),
 +            )
 +        }
-+        .ok()?;
++        .is_err()
++        {
++            return unusable("the configuration variable could not be read");
++        }
 +        Some(Self {
++            name: name.to_owned(),
 +            variant,
 +            config,
 +            static_bytes,
@@ -80,7 +103,9 @@ index b4761e1..6f5825a 100644
 +                address: hipDeviceptr_t(std::ptr::null_mut()),
 +                bytes: 0,
 +                stride: 0,
++                blocks: 0,
 +                stream: 0,
++                retired: Vec::new(),
 +            }),
 +        })
 +    }
@@ -96,8 +121,9 @@ index b4761e1..6f5825a 100644
 +    ///
 +    /// The configuration is one per kernel and a launch only reads it when it runs, so before it
 +    /// changes, or when a launch on another stream could run at the same time as the last one and
-+    /// use the same slices, everything already launched is waited for. Launches on one stream run
-+    /// in order, and a block's shared memory starts undefined, so they reuse the buffer as it is.
++    /// use the same slices, everything already launched is waited for, unless the stream is being
++    /// captured into a graph. Launches on one stream run in order, and a block's shared memory
++    /// starts undefined, so they reuse the buffer as it is.
 +    unsafe fn prepare(
 +        &self,
 +        blocks: u64,
@@ -109,53 +135,96 @@ index b4761e1..6f5825a 100644
 +            .buffer
 +            .lock()
 +            .map_err(|_| hipErrorCode_t::Unknown)?;
-+        let stream = stream.0 as usize;
++        // The stride and the number of blocks only grow, and a replaced buffer is kept until the
++        // module is unloaded: a launch already queued, or recorded in a graph and replayed later,
++        // reads the configuration when it runs and then finds a buffer that holds its slices.
 +        let stride = buffer.stride.max(need);
-+        let bytes = blocks
++        let most_blocks = buffer.blocks.max(blocks);
++        let bytes = most_blocks
 +            .checked_mul(stride)
 +            .ok_or(hipErrorCode_t::OutOfMemory)?;
 +        let grow = buffer.address.0.is_null() || bytes > buffer.bytes;
-+        if grow || stride != buffer.stride || stream != buffer.stream {
-+            hipDeviceSynchronize()?;
++        let change = grow || stride != buffer.stride;
++        // A stream that is being captured into a graph runs nothing now, and waiting is not
++        // allowed while it is.
++        let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++        let capturing = !stream.0.is_null()
++            && hipStreamIsCapturing(stream, &mut status).is_ok()
++            && status == hipStreamCaptureStatus::hipStreamCaptureStatusActive;
++        let stream = stream.0 as usize;
++        if !capturing && (change || stream != buffer.stream) {
++            self.step("waiting for earlier launches", hipDeviceSynchronize())?;
 +        }
 +        buffer.stream = stream;
++        buffer.blocks = most_blocks;
 +        if grow {
-+            if !buffer.address.0.is_null() {
-+                hipFree(buffer.address.0)?;
-+                buffer.address = hipDeviceptr_t(std::ptr::null_mut());
-+                buffer.bytes = 0;
-+                buffer.stride = 0;
-+            }
 +            let mut address = std::ptr::null_mut::<c_void>();
-+            hipMalloc(&mut address, bytes as usize)?;
++            self.step("allocating the buffer", hipMalloc(&mut address, bytes as usize))?;
++            if !buffer.address.0.is_null() {
++                let old = buffer.address;
++                buffer.retired.push(old);
++            }
 +            buffer.address = hipDeviceptr_t(address);
 +            buffer.bytes = bytes;
 +        }
-+        if grow || stride != buffer.stride {
++        if change {
 +            let config = [buffer.address.0 as u64, stride];
-+            hipMemcpyHtoD(
-+                self.config,
-+                config.as_ptr().cast_mut().cast(),
-+                mem::size_of_val(&config),
++            self.step(
++                "writing the configuration",
++                hipMemcpyHtoD(
++                    self.config,
++                    config.as_ptr().cast_mut().cast(),
++                    mem::size_of_val(&config),
++                ),
 +            )?;
 +            buffer.stride = stride;
++            sass_translator::report(
++                format!(
++                    r#"{{"status":"shared_in_global_launch","kernel":"{}","static_bytes":{},"dynamic_bytes":{},"blocks":{},"stride":{},"buffer_bytes":{},"capturing":{}}}"#,
++                    self.name, self.static_bytes, dynamic_bytes, most_blocks, stride, bytes, capturing
++                )
++                .as_bytes(),
++            );
 +        }
 +        Ok((self.variant, buffer))
++    }
++
++    /// The result of one step of `prepare`, with a line in the log if it failed.
++    fn step(&self, what: &str, result: hipError_t) -> hipError_t {
++        if let Err(error) = result {
++            sass_translator::report(
++                format!(
++                    r#"{{"status":"shared_in_global_error","kernel":"{}","step":"{what}","error":{}}}"#,
++                    self.name, error.0
++                )
++                .as_bytes(),
++            );
++        }
++        result
 +    }
 +}
 +
 +impl Drop for GlobalShared {
 +    fn drop(&mut self) {
 +        if let Ok(buffer) = self.buffer.get_mut() {
-+            if !buffer.address.0.is_null() {
-+                unsafe { hipFree(buffer.address.0) }.ok();
++            for address in buffer.retired.drain(..).chain([buffer.address]) {
++                if !address.0.is_null() {
++                    unsafe { hipFree(address.0) }.ok();
++                }
 +            }
 +        }
 +    }
 +}
 +
-+/// The shared memory a block can have on the current device.
++/// The shared memory a block can have on the current device, or what `ZLUDA_SHARED_MEMORY_LIMIT`
++/// says in its place (0: every launch of a kernel that has a variant uses the variant).
 +fn shared_limit() -> u64 {
++    if let Some(limit) = std::env::var("ZLUDA_SHARED_MEMORY_LIMIT")
++        .ok()
++        .and_then(|text| text.trim().parse::<u64>().ok())
++    {
++        return limit;
++    }
 +    let mut device = 0;
 +    let mut limit = 0;
 +    let known = unsafe { hipGetDevice(&mut device) }.is_ok()
@@ -175,7 +244,7 @@ index b4761e1..6f5825a 100644
  }
  
  impl<'a, E: zluda_common::CudaErrorType> zluda_common::FromCuda<'a, CUfunction, E>
-@@ -66,6 +226,17 @@ pub(crate) fn get_attribute(
+@@ -66,6 +293,17 @@ pub(crate) fn get_attribute(
              *pi = 0;
              return Ok(());
          }
@@ -193,7 +262,7 @@ index b4761e1..6f5825a 100644
          _ => {}
      }
      unsafe { hipFuncGetAttribute(pi, mem::transmute(cu_attrib), func.base) }?;
-@@ -93,6 +264,15 @@ pub(crate) unsafe fn launch_kernel(
+@@ -93,6 +331,15 @@ pub(crate) unsafe fn launch_kernel(
      kernel_params: *mut *mut ::core::ffi::c_void,
      extra: *mut *mut ::core::ffi::c_void,
  ) -> hipError_t {
@@ -209,7 +278,7 @@ index b4761e1..6f5825a 100644
      if let Some(extra) = extra.cast::<[usize; 5]>().as_ref() {
          match extra {
              [CU_LAUNCH_PARAM_BUFFER_POINTER, pointer, CU_LAUNCH_PARAM_BUFFER_SIZE, size, CU_LAUNCH_PARAM_END] =>
-@@ -105,7 +285,7 @@ pub(crate) unsafe fn launch_kernel(
+@@ -105,7 +352,7 @@ pub(crate) unsafe fn launch_kernel(
                      HIP_LAUNCH_PARAM_END,
                  ];
                  hipModuleLaunchKernel(
@@ -218,7 +287,7 @@ index b4761e1..6f5825a 100644
                      grid_dim_x,
                      grid_dim_y,
                      grid_dim_z,
-@@ -122,7 +302,7 @@ pub(crate) unsafe fn launch_kernel(
+@@ -122,7 +369,7 @@ pub(crate) unsafe fn launch_kernel(
          }
      } else {
          hipModuleLaunchKernel(
@@ -227,7 +296,7 @@ index b4761e1..6f5825a 100644
              grid_dim_x,
              grid_dim_y,
              grid_dim_z,
-@@ -149,7 +329,20 @@ pub(crate) unsafe fn set_attribute(
+@@ -149,7 +396,20 @@ pub(crate) unsafe fn set_attribute(
          }
          _ => {}
      }
@@ -277,10 +346,10 @@ index 6c2ab3a..e508156 100644
          if sass_translator::needs_rewrite(ptx) {
              if let Some(rewritten) = sass_translator::rewrite_ptx(ptx) {
 diff --git a/zluda/src/impl/sass_translator.rs b/zluda/src/impl/sass_translator.rs
-index c669327..d368efd 100644
+index c669327..8df4761 100644
 --- a/zluda/src/impl/sass_translator.rs
 +++ b/zluda/src/impl/sass_translator.rs
-@@ -9,6 +9,9 @@
+@@ -9,11 +9,17 @@
  //!
  //! PTX that uses `wmma` or `red`, which ZLUDA's parser does not accept, goes through the same
  //! script, which rewrites those statements into PTX ZLUDA compiles (`ptx_rewrite.py`).
@@ -290,7 +359,25 @@ index c669327..d368efd 100644
  //!
  //!   ZLUDA_SASS_TRANSLATOR      path of translate_module.py (unset: feature off)
  //!   ZLUDA_SASS_PYTHON          Python to run it with (default: `python`)
-@@ -98,20 +101,23 @@ pub(crate) fn translate(elf: &[u8]) -> Option<String> {
+ //!   ZLUDA_SASS_TRANSLATOR_LOG  file to append the translator's one-line JSON reports to
+ //!                              (default: standard error)
++//!   ZLUDA_SHARED_MEMORY_LIMIT  bytes of shared memory a block is taken to have, in place of the
++//!                              device's; 0 launches every kernel that has a variant as its
++//!                              variant (for testing them)
+ use std::{
+     ffi::c_void,
+     io::Write,
+@@ -76,7 +82,8 @@ pub(crate) fn cuda_elf_sm(elf: &[u8]) -> Option<u32> {
+     Some(u32_at(elf, 48)? & 0xff)
+ }
+ 
+-fn report(stderr: &[u8]) {
++/// One line for the translator's log (`ZLUDA_SASS_TRANSLATOR_LOG`, or standard error).
++pub(crate) fn report(stderr: &[u8]) {
+     let text = String::from_utf8_lossy(stderr);
+     let text = text.trim_end();
+     if text.is_empty() {
+@@ -98,20 +105,23 @@ pub(crate) fn translate(elf: &[u8]) -> Option<String> {
      run_translator(elf)
  }
  
@@ -319,7 +406,7 @@ index c669327..d368efd 100644
  pub(crate) fn rewrite_ptx(ptx: &str) -> Option<String> {
      run_translator(ptx.as_bytes())
  }
-@@ -122,6 +128,9 @@ fn run_translator(input: &[u8]) -> Option<String> {
+@@ -122,6 +132,9 @@ fn run_translator(input: &[u8]) -> Option<String> {
      let mut cmd = Command::new(python);
      cmd.arg(script)
          .arg("--stdin")
@@ -329,7 +416,7 @@ index c669327..d368efd 100644
          .stdin(Stdio::piped())
          .stdout(Stdio::piped())
          .stderr(Stdio::piped());
-@@ -196,6 +205,9 @@ mod tests {
+@@ -196,6 +209,9 @@ mod tests {
          assert!(needs_rewrite("\t@%p1 red.global.add.noftz.f16x2 [%rd1], %r2;"));
          assert!(!needs_rewrite("  ld.global.u32 %r1, [%rd1]; // red.x"));
          assert!(!needs_rewrite("  redux.sync.add.s32 %r1, %r2, -1;"));

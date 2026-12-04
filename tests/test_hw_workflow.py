@@ -36,6 +36,17 @@ def test_build_stamp_names_the_commit_and_every_patch():
     assert "bc/zluda_ptx_impl.bc" in stamp
 
 
+def test_the_shared_memory_patch_has_what_the_hardware_test_relies_on():
+    """The hardware test launches the translator's kernels as their variants by setting
+    ZLUDA_SHARED_MEMORY_LIMIT and counts one only if ZLUDA logged the launch; 1.1.9 shipped a draft
+    of the patch with neither, and every such check failed by construction."""
+    patch = (build_zluda_windows.PATCH_DIR / "0003-shared-memory-in-global-memory.patch").read_text()
+    for needed in ("ZLUDA_SHARED_MEMORY_LIMIT", '"status":"shared_in_global_launch"',
+                   '"status":"shared_in_global_unusable"', '"status":"shared_in_global_error"',
+                   "hipStreamIsCapturing", '.arg("--shared-in-global")'):
+        assert needed in patch, needed
+
+
 def test_a_given_folder_is_used_only_if_built_from_these_patches(tmp_path):
     good = _fake_zluda(tmp_path / "good", build_zluda_windows.build_stamp())
     folder, how = zluda_fetch.locate(tmp_path, zluda=str(good), allow_build=False, allow_download=False)
