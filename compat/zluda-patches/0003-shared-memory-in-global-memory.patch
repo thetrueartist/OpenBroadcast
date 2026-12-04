@@ -1,8 +1,8 @@
 diff --git a/zluda/src/impl/function.rs b/zluda/src/impl/function.rs
-index b4761e1..6fd689e 100644
+index b4761e1..a5a6810 100644
 --- a/zluda/src/impl/function.rs
 +++ b/zluda/src/impl/function.rs
-@@ -1,13 +1,240 @@
+@@ -1,13 +1,241 @@
 -use crate::r#impl::driver;
 +use crate::r#impl::{driver, sass_translator};
  use cuda_types::cuda::{CUerror, CUfunction, CUfunction_attribute, CUkernel};
@@ -14,6 +14,7 @@ index b4761e1..6fd689e 100644
 +use std::sync::{Mutex, MutexGuard};
  
  pub(crate) struct Function {
++    pub(crate) name: String,
      pub(crate) base: hipFunction_t,
      pub(crate) sm_version: u32,
      pub(crate) explicit_args_size_align: Option<Vec<FunctionArgInfo>>,
@@ -244,7 +245,7 @@ index b4761e1..6fd689e 100644
  }
  
  impl<'a, E: zluda_common::CudaErrorType> zluda_common::FromCuda<'a, CUfunction, E>
-@@ -66,6 +293,17 @@ pub(crate) fn get_attribute(
+@@ -66,6 +294,17 @@ pub(crate) fn get_attribute(
              *pi = 0;
              return Ok(());
          }
@@ -262,10 +263,76 @@ index b4761e1..6fd689e 100644
          _ => {}
      }
      unsafe { hipFuncGetAttribute(pi, mem::transmute(cu_attrib), func.base) }?;
-@@ -93,6 +331,15 @@ pub(crate) unsafe fn launch_kernel(
+@@ -80,6 +319,18 @@ const CU_LAUNCH_PARAM_BUFFER_SIZE: usize = 0x02;
+ const CU_LAUNCH_PARAM_END: usize = 0x00;
+ const HIP_LAUNCH_PARAM_END: usize = 0x03;
+ 
++/// Whether every launch is waited for and checked (`ZLUDA_CHECK_LAUNCHES=1`), for finding the
++/// kernel that faults, hangs or crashes: a launch is asynchronous, so without this a fault shows
++/// up at some later call. Each launch writes a `launching` line to the translator's log before it
++/// starts and, if the device reports an error once it has run, a `launch_fault` line; the error is
++/// returned from the launch. Launches into a stream that is being captured are not waited for.
++fn check_launches() -> bool {
++    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *CHECK.get_or_init(|| {
++        std::env::var("ZLUDA_CHECK_LAUNCHES").is_ok_and(|v| !v.is_empty() && v != "0")
++    })
++}
++
+ pub(crate) unsafe fn launch_kernel(
+     f: &Function,
+     grid_dim_x: ::core::ffi::c_uint,
+@@ -93,6 +344,62 @@ pub(crate) unsafe fn launch_kernel(
      kernel_params: *mut *mut ::core::ffi::c_void,
      extra: *mut *mut ::core::ffi::c_void,
  ) -> hipError_t {
++    if !check_launches() {
++        return launch_kernel_unchecked(
++            f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
++            shared_mem_bytes, stream, kernel_params, extra,
++        );
++    }
++    let what = format!(
++        r#""kernel":"{}","grid":[{grid_dim_x},{grid_dim_y},{grid_dim_z}],"block":[{block_dim_x},{block_dim_y},{block_dim_z}],"shared_bytes":{shared_mem_bytes},"in_global":{}"#,
++        f.name,
++        f.global_shared
++            .as_ref()
++            .is_some_and(|shared| shared.needed(shared_mem_bytes))
++    );
++    sass_translator::report(format!(r#"{{"status":"launching",{what}}}"#).as_bytes());
++    let result = launch_kernel_unchecked(
++        f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
++        shared_mem_bytes, stream, kernel_params, extra,
++    );
++    let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++    let capturing = !stream.0.is_null()
++        && hipStreamIsCapturing(stream, &mut status).is_ok()
++        && status == hipStreamCaptureStatus::hipStreamCaptureStatusActive;
++    let result = match result {
++        Ok(()) if !capturing => hipStreamSynchronize(stream),
++        other => other,
++    };
++    if let Err(error) = result {
++        sass_translator::report(
++            format!(r#"{{"status":"launch_fault",{what},"error":{}}}"#, error.0).as_bytes(),
++        );
++    }
++    result
++}
++
++unsafe fn launch_kernel_unchecked(
++    f: &Function,
++    grid_dim_x: ::core::ffi::c_uint,
++    grid_dim_y: ::core::ffi::c_uint,
++    grid_dim_z: ::core::ffi::c_uint,
++    block_dim_x: ::core::ffi::c_uint,
++    block_dim_y: ::core::ffi::c_uint,
++    block_dim_z: ::core::ffi::c_uint,
++    shared_mem_bytes: ::core::ffi::c_uint,
++    stream: hipStream_t,
++    kernel_params: *mut *mut ::core::ffi::c_void,
++    extra: *mut *mut ::core::ffi::c_void,
++) -> hipError_t {
 +    // more shared memory than a block has: the kernel's variant that keeps it in global memory
 +    let (base, shared_mem_bytes, _buffer) = match &f.global_shared {
 +        Some(shared) if shared.needed(shared_mem_bytes) => {
@@ -278,7 +345,7 @@ index b4761e1..6fd689e 100644
      if let Some(extra) = extra.cast::<[usize; 5]>().as_ref() {
          match extra {
              [CU_LAUNCH_PARAM_BUFFER_POINTER, pointer, CU_LAUNCH_PARAM_BUFFER_SIZE, size, CU_LAUNCH_PARAM_END] =>
-@@ -105,7 +352,7 @@ pub(crate) unsafe fn launch_kernel(
+@@ -105,7 +412,7 @@ pub(crate) unsafe fn launch_kernel(
                      HIP_LAUNCH_PARAM_END,
                  ];
                  hipModuleLaunchKernel(
@@ -287,7 +354,7 @@ index b4761e1..6fd689e 100644
                      grid_dim_x,
                      grid_dim_y,
                      grid_dim_z,
-@@ -122,7 +369,7 @@ pub(crate) unsafe fn launch_kernel(
+@@ -122,7 +429,7 @@ pub(crate) unsafe fn launch_kernel(
          }
      } else {
          hipModuleLaunchKernel(
@@ -296,7 +363,7 @@ index b4761e1..6fd689e 100644
              grid_dim_x,
              grid_dim_y,
              grid_dim_z,
-@@ -149,7 +396,20 @@ pub(crate) unsafe fn set_attribute(
+@@ -149,7 +456,20 @@ pub(crate) unsafe fn set_attribute(
          }
          _ => {}
      }
@@ -319,15 +386,16 @@ index b4761e1..6fd689e 100644
  
  pub(crate) unsafe fn set_cache_config(
 diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
-index 6c2ab3a..e508156 100644
+index 6c2ab3a..64cc0b0 100644
 --- a/zluda/src/impl/module.rs
 +++ b/zluda/src/impl/module.rs
-@@ -40,10 +40,12 @@ impl ModuleMutable {
+@@ -40,10 +40,13 @@ impl ModuleMutable {
              hash_map::Entry::Vacant(entry) => {
                  let mut func_handle = unsafe { std::mem::zeroed() };
                  unsafe { hipModuleGetFunction(&mut func_handle, module, entry.key().as_ptr()) }?;
 +                let global_shared = function::GlobalShared::find(module, entry.key());
                  let func = Box::new(Function {
++                    name: entry.key().to_string_lossy().into_owned(),
                      base: func_handle,
                      sm_version,
                      explicit_args_size_align,
@@ -335,7 +403,7 @@ index 6c2ab3a..e508156 100644
                  });
                  &*entry.insert(func)
              }
-@@ -205,7 +207,8 @@ fn get_best_ptx_and_compile(
+@@ -205,7 +208,8 @@ fn get_best_ptx_and_compile(
              _ => {}
          })
      };
@@ -346,10 +414,10 @@ index 6c2ab3a..e508156 100644
          if sass_translator::needs_rewrite(ptx) {
              if let Some(rewritten) = sass_translator::rewrite_ptx(ptx) {
 diff --git a/zluda/src/impl/sass_translator.rs b/zluda/src/impl/sass_translator.rs
-index c669327..8df4761 100644
+index c669327..62ba534 100644
 --- a/zluda/src/impl/sass_translator.rs
 +++ b/zluda/src/impl/sass_translator.rs
-@@ -9,11 +9,17 @@
+@@ -9,11 +9,20 @@
  //!
  //! PTX that uses `wmma` or `red`, which ZLUDA's parser does not accept, goes through the same
  //! script, which rewrites those statements into PTX ZLUDA compiles (`ptx_rewrite.py`).
@@ -364,10 +432,13 @@ index c669327..8df4761 100644
 +//!   ZLUDA_SHARED_MEMORY_LIMIT  bytes of shared memory a block is taken to have, in place of the
 +//!                              device's; 0 launches every kernel that has a variant as its
 +//!                              variant (for testing them)
++//!   ZLUDA_CHECK_LAUNCHES       1: every kernel launch is logged before it starts and waited for,
++//!                              and a device error is logged with the kernel's name
++//!                              (function::launch_kernel); slow, for finding a faulting kernel
  use std::{
      ffi::c_void,
      io::Write,
-@@ -76,7 +82,8 @@ pub(crate) fn cuda_elf_sm(elf: &[u8]) -> Option<u32> {
+@@ -76,7 +85,8 @@ pub(crate) fn cuda_elf_sm(elf: &[u8]) -> Option<u32> {
      Some(u32_at(elf, 48)? & 0xff)
  }
  
@@ -377,7 +448,7 @@ index c669327..8df4761 100644
      let text = String::from_utf8_lossy(stderr);
      let text = text.trim_end();
      if text.is_empty() {
-@@ -98,20 +105,23 @@ pub(crate) fn translate(elf: &[u8]) -> Option<String> {
+@@ -98,20 +108,23 @@ pub(crate) fn translate(elf: &[u8]) -> Option<String> {
      run_translator(elf)
  }
  
@@ -406,7 +477,7 @@ index c669327..8df4761 100644
  pub(crate) fn rewrite_ptx(ptx: &str) -> Option<String> {
      run_translator(ptx.as_bytes())
  }
-@@ -122,6 +132,9 @@ fn run_translator(input: &[u8]) -> Option<String> {
+@@ -122,6 +135,9 @@ fn run_translator(input: &[u8]) -> Option<String> {
      let mut cmd = Command::new(python);
      cmd.arg(script)
          .arg("--stdin")
@@ -416,7 +487,7 @@ index c669327..8df4761 100644
          .stdin(Stdio::piped())
          .stdout(Stdio::piped())
          .stderr(Stdio::piped());
-@@ -196,6 +209,9 @@ mod tests {
+@@ -196,6 +212,9 @@ mod tests {
          assert!(needs_rewrite("\t@%p1 red.global.add.noftz.f16x2 [%rd1], %r2;"));
          assert!(!needs_rewrite("  ld.global.u32 %r1, [%rd1]; // red.x"));
          assert!(!needs_rewrite("  redux.sync.add.s32 %r1, %r2, -1;"));

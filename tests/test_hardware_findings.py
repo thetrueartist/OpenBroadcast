@@ -234,10 +234,12 @@ def test_the_worker_is_launched_with_nvidias_log_and_optionally_zludas_trace(mon
     monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
     spec = runtime_env.launch_spec({})
     assert spec.command[1] == "--" and "ZLUDA_LOG_DIR" not in spec.env
+    assert "ZLUDA_CHECK_LAUNCHES" not in spec.env            # ordinary use is never slowed down
     assert spec.env["OPENBROADCAST_NVAFX_LOG"].endswith("nvafx.log")
     trace = tmp_path / "trace"
     spec = runtime_env.launch_spec({"zluda_trace": str(trace)})
     assert spec.command[1:3] == ["--zluda-trace", "--"] and spec.env["ZLUDA_LOG_DIR"] == str(trace)
+    assert spec.env["ZLUDA_CHECK_LAUNCHES"] == "1"
     assert trace.is_dir()
     monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")             # NVIDIA GPUs: no ZLUDA, still the log
     spec = runtime_env.launch_spec({"zluda_trace": str(trace)})

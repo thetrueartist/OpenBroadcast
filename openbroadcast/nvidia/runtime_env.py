@@ -160,5 +160,9 @@ def launch_spec(settings: dict) -> LaunchSpec:
         # calls"); its folder is summarised for the export, never shared as it is
         Path(trace).mkdir(parents=True, exist_ok=True)
         env["ZLUDA_LOG_DIR"] = str(trace)
+        # and every kernel launch is named in the translator's log before it starts, waited for,
+        # and its device error logged: a launch is asynchronous, so otherwise a fault, a hang or a
+        # crash cannot be put down to a kernel. Slower; for this diagnostic run only.
+        env["ZLUDA_CHECK_LAUNCHES"] = "1"
         return LaunchSpec([str(zluda), "--zluda-trace", "--", *cmd], env, str(root), via="zluda")
     return LaunchSpec([str(zluda), "--", *cmd], env, str(root), via="zluda")

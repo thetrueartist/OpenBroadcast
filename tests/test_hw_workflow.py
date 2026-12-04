@@ -43,7 +43,8 @@ def test_the_shared_memory_patch_has_what_the_hardware_test_relies_on():
     patch = (build_zluda_windows.PATCH_DIR / "0003-shared-memory-in-global-memory.patch").read_text()
     for needed in ("ZLUDA_SHARED_MEMORY_LIMIT", '"status":"shared_in_global_launch"',
                    '"status":"shared_in_global_unusable"', '"status":"shared_in_global_error"',
-                   "hipStreamIsCapturing", '.arg("--shared-in-global")'):
+                   "hipStreamIsCapturing", '.arg("--shared-in-global")', "ZLUDA_CHECK_LAUNCHES",
+                   '"status":"launching"', '"status":"launch_fault"'):
         assert needed in patch, needed
 
 

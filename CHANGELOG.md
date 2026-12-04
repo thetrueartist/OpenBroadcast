@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.11 (experimental)
+
+From 1.1.10 on the RX 9070 XT: NVIDIA's noise removal ran for the first time (SI-SDR 5.0 to 12.1 dB
+against the clean speech, pause floor −32.4 to −70.4 dBFS), room echo removal ran, and 97 of the
+translator's 103 kernel runs gave the expected results, including all nine with shared memory in
+global memory. Still failing: GreenScreen (`CUDA_ERROR_LAUNCH_FAILED` while preparing its first
+81,920-byte kernel, HIP error 719 from the copy that writes the variant's configuration, which
+points to a fault in a kernel launched before it), FaceBoxDetection (no answer in 900 s) and the
+combined noise and echo model (access violation in the worker).
+
+* ZLUDA patch 0003: with `ZLUDA_CHECK_LAUNCHES=1` every kernel launch writes a `launching` line to
+  the translator's log before it starts (kernel, grid, block, shared memory, whether its variant is
+  used) and is waited for; a device error is logged as `launch_fault` with the same details and
+  returned from that launch. Launches into a stream that is being captured are logged, not waited for.
+* The hardware test sets it when **Record every CUDA call** is ticked. Nothing changes otherwise.
+
 ## 1.1.10 (experimental)
 
 From 1.1.9 on the RX 9070 XT: shared-memory sizes of 71,680 to 81,920 bytes were accepted and

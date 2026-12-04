@@ -12,14 +12,13 @@ ones NVIDIA Broadcast uses) on AMD hardware, through one installable application
 technically and legally permissible. Open models are the alternative and the fallback; they are not
 counted as NVIDIA's.
 
-> **Status: experimental.** Hardware tests on an AMD GPU (RX 9070 XT) have run **NVIDIA's own room
-> echo removal model**, with a result consistent with dereverberation (about 17.5 dB less
-> reverberation in pauses than its input), and NVIDIA's green screen matte; 88 of the translator's 94
-> test kernels gave exactly the expected results. Neither model has yet been compared with its
-> output on an NVIDIA GPU. NVIDIA's noise removal, video denoising and face detection did not load
-> there: their kernels ask for more shared memory in a block (72 to 82 KiB) than an AMD GPU has
-> (64 KiB). 1.1.10 runs such kernels with that memory elsewhere; that has been checked without a GPU
-> only, and the in-app hardware test is how it gets validated.
+> **Status: experimental.** On an AMD GPU (RX 9070 XT), hardware tests have run **NVIDIA's own noise
+> removal and room echo removal models**: noise removal lowered the noise floor in pauses from −32 to
+> −70 dBFS, and room echo removal left about 17.5 dB less reverberation in pauses than its input.
+> Neither has yet been compared with the same model's output on an NVIDIA GPU. 97 of the translator's
+> 103 test-kernel runs gave exactly the expected results. NVIDIA's combined noise and echo model,
+> green screen and face detection do not run there yet; the in-app hardware test is how the rest
+> gets validated.
 
 > **Licensing.** NVIDIA licenses its runtimes to run on systems with NVIDIA GPUs only, and allows them
 > to be redistributed inside an application only within that scope; translating NVIDIA's GPU code for
@@ -78,14 +77,14 @@ flowchart LR
 
 | Broadcast feature | NVIDIA's original model | in the app | open model (alternative) | on AMD hardware |
 |---|---|---|---|---|
-| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | did not load (RX 9070 XT, 1.1.8): shared memory; 1.1.10 untested |
+| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | ran on RX 9070 XT (1.1.10): noise floor in pauses −32 to −70 dBFS |
 | Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | ran on RX 9070 XT, output consistent with dereverberation |
-| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashed at a kernel launch (RX 9070 XT, 1.1.8): shared memory; 1.1.10 untested |
-| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen's matte ran on RX 9070 XT; blur not yet tested |
-| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | GreenScreen's matte ran on RX 9070 XT; compositing not yet tested |
-| Video noise removal | VFX Denoising | yes | temporal + spatial filter | did not run (RX 9070 XT, 1.1.8): shared memory; 1.1.10 untested |
+| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashes at a kernel launch (RX 9070 XT, 1.1.10); cause not known yet |
+| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen fails at a kernel launch (RX 9070 XT, 1.1.10); cause not known yet |
+| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | GreenScreen fails at a kernel launch (RX 9070 XT, 1.1.10); cause not known yet |
+| Video noise removal | VFX Denoising | yes | temporal + spatial filter | not reached (RX 9070 XT, 1.1.10) |
 | Video super resolution | VFX SuperRes (x1.33-x4) | yes | Real-ESRGAN + Lanczos/CAS | not yet tested |
-| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | did not run (RX 9070 XT, 1.1.8): shared memory; 1.1.10 untested |
+| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | FaceBoxDetection did not answer (RX 9070 XT, 1.1.10); cause not known yet |
 | Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | not yet tested |
 | Studio voice | no public model | open model only | DeepFilterNet3 + DSP | - |
 | Virtual key light, vignette, frame generation | no public runtime | open model only | yes | - |
