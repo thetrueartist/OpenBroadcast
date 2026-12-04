@@ -1,17 +1,17 @@
 {
  "repository": "thetrueartist/nvidiatranslator (private)",
- "commit": "6f69be56679246b23d65a56d9ea8bac984b7d52f",
- "pinned": "2026-12-03",
+ "commit": "75175f87665867586b5f4fa5bd0d4e96fd4923f3",
+ "pinned": "2026-12-04",
  "artifact": {
   "name": "sasslift-Windows",
-  "ci_run": 47003736119,
-  "sha256": "76698e7fa0fb6a40eb3822e47df254753de4906366ee71a49e32a1d5546f4058",
-  "size": 23022362
+  "ci_run": 47240593847,
+  "sha256": "d71ffe2f57f043610b86365b11df3c05060e495e4845ede85845ee4fdc4bb39a",
+  "size": 23046913
  },
  "build": {
   "version": "0.1.0",
-  "source_digest": "3f9095b0e03ce105c4c4d1e863065e185e15fa2e9111d7fcf89835b92707379b",
-  "commit": "6f69be56679246b23d65a56d9ea8bac984b7d52f",
+  "source_digest": "22d4b5570943476e57bce06dd4375cf548c7922721c5d3ccd2bf33bb89534d1f",
+  "commit": "75175f87665867586b5f4fa5bd0d4e96fd4923f3",
   "dirty": false
  },
  "gates": {
@@ -29,6 +29,6 @@
    "lifted PTX size relative to NVIDIA's": "pass",
    "lifted PTX lines per SASS instruction": "pass"
   },
-  "reviewed": "corpus.zip regenerated for the atomics fix: every data.npz (inputs and expected outputs) byte-identical to the baseline corpus; lifted.ptx changed only in atomic_float_add, atomic_generic, atomic_int_ops and reductions (generic atom, 64-bit compare-and-swap address) and in every file's header comment (package name)"
+  "reviewed": "corpus.zip is byte-identical to the one in the previously pinned revision 6f69be5 (reviewed then: every data.npz identical to the baseline corpus; lifted.ptx changed only for the atomics fix and header comments); no expected output changed in this revision"
  }
 }

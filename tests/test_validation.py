@@ -68,6 +68,36 @@ def test_translator_stage_reads_the_corpus_results(tmp_path, setup):
     assert "94/94" in res["summary"]
 
 
+def test_under_zluda_the_translator_stage_also_runs_the_shared_memory_variants(tmp_path, setup, monkeypatch):
+    """Through ZLUDA the corpus's kernels that use shared memory run once more as the variants with
+    that memory in global memory; one that ran on ordinary shared memory instead is a failure."""
+    script = tmp_path / "fake_hw_validate.py"
+    script.write_text(r"""
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1]); out.mkdir(parents=True, exist_ok=True)
+asked = "--shared-in-global" in sys.argv
+kernels = [{"name": f"k{i}", "status": "ok"} for i in range(5)]
+if asked:
+    kernels += [{"name": "k0@gshared", "status": "ok", "shared_in_global": True, "variant_launched": True},
+                {"name": "k1@gshared", "status": "VARIANT_NOT_USED", "shared_in_global": True}]
+(out / "results.json").write_text(json.dumps({"simulated": False, "kernels": kernels}))
+""")
+    direct = runner.Run(tmp_path / "direct", setup, lambda m: None, launch=_spec,
+                        translator_cmd=[sys.executable, str(script)])._stage_translator()
+    assert direct["status"] == "pass" and direct["details"]["shared_in_global"] == {"run": 0, "as_expected": 0}
+    assert "global memory" not in direct["summary"]
+
+    def zluda():
+        spec = _spec()
+        return LaunchSpec(spec.command, spec.env, spec.cwd, via="zluda")
+    res = runner.Run(tmp_path / "zluda", setup, lambda m: None, launch=zluda,
+                     translator_cmd=[sys.executable, str(script)])._stage_translator()
+    assert res["status"] == "fail" and "with shared memory in global memory: 1/2" in res["summary"]
+    assert res["details"]["shared_in_global"] == {"run": 2, "as_expected": 1}
+    assert [k["name"] for k in res["details"]["failures"]] == ["k1@gshared"]
+
+
 def test_runs_resume_after_the_last_finished_stage(tmp_path, setup):
     r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=_spec)
     r.run(stages=("environment",))

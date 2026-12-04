@@ -1,4 +1,4 @@
-# NVIDIA runtime interfaces (patch 0004)
+# NVIDIA runtime interfaces (patch 0005)
 
 The part of `../0001-ptx-coverage-for-nvidia-maxine-and-tensorrt.patch` and
 `../0002-translate-sass-only-modules.patch` that only serves NVIDIA's runtimes: entries in the
@@ -7,11 +7,12 @@ back them.
 
 It is not applied by `compat/build_zluda_windows.py`, which applies `../0*.patch` (non-recursive),
 and those two patches already contain it. It is kept for the standalone translator's patch series
-(0001 PTX coverage, 0002 driver and library functions, 0003 load-time translation), which leaves
+(0001 PTX coverage, 0002 driver and library functions, 0003 load-time translation, 0004 shared
+memory in global memory), which leaves
 these changes out; with that series, apply this patch after it:
 
 ```bash
-python zluda/build_windows.py --extra compat/zluda-patches/runtime-interfaces/0004-nvidia-runtime-interfaces.patch
+python zluda/build_windows.py --extra compat/zluda-patches/runtime-interfaces/0005-nvidia-runtime-interfaces.patch
 ```
 
 See [docs/translator-extraction.md](../../../docs/translator-extraction.md).

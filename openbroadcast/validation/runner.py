@@ -219,7 +219,10 @@ class Run:
         spec = self._launch() if self._launch else runtime_env.launch_spec(self.settings)
         env = {**os.environ, **spec.env}
         if spec.via == "zluda":
-            cmd += ["--zluda", str(runtime_env.zluda_dir())]
+            # and each kernel that uses shared memory once more as the variant ZLUDA launches when
+            # a kernel asks for more shared memory than the GPU has: NVIDIA's larger models depend
+            # on those, and here the right answers are known
+            cmd += ["--zluda", str(runtime_env.zluda_dir()), "--shared-in-global"]
         cmd += ["--out", str(out)]
         with open(self.root / "translator.log", "w", encoding="utf-8", errors="replace") as f:
             rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env, timeout=6 * 3600,
@@ -240,9 +243,13 @@ class Run:
             status = "not_hardware"
         else:
             status = "pass" if good == len(kernels) else "fail"
+        variants = [k for k in kernels if k.get("shared_in_global")]
+        variants_ok = sum(1 for k in variants if k.get("status") in ("ok", "ok_within_tolerance"))
         return {"status": status, "summary": f"{good}/{len(kernels)} kernels as expected {counts}"
+                + (f"; with shared memory in global memory: {variants_ok}/{len(variants)}" if variants else "")
                 + (" (SIMULATED: not hardware evidence)" if simulated else ""),
                 "details": {"device": data.get("device"), "counts": counts, "simulated": simulated,
+                            "shared_in_global": {"run": len(variants), "as_expected": variants_ok},
                             "failures": [k for k in kernels if k.get("status") not in ("ok", "ok_within_tolerance")][:40]}}
 
     def _sampled(self, name: str, fn):

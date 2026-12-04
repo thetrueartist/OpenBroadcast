@@ -1,15 +1,45 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Two patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Three patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
 git -C ZLUDA checkout eb89ae3b23b2abaf8480e496fdd5d51f0651d330
 git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-and-tensorrt.patch
 git -C ZLUDA apply ../compat/zluda-patches/0002-translate-sass-only-modules.patch
+git -C ZLUDA apply ../compat/zluda-patches/0003-shared-memory-in-global-memory.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0003: kernels that ask for more shared memory than the GPU has
+
+A block's shared memory is at most 64 KiB on AMD's GPUs and about 100 KiB on NVIDIA's Ampere.
+TensorRT's convolution kernels are sized for the latter: on an RX 9070 XT, NVIDIA's denoiser, video
+denoiser and face detector each stopped at
+`cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, …)` with 71,680, 81,920 and
+73,728 bytes, which ZLUDA answered with `CUDA_ERROR_INVALID_VALUE`.
+
+With this patch the hook of 0002 asks the translator for more (`--shared-in-global`), and PTX that
+uses shared memory goes through it too. For every kernel `K` that uses shared memory the translator
+adds `K__gshared`, the same kernel with the block's shared memory in a slice of a buffer in global
+memory, and `K__gshared_cfg`, three u64 the driver fills in (the buffer's address and the bytes per
+block; the third is the kernel's static shared memory). The driver then
+
+* accepts a shared-memory size the device refuses when the kernel has such a variant;
+* launches the variant when the kernel's static plus the launch's dynamic shared memory exceed what
+  a block has, with a buffer of one slice per block; block b, counted x + nx·(y + ny·z), uses the
+  slice at address + b·stride;
+* leaves every launch that fits on real shared memory, and every module without variants, as before.
+
+The configuration is read when a launch runs, so before it changes, and before a launch on another
+stream than the last, what was already launched is waited for. The variant is slower than shared
+memory and takes blocks × stride bytes of device memory.
+
+The translator checks the variants bit for bit against NVIDIA's PTX in its interpreter (every
+kernel of its corpus that uses shared memory, plus tests for partial `cp.async` copies and every
+`ldmatrix` shape), and all 75 kernels that use shared memory in the PTX NVIDIA's Audio Effects
+loads get one that compiles for gfx1201. The driver side type-checks. Neither has run on a GPU.
 
 ## 0002: load-time translation of SASS-only modules, and of PTX ZLUDA cannot parse
 

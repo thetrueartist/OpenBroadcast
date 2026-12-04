@@ -12,12 +12,14 @@ ones NVIDIA Broadcast uses) on AMD hardware, through one installable application
 technically and legally permissible. Open models are the alternative and the fallback; they are not
 counted as NVIDIA's.
 
-> **Status: experimental.** The first hardware test on an AMD GPU (RX 9070 XT) ran **NVIDIA's own
-> room echo removal model** with a result consistent with dereverberation (about 17.5 dB less
-> reverberation in pauses than its input), and 83 of the translator's 94 test kernels gave exactly
-> the expected results. It has not yet been compared with the same model's output on an NVIDIA GPU.
-> NVIDIA's noise removal did not load there, and Video Effects and AR were not yet reached; the
-> in-app hardware test is how the rest gets validated.
+> **Status: experimental.** Hardware tests on an AMD GPU (RX 9070 XT) have run **NVIDIA's own room
+> echo removal model**, with a result consistent with dereverberation (about 17.5 dB less
+> reverberation in pauses than its input), and NVIDIA's green screen matte; 88 of the translator's 94
+> test kernels gave exactly the expected results. Neither model has yet been compared with its
+> output on an NVIDIA GPU. NVIDIA's noise removal, video denoising and face detection did not load
+> there: their kernels ask for more shared memory in a block (72 to 82 KiB) than an AMD GPU has
+> (64 KiB). 1.1.9 runs such kernels with that memory elsewhere; that has been checked without a GPU
+> only, and the in-app hardware test is how it gets validated.
 
 > **Licensing.** NVIDIA licenses its runtimes to run on systems with NVIDIA GPUs only, and allows them
 > to be redistributed inside an application only within that scope; translating NVIDIA's GPU code for
@@ -76,14 +78,14 @@ flowchart LR
 
 | Broadcast feature | NVIDIA's original model | in the app | open model (alternative) | on AMD hardware |
 |---|---|---|---|---|
-| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | did not load (RX 9070 XT) |
+| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | did not load (RX 9070 XT, 1.1.8): shared memory; 1.1.9 untested |
 | Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | ran on RX 9070 XT, output consistent with dereverberation |
-| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashed while loading (RX 9070 XT) |
-| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | not yet tested |
-| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | not yet tested |
-| Video noise removal | VFX Denoising | yes | temporal + spatial filter | not yet tested |
+| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashed at a kernel launch (RX 9070 XT, 1.1.8): shared memory; 1.1.9 untested |
+| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen's matte ran on RX 9070 XT; blur not yet tested |
+| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | GreenScreen's matte ran on RX 9070 XT; compositing not yet tested |
+| Video noise removal | VFX Denoising | yes | temporal + spatial filter | did not run (RX 9070 XT, 1.1.8): shared memory; 1.1.9 untested |
 | Video super resolution | VFX SuperRes (x1.33-x4) | yes | Real-ESRGAN + Lanczos/CAS | not yet tested |
-| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | not yet tested |
+| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | did not run (RX 9070 XT, 1.1.8): shared memory; 1.1.9 untested |
 | Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | not yet tested |
 | Studio voice | no public model | open model only | DeepFilterNet3 + DSP | - |
 | Virtual key light, vignette, frame generation | no public runtime | open model only | yes | - |
@@ -245,8 +247,9 @@ considerations: [docs/compat-research.md](docs/compat-research.md).
 
 * **ZLUDA patches** (`compat/zluda-patches`, against ZLUDA `eb89ae3`): PTX forms ZLUDA did not parse
   (`mma` shapes, `ldmatrix` variants, `tld4`, `%clock64`, …), the CUDA driver and cuBLASLt
-  functions NVIDIA's runtimes call, private driver tables and NVAPI queries they make, and the
-  load-time hook that sends modules without PTX through the translator. CI builds ZLUDA with them on
+  functions NVIDIA's runtimes call, private driver tables and NVAPI queries they make, the
+  load-time hook that sends modules without PTX through the translator, and launching kernels that
+  ask for more shared memory than an AMD GPU has with that memory in global memory. CI builds ZLUDA with them on
   Windows (`.github/workflows/zluda-windows.yml`).
 * **SASS translator** (NvidiaTranslator, pinned): 60 kernels written for this project give bit-identical
   results to NVIDIA's own PTX for the same source when both run in the project's PTX interpreter

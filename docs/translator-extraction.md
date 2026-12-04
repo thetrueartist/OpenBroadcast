@@ -19,7 +19,7 @@ application-specific ZLUDA patches stay in `compat/zluda-patches/`.
 | `tests/test_sasslift.py`, `tests/test_ptx_rewrite.py` | `compat/maxine_harness/` and the per-effect harnesses and matrices |
 | `compat/zluda-patches/` → `zluda/patches/` (split, see below) | `compat/inspect_install.py`, `kernel_index.py`, `trtpkg_probe.py` |
 | `compat/build_zluda_windows.py` → `zluda/build_windows.py` | `docs/compat-research.md`, `docs/nvidia-runtime-parity.md`, `docs/FEATURE_PARITY.md` |
-| `docs/sasslift-*.md` → `docs/` | ZLUDA patch 0004 (below) |
+| `docs/sasslift-*.md` → `docs/` | the NVIDIA runtime interfaces patch (below) |
 
 ## ZLUDA patches
 
@@ -32,7 +32,9 @@ This repository's two patches against ZLUDA `eb89ae3` were split into four:
 | 0003 load-time SASS translation | standalone project |
 | 0004 NVIDIA runtime interfaces (`dark_api`, NVAPI) | here: `compat/zluda-patches/runtime-interfaces/` |
 
-0001–0004 applied in order reproduce the current patches (except 22 comment lines).
+0001–0004 applied in order reproduced the patches as they were then (except 22 comment lines).
+Since then the standalone series has a 0004 of its own (shared memory in global memory, this
+repository's 0003), and the runtime interfaces patch is numbered 0005.
 
 ## Switching over
 
@@ -40,5 +42,5 @@ This repository's two patches against ZLUDA `eb89ae3` were split into four:
 2. Prefer an installed `sasslift` when its version satisfies a pin, falling back to
    `compat/sasslift/`; point ZLUDA's hook at `sasslift zluda-hook-path`.
 3. Depend on a tagged release (needs read access while the repository is private, or a wheel), and
-   build ZLUDA with the standalone series plus 0004 (`--extra`).
+   build ZLUDA with the standalone series plus the runtime interfaces patch (`--extra`).
 4. Remove `compat/sasslift/` and the duplicated tests.

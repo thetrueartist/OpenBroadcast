@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.1.9 (experimental)
+
+From 1.1.8 on the RX 9070 XT: 88 of the translator's 94 kernels gave the expected results, and
+NVIDIA's room echo removal and green screen ran. Noise removal, video denoising and face detection
+did not load, and the recording of CUDA calls shows why:
+`cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)` with 71,680, 81,920 and 73,728
+bytes returned `CUDA_ERROR_INVALID_VALUE`. TensorRT's convolution kernels are sized for the 100 KiB
+of shared memory a block has on NVIDIA's Ampere; a block has 64 KiB on AMD's GPUs. The combined noise
+and echo model launched such a kernel anyway and crashed.
+
+* The translator (pinned build advanced) gives every kernel that uses shared memory a second form,
+  `<kernel>__gshared`, with the block's shared memory in a slice of a buffer in global memory. For
+  NVIDIA's own PTX, which is what these kernels arrive as, shared addresses stay offsets, `cp.async`
+  becomes an ordinary copy and `ldmatrix` is spelt out. Its interpreter checks the second form
+  against NVIDIA's PTX bit for bit on every kernel of its corpus that uses shared memory.
+* ZLUDA patch 0003 (`compat/zluda-patches`): the load-time hook asks for those forms; a
+  shared-memory size above the device's is accepted for kernels that have one; a launch whose shared
+  memory does not fit uses it, with one slice per block. Launches that fit, and NVIDIA GPUs, are not
+  affected.
+* The hardware test runs each of the translator's kernels that use shared memory once more in the
+  second form (`name@gshared`), and counts one as right only if ZLUDA's log shows that form was
+  launched. The export's translator log shows which of NVIDIA's kernels were launched that way
+  (`shared_in_global_launch`), or why one could not be (`shared_in_global_unusable`).
+* All 75 kernels that use shared memory in the PTX NVIDIA's Audio Effects loads get the second form,
+  and every one compiles for gfx1201. None of this has run on a GPU: the next hardware run is the
+  test.
+
 ## 1.1.8 (experimental)
 
 From 1.1.7 on the RX 9070 XT: the crash while loading NVIDIA's combined noise and echo model is a
