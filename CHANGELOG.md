@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.16 (experimental)
+
+GreenScreen's device error on the RX 9070 XT was reported at the second launch of an int8
+max-pooling kernel. That kernel, compiled by ZLUDA and run on a CPU from ZLUDA's own LLVM IR with
+the arguments logged on the GPU, stays inside its buffers for all 147,456 threads, and every buffer
+it was given lies inside an allocation. The int8 convolution kernels launched before it do not:
+
+* ZLUDA reads the fourth operand of `cp.async` (src-size, or ignore-src) only when it is a number.
+  NVIDIA's convolution kernels pass a register, 0 for taps outside the image, together with a source
+  address outside the tensor. ZLUDA dropped the operand and read the whole block from that address.
+* The translator (pinned build advanced) rewrites such a `cp.async` into an ordinary copy that reads
+  nothing when src-size is 0 or ignore-src holds, and otherwise reads the block and zeroes its tail,
+  as ptxas's own encoding does. 171 statements in the PTX of NVIDIA's runtimes are affected; all
+  rewritten modules compile for gfx1201. Not yet run on a GPU.
+* FaceBoxDetection's kernels use the same statements.
+
 ## 1.1.15 (experimental)
 
 1.1.14 regressed on the RX 9070 XT: no NVIDIA model loaded (0 of 5 checks; 1.1.13 had 2). Kernel

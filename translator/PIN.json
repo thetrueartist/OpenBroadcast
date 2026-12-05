@@ -1,17 +1,17 @@
 {
  "repository": "thetrueartist/nvidiatranslator (private)",
- "commit": "75175f87665867586b5f4fa5bd0d4e96fd4923f3",
- "pinned": "2026-12-04",
+ "commit": "80e5da1758359482b60c1c83bb81faff85cbc604",
+ "pinned": "2026-12-05",
  "artifact": {
   "name": "sasslift-Windows",
-  "ci_run": 47240593847,
-  "sha256": "d71ffe2f57f043610b86365b11df3c05060e495e4845ede85845ee4fdc4bb39a",
-  "size": 23046913
+  "ci_run": 47536118574,
+  "sha256": "75d0d71aee96642526cddf8d77372d9b6b5132a8c052d5f81f8500e74b296baa",
+  "size": 23050962
  },
  "build": {
   "version": "0.1.0",
-  "source_digest": "22d4b5570943476e57bce06dd4375cf548c7922721c5d3ccd2bf33bb89534d1f",
-  "commit": "75175f87665867586b5f4fa5bd0d4e96fd4923f3",
+  "source_digest": "3e07590b732eb83c4fd49355282d4f8a3a172a576fdb6f3299d59d07fa6b910c",
+  "commit": "80e5da1758359482b60c1c83bb81faff85cbc604",
   "dirty": false
  },
  "gates": {
@@ -25,10 +25,10 @@
    "AMD offline compilation": "pass",
    "coverage": "pass",
    "corpus and expected outputs": "review",
-   "lift time per SASS instruction": "pass",
+   "lift time per SASS instruction": "review",
    "lifted PTX size relative to NVIDIA's": "pass",
    "lifted PTX lines per SASS instruction": "pass"
   },
-  "reviewed": "corpus.zip is byte-identical to the one in the previously pinned revision 6f69be5 (reviewed then: every data.npz identical to the baseline corpus; lifted.ptx changed only for the atomics fix and header comments); no expected output changed in this revision"
+  "reviewed": "corpus.zip is byte-identical to the one in pinned revisions 6f69be5 and 75175f8 (no expected output changed). Lift time per SASS instruction read 17.9 against a baseline of 13.9 on a shared container; it read 16.1 and 17.1 for the two previous pins, and this revision changes no lifter code (ptx_rewrite, ptx_gshared and the interpreter's guard parsing only)"
  }
 }
