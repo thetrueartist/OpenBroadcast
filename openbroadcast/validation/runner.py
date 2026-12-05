@@ -378,7 +378,7 @@ class Run:
             if vfx:
                 runner = EffectRunner(realtime=True)
                 runner.hub.nvidia_requested = runner.hub.strict = True
-                runner.hub.maxine = VideoProxy(c, str(vfx))
+                proxy = runner.hub.maxine = VideoProxy(c, str(vfx))
                 runner.update({"video_noise_removal": {"strength": 0.8}, "background_blur": {"strength": 0.8}})
                 frame = _test_frame()
                 ms = []
@@ -387,7 +387,10 @@ class Run:
                     runner.process(frame.copy())
                     ms.append((time.perf_counter() - t) * 1000)
                 info = runner.engine_info()
-                runner.hub.maxine.close()
+                try:        # the hub lets go of its engine when NVIDIA's runtime fails: close ours
+                    proxy.close()
+                except Exception:  # noqa: BLE001
+                    pass
                 out["video_denoise_and_blur"] = {
                     "status": "pass" if all(v["engine"] == engines.NVIDIA for v in info.values()) and not fake
                     else ("not_hardware" if fake else "fail"),

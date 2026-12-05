@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.15 (experimental)
+
+1.1.14 regressed on the RX 9070 XT: no NVIDIA model loaded (0 of 5 checks; 1.1.13 had 2). Kernel
+launches during the models' load returned `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`.
+
+* ZLUDA patch 0004 waited on the host for every event passed to `cuStreamWaitEvent` unless the
+  waiting stream was being captured. TensorRT also makes ordinary streams wait for events it
+  recorded on a stream that is being captured; waiting for one of those invalidates the capture, and
+  after the capture it completes only when the graph runs. The patch now remembers which events were
+  last recorded during a capture and leaves those to HIP.
+* The hardware test's combined stage closed a video engine the pipeline had already let go of
+  (`'NoneType' object has no attribute 'close'`).
+
 ## 1.1.14 (experimental)
 
 From 1.1.13 on the RX 9070 XT. The crash report added there answered the question about the combined

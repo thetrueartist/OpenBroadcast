@@ -52,6 +52,8 @@ def test_cross_stream_waits_are_done_on_the_host_except_in_a_capture():
     patch = (build_zluda_windows.PATCH_DIR / "0004-cross-stream-event-waits.patch").read_text()
     assert "hipEventSynchronize(event)" in patch and "hipStreamIsCapturing" in patch
     assert "hipStreamWaitEvent(stream, event, flags)" in patch          # still there for captures
+    # 1.1.14 waited on the host for events recorded during a capture too: every audio model failed
+    assert "recorded_in_capture(event)" in patch and "note_record(event, stream);" in patch
 
 
 def test_a_given_folder_is_used_only_if_built_from_these_patches(tmp_path):

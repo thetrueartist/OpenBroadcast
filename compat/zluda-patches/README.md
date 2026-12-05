@@ -23,8 +23,11 @@ at the top of the stack, on a thread with a 128 MiB stack.
 
 With this patch `cuStreamWaitEvent` waits for the event on the host (`hipEventSynchronize`) and
 records nothing. That is stronger than what was asked for: what the stream launches next cannot
-start before the event. A stream being captured into a graph keeps HIP's dependency, since nothing
-runs during a capture and waiting there is an error. Not yet run on a GPU.
+start before the event. Where a graph is involved HIP keeps the dependency: for a stream that is
+being captured, and for an event that was last recorded on a stream being captured, which completes
+only when the graph runs. (The first version waited for those too: on the RX 9070 XT that
+invalidated TensorRT's captures, `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`, and every audio model
+failed to load.)
 
 ## 0003: kernels that ask for more shared memory than the GPU has
 

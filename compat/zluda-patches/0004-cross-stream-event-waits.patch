@@ -1,8 +1,72 @@
+diff --git a/zluda/src/impl/event.rs b/zluda/src/impl/event.rs
+index 0392e73..d580be0 100644
+--- a/zluda/src/impl/event.rs
++++ b/zluda/src/impl/event.rs
+@@ -27,10 +27,51 @@ pub(crate) unsafe fn query(event: hipEvent_t) -> hipError_t {
+ }
+ 
+ pub(crate) unsafe fn destroy_v2(event: hipEvent_t) -> hipError_t {
++    forget(event);
+     hipEventDestroy(event)
+ }
+ 
++/// Events whose last record was on a stream that was being captured into a graph. Such an event
++/// completes when the graph runs, which may be never: it must not be waited for on the host, and
++/// waiting for it while the capture is open invalidates the capture.
++static CAPTURED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
++    std::sync::Mutex::new(None);
++
++unsafe fn note_record(event: hipEvent_t, stream: hipStream_t) {
++    let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++    let capturing = !stream.0.is_null()
++        && hipStreamIsCapturing(stream, &mut status).is_ok()
++        && status != hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++    if let Ok(mut captured) = CAPTURED.lock() {
++        let captured = captured.get_or_insert_with(Default::default);
++        if capturing {
++            captured.insert(event as usize);
++        } else {
++            captured.remove(&(event as usize));
++        }
++    }
++}
++
++fn forget(event: hipEvent_t) {
++    if let Ok(mut captured) = CAPTURED.lock() {
++        if let Some(captured) = captured.as_mut() {
++            captured.remove(&(event as usize));
++        }
++    }
++}
++
++/// Whether the event was last recorded on a stream that was being captured (or that cannot be told).
++pub(crate) fn recorded_in_capture(event: hipEvent_t) -> bool {
++    match CAPTURED.lock() {
++        Ok(captured) => captured
++            .as_ref()
++            .is_some_and(|captured| captured.contains(&(event as usize))),
++        Err(_) => true,
++    }
++}
++
+ pub(crate) unsafe fn record(event: hipEvent_t, stream: hipStream_t) -> hipError_t {
++    note_record(event, stream);
+     hipEventRecord(event, stream)
+ }
+ 
+@@ -47,6 +88,7 @@ pub(crate) unsafe fn record_with_flags(
+         return hipError_t::ErrorInvalidValue;
+     }
+ 
++    note_record(event, stream);
+     hipEventRecord(event, stream)
+ }
+ 
 diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
-index e1affd6..f242c6a 100644
+index e1affd6..746a2bc 100644
 --- a/zluda/src/impl/stream.rs
 +++ b/zluda/src/impl/stream.rs
-@@ -89,7 +89,22 @@ pub(crate) fn wait_event(
+@@ -89,7 +89,28 @@ pub(crate) fn wait_event(
      event: hipEvent_t,
      flags: ::core::ffi::c_uint,
  ) -> hipError_t {
@@ -11,14 +75,20 @@ index e1affd6..f242c6a 100644
 +    // those dependencies recursively. A program that keeps making streams wait for each other's
 +    // events (TensorRT running a network on several streams) ended in unbounded recursion inside
 +    // amdhip64 on Windows, a stack overflow, on its second pass. Waiting for the event here, on the
-+    // host, is stronger than what was asked for and leaves HIP nothing to follow. A stream that is
-+    // being captured into a graph keeps the dependency: nothing runs yet, and waiting is an error.
++    // host, is stronger than what was asked for and leaves HIP nothing to follow. Where a graph is
++    // involved the dependency stays with HIP: a stream that is being captured runs nothing yet, and
++    // an event recorded during a capture completes only when the graph runs; waiting for one on the
++    // host invalidated the capture (CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) or never returned.
 +    unsafe {
 +        let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
 +        let capturing = !stream.0.is_null()
 +            && hipStreamIsCapturing(stream, &mut status).is_ok()
-+            && status == hipStreamCaptureStatus::hipStreamCaptureStatusActive;
-+        if !capturing && flags == 0 && hipEventSynchronize(event).is_ok() {
++            && status != hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++        if !capturing
++            && flags == 0
++            && !super::event::recorded_in_capture(event)
++            && hipEventSynchronize(event).is_ok()
++        {
 +            return Ok(());
 +        }
 +        hipStreamWaitEvent(stream, event, flags)
