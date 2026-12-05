@@ -35,7 +35,7 @@ This repository's two patches against ZLUDA `eb89ae3` were split into four:
 0001–0004 applied in order reproduced the patches as they were then (except 22 comment lines).
 Since then the standalone series has a 0004 of its own (shared memory in global memory, this
 repository's 0003), and a 0005 (cross-stream event waits, this repository's 0004); the runtime interfaces patch is
-numbered 0006.
+numbered 0008 (the standalone series has since grown to 0007).
 
 ## Switching over
 

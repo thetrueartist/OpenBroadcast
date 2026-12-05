@@ -1,0 +1,252 @@
+diff --git a/zluda/src/impl/library.rs b/zluda/src/impl/library.rs
+index 98be33e..a063404 100644
+--- a/zluda/src/impl/library.rs
++++ b/zluda/src/impl/library.rs
+@@ -21,8 +21,8 @@ impl Library {
+         let module_lock = self.modules.get(device).ok_or(CUerror::INVALID_DEVICE)?;
+         *module_lock.get_or_init(|| match self.data {
+             LibraryData::Lazy(lib) => {
+-                let (module, sm_version, meta32) = module::load_hip_module(lib)?;
+-                Ok(Module::new(module, sm_version, meta32).wrap())
++                let (module, sm_version, meta32, lazy) = module::load_hip_module(lib)?;
++                Ok(Module::new(module, sm_version, meta32, lazy).wrap())
+             }
+             LibraryData::Eager(()) => Err(CUerror::NOT_SUPPORTED),
+         })
+diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
+index 64cc0b0..ad1bb1e 100644
+--- a/zluda/src/impl/module.rs
++++ b/zluda/src/impl/module.rs
+@@ -19,14 +19,26 @@ pub(crate) struct Module {
+     pub(crate) base: hipModule_t,
+     pub(crate) sm_version: u32,
+     pub(crate) bit32: Option<Metadata32Bit>,
++    /// The machine code of a module that is translated kernel by kernel (see `LAZY_SASS_BYTES`).
++    lazy: Option<Vec<u8>>,
+     mutable: Mutex<ModuleMutable>,
+ }
+ 
+ struct ModuleMutable {
+     functions: FxHashMap<CString, Box<Function>>,
+     surfrefs: FxHashMap<CString, Box<surf::SurfRefData>>,
++    /// One module for each kernel of a lazily translated module that has been looked up.
++    lazy_modules: Vec<hipModule_t>,
+ }
+ 
++/// A module of machine code at least this large is not translated when it is loaded. TensorRT
++/// loads its library of several hundred kernels (40 MB) as one module and uses a handful: whole,
++/// it is over a hundred megabytes of PTX, and compiling that took longer than programs wait.
++/// Instead each kernel is translated and compiled when it is first looked up.
++const LAZY_SASS_BYTES: usize = 1 << 20;
++const LAZY_BASE_MODULE: &str =
++    ".version 6.5\n.target sm_86\n.address_size 64\n\n.visible .entry __zluda_lazy_module()\n{\n\tret;\n}\n";
++
+ impl ModuleMutable {
+     pub(crate) fn get_function(
+         &mut self,
+@@ -34,12 +46,32 @@ impl ModuleMutable {
+         sm_version: u32,
+         name: CString,
+         explicit_args_size_align: Option<Vec<FunctionArgInfo>>,
++        lazy: Option<&[u8]>,
+     ) -> Result<&Function, CUerror> {
+-        Ok(match self.functions.entry(name) {
++        let ModuleMutable {
++            functions,
++            lazy_modules,
++            ..
++        } = self;
++        Ok(match functions.entry(name) {
+             hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
+             hash_map::Entry::Vacant(entry) => {
+                 let mut func_handle = unsafe { std::mem::zeroed() };
+-                unsafe { hipModuleGetFunction(&mut func_handle, module, entry.key().as_ptr()) }?;
++                let mut module = module;
++                let found =
++                    unsafe { hipModuleGetFunction(&mut func_handle, module, entry.key().as_ptr()) };
++                if let Err(error) = found {
++                    // a module translated kernel by kernel: this kernel's turn
++                    let ptx = lazy
++                        .zip(entry.key().to_str().ok())
++                        .and_then(|(image, kernel)| sass_translator::translate_only(image, kernel))
++                        .ok_or(error)?;
++                    module = compile_translated(driver::global_state()?, &ptx)?;
++                    lazy_modules.push(module);
++                    unsafe {
++                        hipModuleGetFunction(&mut func_handle, module, entry.key().as_ptr())
++                    }?;
++                }
+                 let global_shared = function::GlobalShared::find(module, entry.key());
+                 let func = Box::new(Function {
+                     name: entry.key().to_string_lossy().into_owned(),
+@@ -61,6 +93,11 @@ impl ZludaObject for Module {
+     type CudaHandle = CUmodule;
+ 
+     fn drop_checked(&mut self) -> CUresult {
++        if let Ok(mutable) = self.mutable.get_mut() {
++            for module in mutable.lazy_modules.drain(..) {
++                unsafe { hipModuleUnload(module) }.ok();
++            }
++        }
+         unsafe { hipModuleUnload(self.base) }?;
+         Ok(())
+     }
+@@ -142,13 +179,20 @@ pub(crate) struct Global32Bit {
+ }
+ 
+ impl Module {
+-    pub(crate) fn new(base: hipModule_t, sm_version: u32, bit32: Option<Metadata32Bit>) -> Self {
++    pub(crate) fn new(
++        base: hipModule_t,
++        sm_version: u32,
++        bit32: Option<Metadata32Bit>,
++        lazy: Option<Vec<u8>>,
++    ) -> Self {
+         Self {
+             base,
+             sm_version,
++            lazy,
+             mutable: Mutex::new(ModuleMutable {
+                 functions: FxHashMap::default(),
+                 surfrefs: FxHashMap::default(),
++                lazy_modules: Vec::new(),
+             }),
+             bit32,
+         }
+@@ -162,15 +206,44 @@ impl Module {
+                 .map(Vec::clone)
+         });
+         mutable
+-            .get_function(self.base, self.sm_version, name.to_owned(), explicit_args)
++            .get_function(
++                self.base,
++                self.sm_version,
++                name.to_owned(),
++                explicit_args,
++                self.lazy.as_deref(),
++            )
+             .map(|f| unsafe { (f as *const Function).as_ref().unwrap() })
+     }
+ }
+ 
++/// A module for PTX the translator returned for one kernel.
++fn compile_translated(global_state: &GlobalState, text: &str) -> Result<hipModule_t, CUerror> {
++    let module = ptx_parser::parse_module_unchecked(text);
++    let hip_properties = get_hip_properties()?;
++    let gcn_arch = get_gcn_arch(&hip_properties)?;
++    let attributes = ExtraCacheAttributes {
++        clock_rate: hip_properties.clockRate as u32,
++        is_debug: cfg!(debug_assertions),
++    };
++    let mut cache_with_key = global_state.cache_path.as_ref().and_then(|p| {
++        let cache = zluda_cache::ModuleCache::open(p)?;
++        let key = get_cache_key(gcn_arch, text, &attributes)?;
++        Some((cache, key))
++    });
++    let cached_binary = load_cached_binary(&mut cache_with_key);
++    let (elf_module, _, _) = cached_binary
++        .ok_or(CUerror::UNKNOWN)
++        .or_else(|_| compile_and_cache(gcn_arch, attributes, module, &mut cache_with_key))?;
++    let mut hip_module = unsafe { mem::zeroed() };
++    unsafe { hipModuleLoadData(&mut hip_module, elf_module.as_ptr().cast()) }?;
++    Ok(hip_module)
++}
++
+ fn get_best_ptx_and_compile(
+     global_state: &GlobalState,
+     image: CodeLibraryRef<'_>,
+-) -> Result<(hipModule_t, u32, Option<Metadata32Bit>), CUerror> {
++) -> Result<(hipModule_t, u32, Option<Metadata32Bit>, Option<Vec<u8>>), CUerror> {
+     let mut ptx_modules = Vec::new();
+     // sm_86 machine code, kept in case the module turns out to carry no PTX at all
+     let mut sass_images: Vec<Cow<'_, [u8]>> = Vec::new();
+@@ -218,8 +291,19 @@ fn get_best_ptx_and_compile(
+         }
+     }
+     // No PTX anywhere in the image: translate the SASS instead, if a translator is configured.
++    let mut lazy = None;
+     if ptx_modules.is_empty() {
+-        if let Some(ptx) = sass_images.iter().find_map(|elf| sass_translator::translate(elf)) {
++        if let Some(elf) = sass_images
++            .iter()
++            .find(|elf| elf.len() >= LAZY_SASS_BYTES)
++            .filter(|_| std::env::var_os("ZLUDA_SASS_TRANSLATOR").is_some())
++        {
++            // too large to translate whole: kernel by kernel, as each is looked up
++            lazy = Some(elf.to_vec());
++            ptx_modules.push(Cow::Borrowed(LAZY_BASE_MODULE));
++        } else if let Some(ptx) =
++            sass_images.iter().find_map(|elf| sass_translator::translate(elf))
++        {
+             ptx_modules.push(Cow::Owned(ptx));
+         }
+     }
+@@ -296,7 +380,7 @@ fn get_best_ptx_and_compile(
+         .or_else(|_| compile_and_cache(gcn_arch, attributes, module, &mut cache_with_key))?;
+     let mut hip_module = unsafe { mem::zeroed() };
+     unsafe { hipModuleLoadData(&mut hip_module, elf_module.as_ptr().cast()) }?;
+-    Ok((hip_module, sm_version, zluda32))
++    Ok((hip_module, sm_version, zluda32, lazy))
+ }
+ 
+ fn cow_bytes_to_str<'a>(data: Cow<'a, [u8]>) -> Option<Cow<'a, str>> {
+@@ -308,7 +392,7 @@ fn cow_bytes_to_str<'a>(data: Cow<'a, [u8]>) -> Option<Cow<'a, str>> {
+ 
+ pub(crate) fn load_hip_module(
+     library: CodeLibraryRef,
+-) -> Result<(hipModule_t, u32, Option<Metadata32Bit>), CUerror> {
++) -> Result<(hipModule_t, u32, Option<Metadata32Bit>, Option<Vec<u8>>), CUerror> {
+     let global_state = driver::global_state()?;
+     get_best_ptx_and_compile(global_state, library)
+ }
+@@ -408,16 +492,16 @@ pub(crate) fn load(module: &mut CUmodule, fname: &CStr) -> CUresult {
+     image.push(0);
+     let library = unsafe { CodeLibraryRef::try_load(image.as_ptr() as *const std::ffi::c_void) }
+         .map_err(|_| CUerror::NO_BINARY_FOR_GPU)?;
+-    let (hip_module, sm_version, meta32) = load_hip_module(library)?;
+-    *module = Module::new(hip_module, sm_version, meta32).wrap();
++    let (hip_module, sm_version, meta32, lazy) = load_hip_module(library)?;
++    *module = Module::new(hip_module, sm_version, meta32, lazy).wrap();
+     Ok(())
+ }
+ 
+ pub(crate) fn load_data(module: &mut CUmodule, image: &std::ffi::c_void) -> CUresult {
+     let library =
+         unsafe { CodeLibraryRef::try_load(image) }.map_err(|_| CUerror::NO_BINARY_FOR_GPU)?;
+-    let (hip_module, sm_version, meta32) = load_hip_module(library)?;
+-    *module = Module::new(hip_module, sm_version, meta32).wrap();
++    let (hip_module, sm_version, meta32, lazy) = load_hip_module(library)?;
++    *module = Module::new(hip_module, sm_version, meta32, lazy).wrap();
+     Ok(())
+ }
+ 
+diff --git a/zluda/src/impl/sass_translator.rs b/zluda/src/impl/sass_translator.rs
+index e897def..10c3271 100644
+--- a/zluda/src/impl/sass_translator.rs
++++ b/zluda/src/impl/sass_translator.rs
+@@ -131,7 +131,17 @@ pub(crate) fn rewrite_ptx(ptx: &str) -> Option<String> {
+     run_translator(ptx.as_bytes())
+ }
+ 
++/// PTX for one kernel of an sm_86 cubin (and the functions it calls): what a module that is too
++/// large to translate whole is translated by, kernel by kernel, as each is looked up.
++pub(crate) fn translate_only(elf: &[u8], kernel: &str) -> Option<String> {
++    run_translator_with(elf, &["--only", kernel])
++}
++
+ fn run_translator(input: &[u8]) -> Option<String> {
++    run_translator_with(input, &[])
++}
++
++fn run_translator_with(input: &[u8], extra: &[&str]) -> Option<String> {
+     let script = std::env::var_os("ZLUDA_SASS_TRANSLATOR")?;
+     let python = std::env::var_os("ZLUDA_SASS_PYTHON").unwrap_or_else(|| "python".into());
+     let mut cmd = Command::new(python);
+@@ -140,6 +150,7 @@ fn run_translator(input: &[u8]) -> Option<String> {
+         // kernels that use shared memory also come back with it in global memory, for launches
+         // that ask for more than the GPU has (function::GlobalShared)
+         .arg("--shared-in-global")
++        .args(extra)
+         .stdin(Stdio::piped())
+         .stdout(Stdio::piped())
+         .stderr(Stdio::piped());

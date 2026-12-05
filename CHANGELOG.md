@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.17 (experimental)
+
+From 1.1.16 on the RX 9070 XT: no launch reported a device error any more (the `cp.async` rewrite),
+noise removal and room echo removal passed, and 97 of 103 translator kernel runs were as expected.
+GreenScreen and FaceBoxDetection then stopped answering for 900 s inside `cuLibraryLoadData`:
+TensorRT's kernel library, one module of 644 kernels with no PTX, was being translated whole (420
+kernels translate; 122 MB of PTX, 260 MB with a shared-memory variant for each) and compiled.
+
+* The translator (pinned build advanced) makes a variant only for a kernel that can need more shared
+  memory than the target has: one whose shared memory the launch sizes, or whose static shared
+  memory exceeds 64 KiB. None of that library's kernels can.
+* ZLUDA patch 0005: a machine-code module of 1 MiB or more is translated and compiled one kernel at
+  a time, when the kernel is looked up (`--only`). One kernel of that library: about 1 s to
+  translate, 4 s to compile, cached afterwards.
+* ZLUDA patch 0006: the crash report names the driver call entered last. The combined noise and echo
+  model still overflows the stack inside `amdhip64_7.dll` at the same instruction; waiting for
+  events on the host (patch 0004) did not change that.
+
 ## 1.1.16 (experimental)
 
 GreenScreen's device error on the RX 9070 XT was reported at the second launch of an int8

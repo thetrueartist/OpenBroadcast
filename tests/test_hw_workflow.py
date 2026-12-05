@@ -56,6 +56,14 @@ def test_cross_stream_waits_are_done_on_the_host_except_in_a_capture():
     assert "recorded_in_capture(event)" in patch and "note_record(event, stream);" in patch
 
 
+def test_large_modules_are_translated_kernel_by_kernel():
+    """TensorRT's 644-kernel library, translated whole, did not finish loading in 15 minutes."""
+    patch = (build_zluda_windows.PATCH_DIR / "0005-large-modules-kernel-by-kernel.patch").read_text()
+    for needed in ("LAZY_SASS_BYTES", '&["--only", kernel]', "lazy_modules", "compile_translated"):
+        assert needed in patch, needed
+    assert '"during"' in (build_zluda_windows.PATCH_DIR / "0006-crash-report-names-the-call.patch").read_text()
+
+
 def test_a_given_folder_is_used_only_if_built_from_these_patches(tmp_path):
     good = _fake_zluda(tmp_path / "good", build_zluda_windows.build_stamp())
     folder, how = zluda_fetch.locate(tmp_path, zluda=str(good), allow_build=False, allow_download=False)

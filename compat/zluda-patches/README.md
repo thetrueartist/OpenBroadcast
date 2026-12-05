@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Four patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Six patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -9,9 +9,29 @@ git -C ZLUDA apply ../compat/zluda-patches/0001-ptx-coverage-for-nvidia-maxine-a
 git -C ZLUDA apply ../compat/zluda-patches/0002-translate-sass-only-modules.patch
 git -C ZLUDA apply ../compat/zluda-patches/0003-shared-memory-in-global-memory.patch
 git -C ZLUDA apply ../compat/zluda-patches/0004-cross-stream-event-waits.patch
+git -C ZLUDA apply ../compat/zluda-patches/0005-large-modules-kernel-by-kernel.patch
+git -C ZLUDA apply ../compat/zluda-patches/0006-crash-report-names-the-call.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0005: large modules, one kernel at a time
+
+TensorRT loads its kernel library as one module: 644 kernels, 40 MB of machine code and no PTX. A
+network uses a handful of them. Translated whole it is 122 MB of PTX for the 420 kernels that
+translate (260 MB while every kernel also got a shared-memory variant), and on an RX 9070 XT ZLUDA
+was still compiling it when NVIDIA's GreenScreen and FaceBoxDetection had been waiting 15 minutes.
+
+With this patch a machine-code module of 1 MiB or more is not translated when it is loaded. Each
+kernel is translated (the translator's `--only`) and compiled when it is first looked up, into a
+module of its own that is unloaded with the module it belongs to. One kernel of that library takes
+about a second to translate and four to compile; both are cached. Smaller modules are translated
+whole, as before.
+
+## 0006: the driver call a crash happened in
+
+The check mode's `crash` line (0003) also names the driver function entered last (`"during"`). The
+stack of the overflow inside `amdhip64_7.dll` holds nothing but that library's own frames.
 
 ## 0004: a stream that waits for another stream's event
 

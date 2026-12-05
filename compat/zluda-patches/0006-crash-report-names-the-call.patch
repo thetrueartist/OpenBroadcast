@@ -1,0 +1,190 @@
+diff --git a/zluda/src/impl/context.rs b/zluda/src/impl/context.rs
+index 1475cbd..1e758b3 100644
+--- a/zluda/src/impl/context.rs
++++ b/zluda/src/impl/context.rs
+@@ -167,10 +167,12 @@ pub(crate) fn set_cache_config(config: CUfunc_cache) -> CUresult {
+ }
+ 
+ pub(crate) fn synchronize() -> hipError_t {
++    crate::r#impl::crash::note("context::synchronize");
+     unsafe { hipDeviceSynchronize() }
+ }
+ 
+ pub(crate) fn synchronize_v2(ctx: &Context) -> hipError_t {
++    crate::r#impl::crash::note("context::synchronize_v2");
+     let mut current_device = 0;
+     unsafe { hipGetDevice(&mut current_device)? };
+     let _dev_drop = if current_device != ctx.device {
+diff --git a/zluda/src/impl/crash.rs b/zluda/src/impl/crash.rs
+index 42a8437..a7ada38 100644
+--- a/zluda/src/impl/crash.rs
++++ b/zluda/src/impl/crash.rs
+@@ -77,8 +77,9 @@ mod windows {
+         let mut out = &mut line[..];
+         let _ = write!(
+             out,
+-            r#"{{"status":"crash","exception":"{:#x}","thread":{},"access":{},"target":"{:#x}","at":""#,
++            r#"{{"status":"crash","exception":"{:#x}","during":"{}","thread":{},"access":{},"target":"{:#x}","at":""#,
+             record.code,
++            super::during(),
+             GetCurrentThreadId(),
+             record.information[0],
+             record.information[1]
+@@ -110,6 +111,28 @@ mod windows {
+     }
+ }
+ 
++static DURING: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
++static DURING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// Remember the driver function that is being entered: a crash report names the last one, which a
++/// stack of nothing but the runtime's own frames does not.
++#[inline]
++pub(crate) fn note(function: &'static str) {
++    DURING_LEN.store(0, std::sync::atomic::Ordering::Relaxed);
++    DURING.store(function.as_ptr().cast_mut(), std::sync::atomic::Ordering::Relaxed);
++    DURING_LEN.store(function.len(), std::sync::atomic::Ordering::Relaxed);
++}
++
++#[allow(dead_code)]
++fn during() -> &'static str {
++    let len = DURING_LEN.load(std::sync::atomic::Ordering::Relaxed);
++    let ptr = DURING.load(std::sync::atomic::Ordering::Relaxed);
++    if ptr.is_null() || len == 0 {
++        return "";
++    }
++    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) }
++}
++
+ /// One line appended to the translator's log, or to standard error.
+ #[allow(dead_code)]
+ fn write_line(line: &[u8]) {
+diff --git a/zluda/src/impl/event.rs b/zluda/src/impl/event.rs
+index d580be0..aa62724 100644
+--- a/zluda/src/impl/event.rs
++++ b/zluda/src/impl/event.rs
+@@ -1,6 +1,7 @@
+ use hip_runtime_sys::*;
+ 
+ pub(crate) unsafe fn create(event: *mut hipEvent_t, flags: ::core::ffi::c_uint) -> hipError_t {
++    crate::r#impl::crash::note("event::create");
+     // Flag values are compatible between CUDA and HIP for 0,1,2,4
+     hipEventCreateWithFlags(event, flags)
+ }
+@@ -23,10 +24,12 @@ pub(crate) unsafe fn elapsed_time_v2(
+ }
+ 
+ pub(crate) unsafe fn query(event: hipEvent_t) -> hipError_t {
++    crate::r#impl::crash::note("event::query");
+     hipEventQuery(event)
+ }
+ 
+ pub(crate) unsafe fn destroy_v2(event: hipEvent_t) -> hipError_t {
++    crate::r#impl::crash::note("event::destroy_v2");
+     forget(event);
+     hipEventDestroy(event)
+ }
+@@ -71,6 +74,7 @@ pub(crate) fn recorded_in_capture(event: hipEvent_t) -> bool {
+ }
+ 
+ pub(crate) unsafe fn record(event: hipEvent_t, stream: hipStream_t) -> hipError_t {
++    crate::r#impl::crash::note("event::record");
+     note_record(event, stream);
+     hipEventRecord(event, stream)
+ }
+@@ -80,6 +84,7 @@ pub(crate) unsafe fn record_with_flags(
+     stream: hipStream_t,
+     flags: ::core::ffi::c_uint,
+ ) -> hipError_t {
++    crate::r#impl::crash::note("event::record_with_flags");
+     // Flag values are compatible between CUDA and HIP for 0,1
+ 
+     // The ROCm 6.4.0 headers have a declaration for hipEventRecordWithFlags, but the library has
+@@ -93,5 +98,6 @@ pub(crate) unsafe fn record_with_flags(
+ }
+ 
+ pub(crate) unsafe fn synchronize(event: hipEvent_t) -> hipError_t {
++    crate::r#impl::crash::note("event::synchronize");
+     hipEventSynchronize(event)
+ }
+diff --git a/zluda/src/impl/function.rs b/zluda/src/impl/function.rs
+index 193b263..63a8155 100644
+--- a/zluda/src/impl/function.rs
++++ b/zluda/src/impl/function.rs
+@@ -424,6 +424,7 @@ pub(crate) unsafe fn launch_kernel(
+     kernel_params: *mut *mut ::core::ffi::c_void,
+     extra: *mut *mut ::core::ffi::c_void,
+ ) -> hipError_t {
++    crate::r#impl::crash::note("function::launch_kernel");
+     if !check_launches() {
+         return launch_kernel_unchecked(
+             f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
+diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
+index 7678125..7726213 100644
+--- a/zluda/src/impl/graph.rs
++++ b/zluda/src/impl/graph.rs
+@@ -8,6 +8,7 @@ pub(crate) unsafe fn create(graph: *mut hipGraph_t, flags: ::core::ffi::c_uint)
+ }
+ 
+ pub(crate) unsafe fn destroy(graph: hipGraph_t) -> hipError_t {
++    crate::r#impl::crash::note("graph::destroy");
+     hipGraphDestroy(graph)
+ }
+ 
+@@ -78,9 +79,11 @@ pub(crate) unsafe fn instantiate_with_flags(
+     graph: hipGraph_t,
+     flags: u64,
+ ) -> hipError_t {
++    crate::r#impl::crash::note("graph::instantiate_with_flags");
+     hipGraphInstantiateWithFlags(graph_exec, graph, flags)
+ }
+ 
+ pub(crate) unsafe fn launch(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    crate::r#impl::crash::note("graph::launch");
+     hipGraphLaunch(graph_exec, stream)
+ }
+diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
+index 746a2bc..99c66f2 100644
+--- a/zluda/src/impl/stream.rs
++++ b/zluda/src/impl/stream.rs
+@@ -1,6 +1,7 @@
+ use hip_runtime_sys::*;
+ 
+ pub(crate) fn synchronize(stream: hipStream_t) -> hipError_t {
++    crate::r#impl::crash::note("stream::synchronize");
+     unsafe { hipStreamSynchronize(stream) }
+ }
+ 
+@@ -22,14 +23,17 @@ pub(crate) fn create_with_priority(
+ }
+ 
+ pub(crate) fn destroy_v2(stream: hipStream_t) -> hipError_t {
++    crate::r#impl::crash::note("stream::destroy_v2");
+     unsafe { hipStreamDestroy(stream) }
+ }
+ 
+ pub(crate) fn begin_capture_v2(stream: hipStream_t, mode: hipStreamCaptureMode) -> hipError_t {
++    crate::r#impl::crash::note("stream::begin_capture_v2");
+     unsafe { hipStreamBeginCapture(stream, mode) }
+ }
+ 
+ pub(crate) fn end_capture(stream: hipStream_t, graph: *mut hipGraph_t) -> hipError_t {
++    crate::r#impl::crash::note("stream::end_capture");
+     unsafe { hipStreamEndCapture(stream, graph) }
+ }
+ 
+@@ -89,6 +93,7 @@ pub(crate) fn wait_event(
+     event: hipEvent_t,
+     flags: ::core::ffi::c_uint,
+ ) -> hipError_t {
++    crate::r#impl::crash::note("stream::wait_event");
+     // HIP records "this stream waits for that event" as a dependency between streams and follows
+     // those dependencies recursively. A program that keeps making streams wait for each other's
+     // events (TensorRT running a network on several streams) ended in unbounded recursion inside
+@@ -114,5 +119,6 @@ pub(crate) fn wait_event(
+ }
+ 
+ pub(crate) fn query(stream: hipStream_t) -> hipError_t {
++    crate::r#impl::crash::note("stream::query");
+     unsafe { hipStreamQuery(stream) }
+ }
