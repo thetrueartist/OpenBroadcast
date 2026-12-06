@@ -7,7 +7,7 @@ files (into <dir>\\src\\ZLUDA), apply compat/zluda-patches/0*.patch in order (00
 tables, NVAPI, cuBLASLt; 0002: load-time translation of SASS-only modules and rewriting of PTX that
 ZLUDA cannot parse, wmma and red; 0003: launches that ask for more shared memory than the GPU
 has; 0004: waits for another stream's event; 0005: large modules kernel by kernel; 0006: the call a
-crash happened in), install the rebuilt GPU library bitcode from
+crash happened in; 0007: a capture on several streams put on one), install the rebuilt GPU library bitcode from
 compat/zluda-patches/bc/ (ZLUDA's build embeds the committed .bc files rather than compiling the
 .cpp), then run ZLUDA's own packaging step, `cargo xtask zip --profile release`, exactly as its CI
 does on windows-2022. The unpacked result lands in <dir>\\zluda and can be passed to run_matrix.py.

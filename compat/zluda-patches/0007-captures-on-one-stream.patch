@@ -1,0 +1,313 @@
+diff --git a/zluda/src/impl/event.rs b/zluda/src/impl/event.rs
+index aa62724..8feabf5 100644
+--- a/zluda/src/impl/event.rs
++++ b/zluda/src/impl/event.rs
+@@ -34,25 +34,22 @@ pub(crate) unsafe fn destroy_v2(event: hipEvent_t) -> hipError_t {
+     hipEventDestroy(event)
+ }
+ 
+-/// Events whose last record was on a stream that was being captured into a graph. Such an event
+-/// completes when the graph runs, which may be never: it must not be waited for on the host, and
+-/// waiting for it while the capture is open invalidates the capture.
+-static CAPTURED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
++/// Events whose last record was in a capture, with the stream the capture was begun on. A stream
++/// that waits for one while that capture is open joins it (stream::CAPTURES).
++static CAPTURED: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> =
+     std::sync::Mutex::new(None);
+ 
+-unsafe fn note_record(event: hipEvent_t, stream: hipStream_t) {
+-    let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
+-    let capturing = !stream.0.is_null()
+-        && hipStreamIsCapturing(stream, &mut status).is_ok()
+-        && status != hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++/// Record on the stream the capture is on, if `stream` takes part in one, and remember that.
++unsafe fn record_on(event: hipEvent_t, stream: hipStream_t) -> hipError_t {
++    let origin = super::stream::capture_origin(stream);
+     if let Ok(mut captured) = CAPTURED.lock() {
+         let captured = captured.get_or_insert_with(Default::default);
+-        if capturing {
+-            captured.insert(event as usize);
+-        } else {
+-            captured.remove(&(event as usize));
+-        }
++        match origin {
++            Some(origin) => captured.insert(event as usize, origin.0 as usize),
++            None => captured.remove(&(event as usize)),
++        };
+     }
++    hipEventRecord(event, origin.unwrap_or(stream))
+ }
+ 
+ fn forget(event: hipEvent_t) {
+@@ -63,20 +60,16 @@ fn forget(event: hipEvent_t) {
+     }
+ }
+ 
+-/// Whether the event was last recorded on a stream that was being captured (or that cannot be told).
+-pub(crate) fn recorded_in_capture(event: hipEvent_t) -> bool {
+-    match CAPTURED.lock() {
+-        Ok(captured) => captured
+-            .as_ref()
+-            .is_some_and(|captured| captured.contains(&(event as usize))),
+-        Err(_) => true,
+-    }
++/// The stream of the capture the event was last recorded in, if it was recorded in one.
++pub(crate) fn capture_of(event: hipEvent_t) -> Option<hipStream_t> {
++    let captured = CAPTURED.lock().ok()?;
++    let origin = *captured.as_ref()?.get(&(event as usize))?;
++    Some(hipStream_t(origin as *mut _))
+ }
+ 
+ pub(crate) unsafe fn record(event: hipEvent_t, stream: hipStream_t) -> hipError_t {
+     crate::r#impl::crash::note("event::record");
+-    note_record(event, stream);
+-    hipEventRecord(event, stream)
++    record_on(event, stream)
+ }
+ 
+ pub(crate) unsafe fn record_with_flags(
+@@ -93,8 +86,7 @@ pub(crate) unsafe fn record_with_flags(
+         return hipError_t::ErrorInvalidValue;
+     }
+ 
+-    note_record(event, stream);
+-    hipEventRecord(event, stream)
++    record_on(event, stream)
+ }
+ 
+ pub(crate) unsafe fn synchronize(event: hipEvent_t) -> hipError_t {
+diff --git a/zluda/src/impl/function.rs b/zluda/src/impl/function.rs
+index 63a8155..6c6c96e 100644
+--- a/zluda/src/impl/function.rs
++++ b/zluda/src/impl/function.rs
+@@ -348,7 +348,7 @@ fn first_launch(what: &str) -> bool {
+     }
+ }
+ 
+-/// The first bytes of up to eight kernel arguments, as hex strings: 192 bytes of the first (the
++/// The first bytes of up to eight kernel arguments, as hex strings: 512 bytes of the first (the
+ /// parameter structure of a library kernel) and 32 of the others. The driver is not told how many
+ /// arguments a kernel has or how large they are, so memory is read in a way that fails instead of
+ /// faulting, and an entry may run past its argument into whatever follows it.
+@@ -360,7 +360,7 @@ unsafe fn peek_arguments(kernel_params: *mut *mut c_void) -> String {
+         if address == 0 {
+             break;
+         }
+-        let bytes = peek(address as *const u8, if index == 0 { 192 } else { 32 });
++        let bytes = peek(address as *const u8, if index == 0 { 512 } else { 32 });
+         if bytes.is_empty() {
+             break;
+         }
+@@ -425,6 +425,8 @@ pub(crate) unsafe fn launch_kernel(
+     extra: *mut *mut ::core::ffi::c_void,
+ ) -> hipError_t {
+     crate::r#impl::crash::note("function::launch_kernel");
++    // a stream that joined a capture: its work goes into that capture (stream::CAPTURES)
++    let stream = super::stream::effective(stream);
+     if !check_launches() {
+         return launch_kernel_unchecked(
+             f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
+diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
+index 00ee405..292a86b 100644
+--- a/zluda/src/impl/memory.rs
++++ b/zluda/src/impl/memory.rs
+@@ -113,6 +113,8 @@ pub(crate) fn set_d8_async(
+     n: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     unsafe { hipMemsetD8Async(dst, value, n, stream) }
+ }
+ 
+@@ -130,6 +132,8 @@ pub(crate) fn set_d16_async(
+     n: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     unsafe { hipMemsetD16Async(dst, value, n, stream) }
+ }
+ 
+@@ -143,6 +147,8 @@ pub(crate) fn set_d32_async(
+     n: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     unsafe { hipMemsetD32Async(dst, value as _, n, stream) }
+ }
+ 
+@@ -218,6 +224,8 @@ pub(crate) unsafe fn copy_hto_d_async_v2(
+     byte_count: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     hipMemcpyHtoDAsync(dst_device, src_host.cast_mut(), byte_count, stream)
+ }
+ 
+@@ -227,6 +235,8 @@ pub(crate) unsafe fn copy_dto_h_async_v2(
+     byte_count: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     hipMemcpyDtoHAsync(dst_host, src_device, byte_count, stream)
+ }
+ 
+@@ -236,6 +246,8 @@ pub(crate) unsafe fn copy_dto_d_async_v2(
+     byte_count: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     hipMemcpyDtoDAsync(dst_device, src_device, byte_count, stream)
+ }
+ 
+@@ -245,6 +257,8 @@ pub(crate) unsafe fn copy_async(
+     byte_count: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     hipMemcpyAsync(
+         dst.0,
+         src.0,
+@@ -293,11 +307,15 @@ pub(crate) unsafe fn copy(dst: hipDeviceptr_t, src: hipDeviceptr_t, byte_count:
+ // OpenBroadcast compat patch: NvCVImage_Transfer (Maxine Video Effects and AR) copies images
+ // with cuMemcpy2DAsync, and GreenScreen uses cuMemcpy3DAsync
+ pub(crate) unsafe fn copy_2d_async_v2(memcpy: hip_Memcpy2D, stream: hipStream_t) -> CUresult {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     hipMemcpyParam2DAsync(&memcpy, stream)?;
+     Ok(())
+ }
+ 
+ pub(crate) unsafe fn copy_3d_async_v2(memcpy: HIP_MEMCPY3D, stream: hipStream_t) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     hipDrvMemcpy3DAsync(&memcpy, stream)
+ }
+ 
+@@ -324,6 +342,8 @@ pub(crate) unsafe fn set_d2d32_async(
+     height: usize,
+     stream: hipStream_t,
+ ) -> hipError_t {
++    // into the capture, if the stream has joined one (stream::CAPTURES)
++    let stream = crate::r#impl::stream::effective(stream);
+     hipMemset2DAsync(dst_device.0, dst_pitch, value as _, width, height, stream)
+ }
+ 
+diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
+index 9092756..e82435c 100644
+--- a/zluda/src/impl/stream.rs
++++ b/zluda/src/impl/stream.rs
+@@ -27,20 +27,68 @@ pub(crate) fn destroy_v2(stream: hipStream_t) -> hipError_t {
+     unsafe { hipStreamDestroy(stream) }
+ }
+ 
++/// The streams of each capture that is open: the stream it was begun on, which maps to itself, and
++/// every stream that has joined it by waiting for one of its events.
++///
++/// CUDA lets a capture spread over streams that way, and TensorRT captures a network it runs on
++/// several streams as one graph (seven streams for NVIDIA's combined noise and echo model). HIP
++/// follows the dependencies between the streams recursively when the capture ends; with that graph
++/// it did not stop (a stack overflow inside amdhip64 on Windows). Here the whole capture is put on
++/// the stream it was begun on, in the order the calls are made, which is an order the dependencies
++/// allow because a call can only wait for events that were recorded before it. HIP sees a capture
++/// of one stream.
++static CAPTURES: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> =
++    std::sync::Mutex::new(None);
++
++/// The stream on which the capture that `stream` takes part in was begun.
++pub(crate) fn capture_origin(stream: hipStream_t) -> Option<hipStream_t> {
++    let captures = CAPTURES.lock().ok()?;
++    let origin = *captures.as_ref()?.get(&(stream.0 as usize))?;
++    Some(hipStream_t(origin as *mut _))
++}
++
++/// Where what is asked of `stream` goes: to the capture's own stream while it takes part in one.
++pub(crate) fn effective(stream: hipStream_t) -> hipStream_t {
++    capture_origin(stream).unwrap_or(stream)
++}
++
++fn join_capture(stream: hipStream_t, origin: hipStream_t) {
++    if let Ok(mut captures) = CAPTURES.lock() {
++        captures
++            .get_or_insert_with(Default::default)
++            .insert(stream.0 as usize, origin.0 as usize);
++    }
++}
++
+ pub(crate) fn begin_capture_v2(stream: hipStream_t, mode: hipStreamCaptureMode) -> hipError_t {
+     crate::r#impl::crash::note("stream::begin_capture_v2");
+-    unsafe { hipStreamBeginCapture(stream, mode) }
++    unsafe { hipStreamBeginCapture(stream, mode) }?;
++    join_capture(stream, stream);
++    Ok(())
+ }
+ 
+ pub(crate) fn end_capture(stream: hipStream_t, graph: *mut hipGraph_t) -> hipError_t {
+     crate::r#impl::crash::note("stream::end_capture");
+-    unsafe { hipStreamEndCapture(stream, graph) }
++    let result = unsafe { hipStreamEndCapture(stream, graph) };
++    if let Ok(mut captures) = CAPTURES.lock() {
++        if let Some(captures) = captures.as_mut() {
++            captures.retain(|_, origin| *origin != stream.0 as usize);
++        }
++    }
++    result
+ }
+ 
+ pub(crate) fn is_capturing(
+     stream: hipStream_t,
+     capture_status: *mut hipStreamCaptureStatus,
+ ) -> hipError_t {
++    // a stream that joined a capture is capturing, though HIP was not told of it
++    if let Some(status) = unsafe { capture_status.as_mut() } {
++        if capture_origin(stream).is_some_and(|origin| origin != stream) {
++            *status = hipStreamCaptureStatus::hipStreamCaptureStatusActive;
++            return Ok(());
++        }
++    }
+     unsafe { hipStreamIsCapturing(stream, capture_status) }
+ }
+ 
+@@ -94,28 +142,17 @@ pub(crate) fn wait_event(
+     flags: ::core::ffi::c_uint,
+ ) -> hipError_t {
+     crate::r#impl::crash::note("stream::wait_event");
+-    // HIP records "this stream waits for that event" as a dependency between streams and follows
+-    // those dependencies recursively. A program that keeps making streams wait for each other's
+-    // events (TensorRT running a network on several streams) ended in unbounded recursion inside
+-    // amdhip64 on Windows, a stack overflow, on its second pass. Waiting for the event here, on the
+-    // host, is stronger than what was asked for and leaves HIP nothing to follow. Where a graph is
+-    // involved the dependency stays with HIP: a stream that is being captured runs nothing yet, and
+-    // an event recorded during a capture completes only when the graph runs; waiting for one on the
+-    // host invalidated the capture (CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) or never returned.
+-    unsafe {
+-        let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
+-        let capturing = !stream.0.is_null()
+-            && hipStreamIsCapturing(stream, &mut status).is_ok()
+-            && status != hipStreamCaptureStatus::hipStreamCaptureStatusNone;
+-        if !capturing
+-            && flags == 0
+-            && !super::event::recorded_in_capture(event)
+-            && hipEventSynchronize(event).is_ok()
+-        {
++    // An event of a capture that is open: the stream joins the capture (see CAPTURES). The wait
++    // itself needs nothing, since everything in the capture is on one stream in the order called.
++    if let Some(origin) = super::event::capture_of(event) {
++        if capture_origin(origin) == Some(origin) {
++            if stream != origin {
++                join_capture(stream, origin);
++            }
+             return Ok(());
+         }
+-        hipStreamWaitEvent(stream, event, flags)
+     }
++    unsafe { hipStreamWaitEvent(effective(stream), event, flags) }
+ }
+ 
+ pub(crate) fn query(stream: hipStream_t) -> hipError_t {

@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Six patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Seven patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -11,9 +11,27 @@ git -C ZLUDA apply ../compat/zluda-patches/0003-shared-memory-in-global-memory.p
 git -C ZLUDA apply ../compat/zluda-patches/0004-cross-stream-event-waits.patch
 git -C ZLUDA apply ../compat/zluda-patches/0005-large-modules-kernel-by-kernel.patch
 git -C ZLUDA apply ../compat/zluda-patches/0006-crash-report-names-the-call.patch
+git -C ZLUDA apply ../compat/zluda-patches/0007-captures-on-one-stream.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0007: a capture that spreads over several streams
+
+CUDA lets other streams join a graph capture by waiting for an event recorded in it. TensorRT
+captures NVIDIA's combined noise and echo model that way, on seven streams. On an RX 9070 XT
+`hipStreamEndCapture` did not return for that capture: `amdhip64_7.dll` recursed until the stack
+overflowed (the crash report of 0006 names `stream::end_capture`).
+
+With this patch such a capture is put on the stream it was begun on, in the order the calls are
+made. A stream that waits for one of the capture's events joins it; from then on its kernel
+launches, event records and asynchronous memory calls go to the capture's stream, and waits for
+the capture's own events need nothing, since one stream already runs in order. HIP sees a capture
+on one stream. The order is one the application's dependencies allow; what is lost is running
+independent branches of the graph at the same time.
+
+This replaces the host-side waits of 0004, which were not the cause: outside a capture
+`cuStreamWaitEvent` is HIP's again.
 
 ## 0005: large modules, one kernel at a time
 
@@ -33,7 +51,7 @@ whole, as before.
 The check mode's `crash` line (0003) also names the driver function entered last (`"during"`). The
 stack of the overflow inside `amdhip64_7.dll` holds nothing but that library's own frames.
 
-## 0004: a stream that waits for another stream's event
+## 0004: a stream that waits for another stream's event (superseded by 0007)
 
 TensorRT runs NVIDIA's combined noise and echo model on several streams, each waiting for events
 recorded on the others (`cuStreamWaitEvent`). HIP records such a wait as a dependency between the

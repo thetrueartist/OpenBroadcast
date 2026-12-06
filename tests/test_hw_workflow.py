@@ -64,6 +64,17 @@ def test_large_modules_are_translated_kernel_by_kernel():
     assert '"during"' in (build_zluda_windows.PATCH_DIR / "0006-crash-report-names-the-call.patch").read_text()
 
 
+def test_a_capture_joined_by_other_streams_is_put_on_one_stream():
+    """hipStreamEndCapture overflowed the stack for TensorRT's seven-stream capture (RX 9070 XT)."""
+    patch = (build_zluda_windows.PATCH_DIR / "0007-captures-on-one-stream.patch").read_text()
+    for needed in ("fn join_capture", "fn effective", "fn capture_origin", "fn record_on",
+                   "let stream = super::stream::effective(stream);",
+                   "let stream = crate::r#impl::stream::effective(stream);"):
+        assert needed in patch, needed
+    # the host-side wait of 0004 is gone: it was not the cause, and it invalidated captures in 1.1.14
+    assert any(l.startswith("-") and "hipEventSynchronize(event)" in l for l in patch.splitlines())
+
+
 def test_a_given_folder_is_used_only_if_built_from_these_patches(tmp_path):
     good = _fake_zluda(tmp_path / "good", build_zluda_windows.build_stamp())
     folder, how = zluda_fetch.locate(tmp_path, zluda=str(good), allow_build=False, allow_download=False)
