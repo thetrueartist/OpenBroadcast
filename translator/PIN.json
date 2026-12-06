@@ -1,17 +1,17 @@
 {
  "repository": "thetrueartist/nvidiatranslator (private)",
- "commit": "c851b138042447fec30ecc2226793869792df5db",
- "pinned": "2026-12-05",
+ "commit": "0680ab8a1b13aa87ee5c6d7eefebb26c6c38bf5b",
+ "pinned": "2026-12-06",
  "artifact": {
   "name": "sasslift-Windows",
-  "ci_run": 47558014634,
-  "sha256": "b9edfcc7d986f776005503db8ca2ca1253c846fde8dad1a7c2cfd2150361dbab",
-  "size": 23052720
+  "ci_run": 47592528901,
+  "sha256": "2ea2df539bc6d1902113c2e44b49f74f8225200c817c51a8ce74c01bf7616742",
+  "size": 23053490
  },
  "build": {
   "version": "0.1.0",
-  "source_digest": "c8a21c38f3ee4f2138b42c8b6cff0b01ed4eb913a68331da9371f6e9a9d0bfcc",
-  "commit": "c851b138042447fec30ecc2226793869792df5db",
+  "source_digest": "41d49b7f22287cbbaaf63394633283c043225df582dc752115473dd2d06f5c1a",
+  "commit": "0680ab8a1b13aa87ee5c6d7eefebb26c6c38bf5b",
   "dirty": false
  },
  "gates": {
@@ -29,6 +29,6 @@
    "lifted PTX size relative to NVIDIA's": "pass",
    "lifted PTX lines per SASS instruction": "pass"
   },
-  "reviewed": "corpus.zip is byte-identical to the one in the previously pinned revisions (6f69be5, 75175f8, 80e5da1): no expected output changed"
+  "reviewed": "corpus.zip, the kernel sources and the saved regressions are byte-identical to the previous pin (c851b13); no expected output changed"
  }
 }

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.18 (experimental)
+
+1.1.17 on the RX 9070 XT: NVIDIA's FaceBoxDetection ran for the first time, with noise removal and
+room echo removal (3 of 6 stages). TensorRT's library is translated a kernel at a time as intended.
+
+* GreenScreen and GazeRedirection ended with a device error after the same Winograd convolution
+  kernel. Its 77 global loads and stores address memory through a register pair that the
+  disassembler prints as one register; the translator used the low half only, so above 4 GiB every
+  address was wrong. Its loads also carry a predicate after the address (the bounds check of the
+  tap), which was ignored. Both are corrected in the translator (pinned build advanced). The
+  predicate's meaning is not documented; it is read as for `LDGSTS` (load when true, zero otherwise).
+* The combined noise and echo model crashed in `hipStreamEndCapture`: TensorRT captures its graph on
+  seven streams, and AMD's runtime recursed without end. ZLUDA patch 0007 puts a capture that other
+  streams join on the stream it was begun on. It replaces the host-side waits of 0004.
+* The check mode logs 512 bytes of a kernel's first argument (192 before).
+
+Checked without a GPU only.
+
 ## 1.1.17 (experimental)
 
 From 1.1.16 on the RX 9070 XT: no launch reported a device error any more (the `cp.async` rewrite),

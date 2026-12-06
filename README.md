@@ -16,9 +16,9 @@ counted as NVIDIA's.
 > removal and room echo removal models**: noise removal lowered the noise floor in pauses from −32 to
 > −70 dBFS, and room echo removal left about 17.5 dB less reverberation in pauses than its input.
 > Neither has yet been compared with the same model's output on an NVIDIA GPU. 97 of the translator's
-> 103 test-kernel runs gave exactly the expected results. NVIDIA's combined noise and echo model,
-> green screen and face detection do not run there yet; the in-app hardware test is how the rest
-> gets validated.
+> 103 test-kernel runs gave exactly the expected results. NVIDIA's face detection also ran there (1.1.17).
+> NVIDIA's combined noise and echo model, green screen and eye contact do not run there yet; the
+> in-app hardware test is how the rest gets validated.
 
 > **Licensing.** NVIDIA licenses its runtimes to run on systems with NVIDIA GPUs only, and allows them
 > to be redistributed inside an application only within that scope; translating NVIDIA's GPU code for
@@ -79,13 +79,13 @@ flowchart LR
 |---|---|---|---|---|
 | Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | ran on RX 9070 XT (1.1.10): noise floor in pauses −32 to −70 dBFS |
 | Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | ran on RX 9070 XT, output consistent with dereverberation |
-| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashes at a kernel launch (RX 9070 XT, 1.1.10); cause not known yet |
-| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen fails at a kernel launch (RX 9070 XT, 1.1.10); cause not known yet |
-| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | GreenScreen fails at a kernel launch (RX 9070 XT, 1.1.10); cause not known yet |
+| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashes inside AMD's runtime when TensorRT's seven-stream graph capture ends (RX 9070 XT, 1.1.17); 1.1.18 puts such a capture on one stream, not yet run on hardware |
+| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen fails after a convolution kernel (RX 9070 XT, 1.1.17): a translator defect, corrected in 1.1.18, not yet run on hardware |
+| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | as background blur |
 | Video noise removal | VFX Denoising | yes | temporal + spatial filter | not reached (RX 9070 XT, 1.1.10) |
 | Video super resolution | VFX SuperRes (x1.33-x4) | yes | Real-ESRGAN + Lanczos/CAS | not yet tested |
-| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | FaceBoxDetection did not answer (RX 9070 XT, 1.1.10); cause not known yet |
-| Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | not yet tested |
+| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | FaceBoxDetection ran on RX 9070 XT (1.1.17) |
+| Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | fails after the same convolution kernel as GreenScreen (RX 9070 XT, 1.1.17); corrected in 1.1.18, not yet run on hardware |
 | Studio voice | no public model | open model only | DeepFilterNet3 + DSP | - |
 | Virtual key light, vignette, frame generation | no public runtime | open model only | yes | - |
 
@@ -261,8 +261,8 @@ considerations: [docs/compat-research.md](docs/compat-research.md).
 
 ### Limitations
 
-* Nothing on the NVIDIA path has run on an AMD GPU; the first hardware run may fail in ZLUDA,
-  the HIP runtime or the translator. The hardware test is built to say which.
+* On an AMD GPU only noise removal, room echo removal and face detection have run. The rest may
+  fail in ZLUDA, the HIP runtime or the translator; the hardware test is built to say which.
 * Approximate math (`MUFU`, `.approx`) is expected to differ in the last bits between vendors;
   numerical equivalence with NVIDIA's own output needs a reference run on an NVIDIA GPU
   (`compat\video_matrix.py --native`, then `--video-reference` in the hardware test).
