@@ -1,17 +1,18 @@
 {
  "repository": "thetrueartist/nvidiatranslator (private)",
- "commit": "0680ab8a1b13aa87ee5c6d7eefebb26c6c38bf5b",
- "pinned": "2026-12-06",
+ "commit": "ba218da0ace896278dca57e1ea44d4d01f0a1f5a",
+ "pinned": "2026-12-13",
  "artifact": {
   "name": "sasslift-Windows",
-  "ci_run": 47592528901,
-  "sha256": "2ea2df539bc6d1902113c2e44b49f74f8225200c817c51a8ce74c01bf7616742",
-  "size": 23053490
+  "ci_run": 49166393229,
+  "release": "build-ba218da0ace8",
+  "sha256": "c2e8331330a7bad0991c64e525988d3ef60df4ec099d60927daa5b409cd8c71e",
+  "size": 22701156
  },
  "build": {
   "version": "0.1.0",
-  "source_digest": "41d49b7f22287cbbaaf63394633283c043225df582dc752115473dd2d06f5c1a",
-  "commit": "0680ab8a1b13aa87ee5c6d7eefebb26c6c38bf5b",
+  "source_digest": "8d83708f373cdcb2ebdc6ad6ad197e0e54ab98e04d6138094d6358919d787ede",
+  "commit": "ba218da0ace896278dca57e1ea44d4d01f0a1f5a",
   "dirty": false
  },
  "gates": {
@@ -29,6 +30,6 @@
    "lifted PTX size relative to NVIDIA's": "pass",
    "lifted PTX lines per SASS instruction": "pass"
   },
-  "reviewed": "corpus.zip, the kernel sources and the saved regressions are byte-identical to the previous pin (c851b13); no expected output changed"
+  "reviewed": "corpus.zip, the kernel sources and the saved regressions are byte-identical to the previous pin (0680ab8); no expected output changed"
  }
 }

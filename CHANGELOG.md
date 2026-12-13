@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.1.19 (experimental)
+
+No hardware result came back for 1.1.18. Instead of another round on a card, NVIDIA's runtimes were
+run here, two ways (`compat/mockcuda` "Executing mode", `compat/mockhip`; evidence levels X and Z in
+`docs/nvidia-runtime-parity.md`):
+
+* **Executed on a CPU.** The mock CUDA driver now runs the kernels: each module is built as the
+  patched ZLUDA builds it (translator, ZLUDA's compiler and GPU library), ZLUDA's LLVM IR is compiled
+  for the host, and every block and thread of every launch runs, with warps, barriers, the lane
+  exchanges, shared memory and its 64 KiB limit, stream capture and graphs. A launch can be
+  snapshotted and replayed in the translator's independent PTX interpreter. AFX denoiser, dereverb
+  and dereverb_denoiser, GreenScreen (with compositing), BackgroundBlur, Denoising, SuperRes,
+  FaceBoxDetection and GazeRedirection ran end to end with correct output.
+* **ZLUDA as shipped, HIP mocked.** `amdhip64_7.dll` replaced by a model of hipamd 7.1 written from
+  its source: kernel look-ups against the code objects ZLUDA builds, launch limits, the 64 KiB of a
+  block, device and function attributes, and the rules of stream capture. The ZLUDA build and the
+  translator build of this release ran every effect above under it with no refusal. The 1.1.17 build
+  ends in it where the RX 9070 XT did (`hipStreamEndCapture` does not return: three or more streams
+  of a capture that wait for each other in a cycle).
+
+Defects found that way, all in the translator (pinned build advanced):
+
+* Kernels the run-time linker produced (`..._linkable_execute_kernel_trt`) were refused: every
+  function with an `.nv.info` section was taken for a kernel, so a module's helper functions
+  (`activation_4`, `__cuda_sm70_shflsync_idx_p`) were lifted as kernels and failed. Entry points are
+  now the functions the symbol table marks as entries. Denoising and GazeRedirection ended with
+  "TensorRT enqueue failed".
+* `IMMA`/`HMMA` with a predicate after the accumulator: the accumulator is added only when the
+  predicate holds, and is not read otherwise. Denoising's output was wrong.
+* A machine-code kernel with static shared memory within the limit got no variant, though a launch
+  can add dynamic shared memory to it (GazeRedirection: 49,152 + 49,152 bytes).
+
+Also:
+
+* The translator build can be pinned from the pre-release its CI attaches it to, when the CI run
+  stored no workflow artifact.
+* Workflow jobs hand their builds to each other through the workflow cache; artifacts are kept three
+  days and are no longer required (an account's artifact storage can be full).
+* `vfx_harness --mask` runs BackgroundBlur on a matte from a file (NVIDIA's own, from GreenScreen).
+
+Checked without a GPU only.
+
 ## 1.1.18 (experimental)
 
 1.1.17 on the RX 9070 XT: NVIDIA's FaceBoxDetection ran for the first time, with noise removal and

@@ -79,19 +79,21 @@ flowchart LR
 |---|---|---|---|---|
 | Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | ran on RX 9070 XT (1.1.10): noise floor in pauses −32 to −70 dBFS |
 | Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | ran on RX 9070 XT, output consistent with dereverberation |
-| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashes inside AMD's runtime when TensorRT's seven-stream graph capture ends (RX 9070 XT, 1.1.17); 1.1.18 puts such a capture on one stream, not yet run on hardware |
+| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashes inside AMD's runtime when TensorRT's seven-stream graph capture ends (RX 9070 XT, 1.1.17); 1.1.18 puts such a capture on one stream (passes against a model of AMD's runtime), not yet run on hardware |
 | Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen fails after a convolution kernel (RX 9070 XT, 1.1.17): a translator defect, corrected in 1.1.18, not yet run on hardware |
 | Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | as background blur |
-| Video noise removal | VFX Denoising | yes | temporal + spatial filter | not reached (RX 9070 XT, 1.1.10) |
+| Video noise removal | VFX Denoising | yes | temporal + spatial filter | not reached (RX 9070 XT, 1.1.10); two translator defects found without a GPU and corrected in 1.1.19, not yet run on hardware |
 | Video super resolution | VFX SuperRes (x1.33-x4) | yes | Real-ESRGAN + Lanczos/CAS | not yet tested |
 | Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | FaceBoxDetection ran on RX 9070 XT (1.1.17) |
-| Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | fails after the same convolution kernel as GreenScreen (RX 9070 XT, 1.1.17); corrected in 1.1.18, not yet run on hardware |
+| Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | fails after the same convolution kernel as GreenScreen (RX 9070 XT, 1.1.17); corrected in 1.1.18, and two more defects found without a GPU in 1.1.19; not yet run on hardware |
 | Studio voice | no public model | open model only | DeepFilterNet3 + DSP | - |
 | Virtual key light, vignette, frame generation | no public runtime | open model only | yes | - |
 
-The offline evidence (NVIDIA's runtimes under a mock CUDA driver, every GPU module compiled for
-gfx1201) is in [docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md). It shows the code paths
-load and compile, not that they compute the right results on AMD.
+The offline evidence is in [docs/nvidia-runtime-parity.md](docs/nvidia-runtime-parity.md): NVIDIA's
+runtimes under a mock CUDA driver, every GPU module compiled for gfx1201, and, since 1.1.19, every
+effect above run end to end with its kernels executed on a CPU, and the shipped ZLUDA and translator
+builds run against a model of AMD's runtime. It finds defects before a build reaches a card; it does
+not show that an AMD GPU computes the right results.
 
 ## Install and set up (Windows)
 

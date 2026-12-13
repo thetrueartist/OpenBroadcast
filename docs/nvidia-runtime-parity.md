@@ -17,10 +17,13 @@ similar.
 | **M** mock | NVIDIA's unmodified runtime ran against this project's mock CUDA driver under Wine. NVIDIA's loader, model decryption, TensorRT deserialisation and the processing loop ran for real; GPU kernels did **not** run, so outputs are meaningless |
 | **C** compiles | every GPU module the run loaded (PTX as shipped, or SASS translated by this project) compiled to a gfx1201 code object with ZLUDA's compiler |
 | **V** validated | an instruction or construct gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model on this project's own CUDA kernels (in an interpreter, not on a GPU) |
+| **X** executed on a CPU | NVIDIA's unmodified runtime ran against the mock driver in its executing mode (`compat/mockcuda`, "Executing mode"): every kernel it launched was built as the patched ZLUDA builds it (the translator, ZLUDA's compiler and GPU library) and then run on a CPU from ZLUDA's LLVM IR, and the output was right. AMD's runtime, the amdgcn code and the GPU are not in the path |
+| **Z** ZLUDA, HIP mocked | the ZLUDA build and the translator build that ship, unchanged, ran under NVIDIA's unmodified runtime against a model of AMD's HIP runtime written from its source (`compat/mockhip`): every code object ZLUDA built held every kernel NVIDIA's runtime asked for, and no call was one hipamd 7.1 refuses or does not survive. No kernel runs, so there is no output to judge |
 | **H** hardware | ran on an AMD GPU with correct output. First hardware run: RX 9070 XT (gfx1201), OpenBroadcast 1.1.6, 2 December 2026; see the rows below. Correct output is judged against the clean reference, not yet against NVIDIA's own output on an NVIDIA GPU. |
 
-Offline compilation, mock runs and interpreter validation are not evidence that anything runs on
-AMD hardware. Parity is not claimed for any feature until it reaches **H** and its output is
+Offline compilation, mock runs, CPU execution and interpreter validation are not evidence that
+anything runs on AMD hardware. **X** and **Z** exist to find defects before a build reaches a GPU:
+together they run everything above AMD's runtime, once for its results and once as shipped. Parity is not claimed for any feature until it reaches **H** and its output is
 compared numerically with NVIDIA's own (see "Hardware validation" below).
 
 ## Which runtimes
@@ -67,6 +70,33 @@ and SASS-only kernels translated out of those the run used.
 | Low-light enhancement | none public | - | - | - | **not available** |
 | Vignette | Broadcast's own shader code | - | the core's own kernels ship PTX (sm_52) [S] | - | the core itself cannot be run (below) |
 | Video frame generation | NGX, not public | - | - | - | **not available** |
+
+## Offline runs of 1.1.19 [X] [Z]
+
+What ran end to end without a GPU, on the translator build pinned in 1.1.19 and, for Z, the ZLUDA
+build of the 1.1.18 release (the same patches). Inputs: a 1280×720 portrait, NVIDIA's sample
+recordings (the first second), 480×270 for SuperRes. X judges the output; Z has none to judge.
+
+| effect | X: kernels executed on a CPU | Z: shipped ZLUDA and translator, HIP mocked |
+|---|---|---|
+| AFX denoiser_48k | 2,184 kernel runs, 30 graph launches; fan noise in the pauses from −42 to between −60 and −94 dBFS, speech level kept | 50 code objects, 81 kernels found, 2 captures of 84 nodes on one stream, 12 graph launches |
+| AFX dereverb_48k | 1,924 kernel runs; the reverberant tail from −32, −36, −41 to −39, −49, −49 dBFS per 100 ms | 48 code objects, 73 kernels, 2 captures of 74 nodes on one stream |
+| AFX dereverb_denoiser_48k | 2,080 kernel runs, 30 graph launches of 80 nodes captured on seven streams; noise from −43 to between −54 and −97 dBFS | 44 code objects, 80 kernels, 2 captures of 80 nodes on one stream. The 1.1.17 ZLUDA build: `fatal`, `hipStreamEndCapture` does not return, as on the RX 9070 XT |
+| GreenScreen mode 0 | 163 launches; the matte is right (mean 72.45) and the same with and without the shared-memory variants; launches 43 to 102 replayed in the PTX interpreter agree | 56 code objects, 113 kernels, 377 launches (three frames), 3 through the variant |
+| GreenScreen + compositing | composite and removal equal the CPU formula exactly (largest difference 0), GPU and CPU paths | 57 code objects, 114 kernels |
+| BackgroundBlur | 9 launches; blurred behind NVIDIA's own matte | 4 code objects, 9 kernels |
+| Denoising | 38 launches; the picture is right; 34 launches agree with the interpreter | 26 code objects, 52 kernels, 104 launches, 4 through the variant. With the translator of 1.1.18: "TensorRT enqueue failed", four `linkable` kernels not found |
+| SuperRes ×2, modes 0 and 1 | 23 launches each; 960×540, sharper than and 33 to 34 dB from a bicubic upscale | 18 code objects, 43 kernels, 23 launches each |
+| FaceBoxDetection | one box, on the face | 26 code objects, 43 kernels, 123 launches, 2 through the variant |
+| GazeRedirection | 307 launches; 126 landmarks, a gaze vector, the eyes redrawn; the image is identical with the shared memory in the block (limit raised to observe) and in global memory (64 KiB) | 114 code objects, 287 kernels, 142 launches, 4 through the variant. With the translator of 1.1.18: "TensorRT enqueue failed", `linkable` kernels not found |
+
+Three translator defects were found this way and corrected before the release (CHANGELOG, 1.1.19).
+
+What neither covers: AMD's runtime itself beyond the rules its source states, the amdgcn code
+generator, real timing and the hardware. X also runs the translator's kernel corpus: 100 of its 103
+runs give the expected output; the other three need separate rounding and denormal modes for single
+and double precision, which the CPU model does not keep apart. Two corpus kernels that fail on the
+RX 9070 XT (`directed_conversions`, `f64_min_max`) fail in X in the same elements.
 
 ## The original Broadcast application
 
