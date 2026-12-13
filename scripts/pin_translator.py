@@ -11,6 +11,10 @@ inputs. This script, run by a maintainer with read access to that repository (th
 
     python scripts/pin_translator.py --commit <sha> --gates <gates-run>/gates.json
 
+The build comes from the CI run's workflow artifact, or, when the run stored none (artifacts
+expire, and an account's artifact storage can be full), from the asset the same run attached to the
+pre-release `build-<commit>` of that repository: the same files, zipped by the same job.
+
 A revision is pinned only if its gate run (NvidiaTranslator's benchmarks/gates.py) passed on a clean
 checkout of that commit, and the artifact's own build record names the same commit, unmodified. A
 gate that asks for review (a changed corpus, say) needs `--reviewed "what was checked"`, which is
@@ -56,12 +60,26 @@ def main(argv=None) -> int:
         sys.exit(f"no successful CI run of {REPO} at {a.commit}")
     arts = gh(f"repos/{REPO}/actions/runs/{run['id']}/artifacts")["artifacts"]
     art = next((x for x in arts if x["name"] == ARTIFACT and not x["expired"]), None)
-    if art is None:
-        sys.exit(f"run {run['id']} has no {ARTIFACT} artifact (or it expired)")
-    data = gh(f"repos/{REPO}/actions/artifacts/{art['id']}/zip", binary=True)
+    source = {"name": ARTIFACT, "ci_run": run["id"]}
+    if art is not None:
+        data = gh(f"repos/{REPO}/actions/artifacts/{art['id']}/zip", binary=True)
+    else:
+        tag = f"build-{a.commit[:12]}"
+        try:
+            release = gh(f"repos/{REPO}/releases/tags/{tag}")
+        except subprocess.CalledProcessError:
+            sys.exit(f"run {run['id']} has no {ARTIFACT} artifact (or it expired) and there is no release {tag}")
+        art = next((x for x in release["assets"] if x["name"] == f"{ARTIFACT}.zip"), None)
+        if art is None:
+            sys.exit(f"release {tag} has no {ARTIFACT}.zip")
+        if release.get("target_commitish") != a.commit:
+            sys.exit(f"release {tag} is of {release.get('target_commitish')}, not {a.commit}")
+        data = subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+                               f"repos/{REPO}/releases/assets/{art['id']}"], capture_output=True, check=True).stdout
+        source["release"] = tag
     digest = hashlib.sha256(data).hexdigest()
     if art.get("digest") and art["digest"] != f"sha256:{digest}":
-        sys.exit(f"downloaded artifact {digest} does not match GitHub's digest {art['digest']}")
+        sys.exit(f"downloaded build {digest} does not match GitHub's digest {art['digest']}")
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         build = json.loads(z.read("BUILD.json"))
         if "sasslift.exe" not in z.namelist():
@@ -73,13 +91,14 @@ def main(argv=None) -> int:
     (DEST / "sasslift-win64.zip").write_bytes(data)
     pin = {"repository": f"{REPO} (private)", "commit": a.commit,
            "pinned": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-           "artifact": {"name": ARTIFACT, "ci_run": run["id"], "sha256": digest, "size": len(data)},
+           "artifact": {**source, "sha256": digest, "size": len(data)},
            "build": build,
            "gates": {"result": gates["result"], "baseline": gates.get("baseline"),
                      "summary": {g["name"]: g["status"] for g in gates.get("gates", [])},
                      **({"reviewed": a.reviewed.strip()} if gates.get("result") == "review" else {})}}
     (DEST / "PIN.json").write_text(json.dumps(pin, indent=1) + "\n", encoding="utf-8")
-    print(f"pinned {a.commit[:12]}: {ARTIFACT} from CI run {run['id']}, {len(data)} bytes, sha256 {digest}")
+    print(f"pinned {a.commit[:12]}: {ARTIFACT} from CI run {run['id']}"
+          f"{' (release ' + source['release'] + ')' if 'release' in source else ''}, {len(data)} bytes, sha256 {digest}")
     return 0
 
 

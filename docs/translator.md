@@ -24,7 +24,9 @@ corpus, that the gates passed, and that no translator source has crept back into
 maintainer with access to the translator's private repository, using their own `gh` login; no
 credential is stored here or in anything OpenBroadcast builds. It refuses a commit unless the gate
 run passed on a clean checkout of exactly that commit, a successful CI run built that commit, and
-the artifact's build record and GitHub's digest both match.
+the artifact's build record and GitHub's digest both match. The build is the CI run's workflow
+artifact or, when the run stored none, the asset the same job attached to the translator
+repository's pre-release `build-<commit>`; `PIN.json` says which.
 
 The Windows build (`.github/workflows/build-windows.yml`) checks the zip against `PIN.json`, unpacks
 it into the application as `compat/sasslift/`, and checks that `sasslift.exe version` reports the
