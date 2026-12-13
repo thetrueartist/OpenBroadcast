@@ -6,9 +6,13 @@ statically linked CUDA runtime) can run under Wine and show exactly what it asks
 every call, every private export table, every module image it loads (PTX, SASS cubin, fatbinary),
 every kernel it resolves and launches, and the run-time linker.
 
-It observes; it does not compute. Device memory is host memory, so copies behave, but kernel
-launches are recorded and skipped: outputs are meaningless. Results from it are evidence of what
-the NVIDIA stack requests (`[M]` in `docs/compat-research.md`), never of execution on AMD.
+By default it observes; it does not compute. Device memory is host memory, so copies behave, but
+kernel launches are recorded and skipped: outputs are meaningless. Results from it are evidence of
+what the NVIDIA stack requests (`[M]` in `docs/compat-research.md`), never of execution on AMD.
+
+With `MOCKCUDA_EXEC=1` it executes: every kernel NVIDIA's runtime launches runs on the CPU, from the
+code the patched ZLUDA would give an AMD GPU (see "Executing mode" below). That is a simulation of
+the translated code, still not a GPU run.
 
 | File | |
 |---|---|
@@ -48,3 +52,80 @@ Every driver function the mock implements logs its first call as a `called` line
 `mockcuda.log`. `api_census.py --zluda <ZLUDA checkout> <run dirs>` lists the called functions a
 ZLUDA build does not implement; cuGetProcAddress lookups alone would overstate it, since TensorRT
 looks up far more functions than it calls.
+
+## Executing mode
+
+`MOCKCUDA_EXEC=1` turns the mock into a driver that runs the kernels, so NVIDIA's unmodified
+runtimes produce real outputs (a matte, a blurred frame, denoised audio) on a machine with no GPU.
+It exists to find, before a release reaches an AMD card, the defects that only show when the
+translated code runs: a kernel the loader cannot resolve, a launch the driver refuses, a wrong
+result.
+
+Each module NVIDIA's loader hands the driver takes the route it takes in the patched ZLUDA
+(`exec/builder.py` follows `zluda/src/impl/module.rs` and `sass_translator.rs` step by step):
+
+1. PTX is used as shipped; PTX with `wmma.`, `red.` or `.shared` goes through the translator's PTX
+   pass; machine code with no PTX is translated, whole, or kernel by kernel when it is 1 MiB or more;
+2. ZLUDA's own compiler (`zoc --arch=gfx1201`: its PTX front end and its GPU library) compiles it;
+3. only then does it leave the GPU's path: `exec/ir_host.py` rewrites ZLUDA's linked LLVM IR for the
+   host (address spaces, the block and warp primitives, AMD-only intrinsics), clang compiles it to
+   x86-64, and the driver loads it and runs every block and thread of each launch.
+
+What the driver models (`exec.c`): blocks, threads and warps of 32 lanes; barriers; the warp
+primitives ZLUDA's library is built on (lane permutes, ballots, reductions), as exchanges among the
+lanes of a warp; shared memory, static and launch-sized, at 32-bit addresses; the lanes of a warp
+in step at every shared-memory access (hand-tuned kernels store to shared memory and read what the
+other lanes stored with no barrier between); per-thread rounding and denormal modes; AMD's
+saturating float-to-integer conversions; integer division by zero without a trap; textures and
+surfaces with CUDA's fetch rules; stream capture into a graph and its replay, with the streams that
+join a capture; the 64 KiB shared-memory limit of an AMD block, and the launch of the
+shared-memory-in-global variant when a kernel needs more (ZLUDA patch 0004). A kernel that runs off
+an allocation faults, and the log names the kernel, block and thread.
+
+| File | |
+|---|---|
+| `exec.c`, `exec_math.c`, `exec_tex.c` | the executing side of the driver (part of `nvcuda.dll`) |
+| `exec/builder.py` | module image to a DLL of its kernels; `serve` answers the driver's requests during a run |
+| `exec/ir_host.py` | ZLUDA's LLVM IR (amdgcn) to host IR |
+| `exec/run_exec.py` | one command: run a program against NVIDIA's runtime with the executing driver |
+| `exec/corpus.py` | the translator's kernel corpus through the driver, against its expected outputs |
+| `exec/mma_check.py` | tensor-core multiplies against A*B+C computed from the PTX ISA's fragment layouts |
+| `exec/replay.py`, `exec/sweep.py` | replay a launch from a snapshot in the translator's independent PTX interpreter and compare |
+| `exec/ksnap.py`, `exec/krun.c` | run one kernel alone, from a snapshot or a small spec |
+
+```
+export ZOC=<patched ZLUDA checkout>/target/release/zoc      # cargo build --release -p zoc
+python compat/mockcuda/exec/mma_check.py <work dir>
+python compat/mockcuda/exec/corpus.py <work dir>
+python compat/mockcuda/exec/run_exec.py --runtime <VFX runtime> --harness vfx_harness.exe --nvapi <nvapi64.dll> \
+    --out <work dir> -- GreenScreen --input 'Z:\path\frame.ppm' --save 'Z:\path\out'
+```
+
+Needs Linux with Wine, MinGW-w64, clang 20, the patched ZLUDA's `zoc`, and NvidiaTranslator's Python
+package at the pinned commit. Compiled kernels and the Wine prefix go to `~/.cache/mockcuda-exec`
+(`EXEC_HOME`); like the module dump directory they derive from NVIDIA's code and stay on the machine.
+
+Checking a result kernel by kernel: `MOCKCUDA_SNAP=<dir>` with `MOCKCUDA_SNAP_RUNS=<first>-<last>`
+(or `MOCKCUDA_SNAP_KERNEL`) writes each launch and all device memory before and after it.
+`exec/replay.py <snapshot>.before` runs the same launch in the translator's PTX interpreter, an
+independent implementation of the PTX ISA, and compares every byte written; `--original` interprets
+the PTX as NVIDIA shipped it, so the comparison also covers the translator's PTX pass.
+`exec/sweep.py <dir>` does it for every snapshot.
+
+Other variables: `MOCKCUDA_LDS` (the driver's shared-memory limit alone, to observe what a kernel
+would do with more), `ZLUDA_SHARED_MEMORY_LIMIT` (as in ZLUDA: the driver and the translator),
+`EXEC_FAST_MMA=1` (tensor-core multiplies as one exchange per warp instead of ZLUDA's lane-by-lane
+code: much faster, and `mma_check.py` shows the same results), `EXEC_KEEP=<dir>` (keep each
+module's PTX and IR).
+
+### What a pass here means, and what it does not
+
+A run that passes here shows that NVIDIA's runtime, the translator, ZLUDA's front end and GPU
+library and this driver's model of a GPU agree on a correct output. It does not exercise the AMD
+driver stack: HIP's runtime (streams, graphs, memory), the amdgcn code generator and the hardware
+itself are not in the path, the timing is the CPU's, and floating-point results can differ in the
+last bits from a GPU's. It is not GPU validation and does not count as it in the parity matrix.
+
+Known limits: one rounding and denormal mode for all float widths of a thread (ZLUDA keeps f32
+apart from f16 and f64; three corpus kernels that depend on the split fail here for that reason);
+atomics are plain operations, since threads run one at a time.

@@ -46,7 +46,7 @@ def test_process_table_parser():
 
 
 def test_generated_tables_match_source():
-    impl = set(gen_tables.implemented((MOCK / "nvcuda_mock.c").read_text()))
+    impl = set(gen_tables.implemented(gen_tables.driver_source()))
     assert {"cuInit", "cuGetProcAddress_v2", "cuGetExportTable", "cuLinkAddData_v2", "cuModuleLoadData"} <= impl
     exports = (MOCK / "nvcuda.def").read_text().splitlines()[2:]
     direct = {e.strip() for e in exports if "=" not in e}

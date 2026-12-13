@@ -72,6 +72,7 @@ static int g_driver_version = 12080;
 static char g_name[256] = "mockcuda device";
 
 static void mock_init_once(void);
+static void exec_init(void);
 
 static void logf_(const char *fmt, ...) {
     mock_init_once();
@@ -125,6 +126,7 @@ static BOOL CALLBACK init_cb(PINIT_ONCE o, PVOID p, PVOID *c) {
     if (GetEnvironmentVariableA("MOCKCUDA_DRIVER", buf, sizeof buf)) g_driver_version = atoi(buf);
     if (GetEnvironmentVariableA("MOCKCUDA_LAUNCH_LOG_LIMIT", buf, sizeof buf)) g_launch_log_limit = atol(buf);
     GetEnvironmentVariableA("MOCKCUDA_NAME", g_name, sizeof g_name);
+    exec_init();
     if (g_log) {
         fprintf(g_log, "0\t0\tmockcuda\tstart cc=%d driver=%d name=%s dump=%s\n", g_cc, g_driver_version,
                 g_name, g_dump_dir);
@@ -155,22 +157,26 @@ CUresult MOCKCALL mock_unimplemented(const char *name) {
 struct cls_entry { void *key, *value; void *dtor; struct cls_entry *next; };
 struct ctx { unsigned magic; CUdevice dev; unsigned flags; unsigned long long id; struct cls_entry *cls; int primary; };
 struct func;
+struct xmodule; struct xkernel; struct gnode; struct graph;
 struct global { char name[256]; void *mem; size_t size; int from_image; struct global *next; };
 struct module {
     unsigned magic; int id; char dump[MAX_PATH]; const char *kind; size_t size;
     struct func *funcs; struct global *globals;
     unsigned char *elf; size_t elf_size;   /* a copy of a plain ELF image, to resolve globals */
+    int lazy; struct xmodule *x;           /* execution (exec.c) */
 };
 struct func {
-    unsigned magic; struct module *mod; char name[512]; int max_dyn_smem; int carveout; struct func *next;
+    unsigned magic; struct module *mod; char name[4096]; int max_dyn_smem; int carveout; struct func *next;
     long launches;
+    int resolved; struct xkernel *xk, *gs_variant; unsigned long long *gs_cfg;   /* execution (exec.c) */
+    size_t static_shared, gs_stride, gs_bytes; unsigned long long gs_blocks; void *gs_buffer;
 };
 struct library { unsigned magic; struct module *mod; };
 struct link_input { int type; char dump[MAX_PATH]; size_t size; char name[256]; struct link_input *next; };
 struct link_state { unsigned magic; int id; struct link_input *inputs; void *output; size_t output_size; };
-struct stream { unsigned magic; unsigned flags; int priority; int capturing; unsigned long long id; };
-struct event { unsigned magic; unsigned flags; };
-struct graph { unsigned magic; int exec; };
+struct stream { unsigned magic; unsigned flags; int priority; int capturing; unsigned long long id; struct graph *cap; struct stream *all; };
+struct event { unsigned magic; unsigned flags; struct graph *cap; };
+struct graph { unsigned magic; int exec; struct gnode *head, *tail; int count, open; struct graph *src; };
 
 static struct ctx g_primary = {MAGIC_CTX, 0, 0, 1, NULL, 1};
 static int g_primary_refs, g_initialized;
@@ -189,8 +195,10 @@ static size_t g_alloc_bytes, g_alloc_peak;
 
 static void *mem_alloc(size_t size, int host) {
     size_t n = size ? size : 1;
-    void *p = VirtualAlloc(NULL, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!p) return NULL;
+    /* nothing mapped after the allocation: a kernel that runs off its end faults */
+    size_t body = (n + 4095) / 4096 * 4096;
+    void *p = VirtualAlloc(NULL, body + 65536, MEM_RESERVE, PAGE_NOACCESS);
+    if (!p || !VirtualAlloc(p, body, MEM_COMMIT, PAGE_READWRITE)) return NULL;
     struct alloc *a = (struct alloc *)calloc(1, sizeof *a);
     a->base = (uintptr_t)p; a->size = n; a->host = host;
     EnterCriticalSection(&g_lock);
@@ -388,6 +396,8 @@ static struct global *module_global(struct module *m, const char *name) {
     }
     return g;
 }
+
+#include "exec.c"
 
 /* ---------------------------------------------------------------------------------------------
  * init, version, errors
@@ -739,13 +749,30 @@ MOCKAPI CUresult cuMemAdvise(CUdeviceptr p, size_t n, int a, CUdevice d) { mock_
 
 #define P(x) ((void *)(uintptr_t)(x))
 MOCKAPI CUresult cuMemcpy(CUdeviceptr d, CUdeviceptr s, size_t n) { mock_called("cuMemcpy"); memmove(P(d), P(s), n); return CUDA_SUCCESS; }
-MOCKAPI CUresult cuMemcpyAsync(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { mock_called("cuMemcpyAsync"); (void)st; return cuMemcpy(d, s, n); }
+/* an asynchronous copy or fill on a stream that is being captured is a node of the graph */
+static int captured_copy(CUstream st, void *d, const void *s, size_t n) {
+    struct graph *g = g_exec ? stream_graph(st) : NULL;
+    if (!g) return 0;
+    struct gnode *node = gnode_new(N_MEMCPY);
+    node->dst = d; node->src = s; node->n = n;
+    graph_add(g, node);
+    return 1;
+}
+static int captured_fill(CUstream st, void *d, unsigned v, size_t n, unsigned width) {
+    struct graph *g = g_exec ? stream_graph(st) : NULL;
+    if (!g) return 0;
+    struct gnode *node = gnode_new(N_MEMSET);
+    node->dst = d; node->value = v; node->n = n; node->width = width;
+    graph_add(g, node);
+    return 1;
+}
+MOCKAPI CUresult cuMemcpyAsync(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { mock_called("cuMemcpyAsync"); if (captured_copy(st, P(d), P(s), n)) return CUDA_SUCCESS; return cuMemcpy(d, s, n); }
 MOCKAPI CUresult cuMemcpyHtoD_v2(CUdeviceptr d, const void *s, size_t n) { mock_called("cuMemcpyHtoD_v2"); memmove(P(d), s, n); return CUDA_SUCCESS; }
 MOCKAPI CUresult cuMemcpyDtoH_v2(void *d, CUdeviceptr s, size_t n) { mock_called("cuMemcpyDtoH_v2"); memmove(d, P(s), n); return CUDA_SUCCESS; }
 MOCKAPI CUresult cuMemcpyDtoD_v2(CUdeviceptr d, CUdeviceptr s, size_t n) { mock_called("cuMemcpyDtoD_v2"); memmove(P(d), P(s), n); return CUDA_SUCCESS; }
-MOCKAPI CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, CUstream st) { mock_called("cuMemcpyHtoDAsync_v2"); (void)st; return cuMemcpyHtoD_v2(d, s, n); }
-MOCKAPI CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstream st) { mock_called("cuMemcpyDtoHAsync_v2"); (void)st; return cuMemcpyDtoH_v2(d, s, n); }
-MOCKAPI CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { mock_called("cuMemcpyDtoDAsync_v2"); (void)st; return cuMemcpyDtoD_v2(d, s, n); }
+MOCKAPI CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, CUstream st) { mock_called("cuMemcpyHtoDAsync_v2"); if (captured_copy(st, P(d), s, n)) return CUDA_SUCCESS; return cuMemcpyHtoD_v2(d, s, n); }
+MOCKAPI CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstream st) { mock_called("cuMemcpyDtoHAsync_v2"); if (captured_copy(st, d, P(s), n)) return CUDA_SUCCESS; return cuMemcpyDtoH_v2(d, s, n); }
+MOCKAPI CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { mock_called("cuMemcpyDtoDAsync_v2"); if (captured_copy(st, P(d), P(s), n)) return CUDA_SUCCESS; return cuMemcpyDtoD_v2(d, s, n); }
 MOCKAPI CUresult cuMemcpyPeer(CUdeviceptr d, void *dc, CUdeviceptr s, void *sc, size_t n) { mock_called("cuMemcpyPeer"); (void)dc; (void)sc; return cuMemcpy(d, s, n); }
 MOCKAPI CUresult cuMemcpyPeerAsync(CUdeviceptr d, void *dc, CUdeviceptr s, void *sc, size_t n, CUstream st) { mock_called("cuMemcpyPeerAsync");
     (void)dc; (void)sc; (void)st; return cuMemcpy(d, s, n);
@@ -892,22 +919,7 @@ MOCKAPI CUresult cuMemcpyAtoD_v2(CUdeviceptr dst, void *src, size_t off, size_t 
 
 /* CUDA_RESOURCE_DESC starts with the resource type: 0 array, 1 mipmapped array, 2 linear,
  * 3 pitch2D. Texture and surface objects are handles counted from 1. */
-static unsigned long long g_next_object = 1;
-MOCKAPI CUresult cuTexObjectCreate(unsigned long long *obj, const int *res, const void *tex, const void *view) { mock_called("cuTexObjectCreate");
-    (void)tex; (void)view;
-    if (!obj || !res) return CUDA_ERROR_INVALID_VALUE;
-    *obj = g_next_object++;
-    LOG("cuTexObjectCreate\t%llu\tresource_type=%d", *obj, res[0]);
-    return CUDA_SUCCESS;
-}
-MOCKAPI CUresult cuTexObjectDestroy(unsigned long long obj) { mock_called("cuTexObjectDestroy"); (void)obj; return CUDA_SUCCESS; }
-MOCKAPI CUresult cuSurfObjectCreate(unsigned long long *obj, const int *res) { mock_called("cuSurfObjectCreate");
-    if (!obj || !res) return CUDA_ERROR_INVALID_VALUE;
-    *obj = g_next_object++;
-    LOG("cuSurfObjectCreate\t%llu\tresource_type=%d", *obj, res[0]);
-    return CUDA_SUCCESS;
-}
-MOCKAPI CUresult cuSurfObjectDestroy(unsigned long long obj) { mock_called("cuSurfObjectDestroy"); (void)obj; return CUDA_SUCCESS; }
+#include "exec_tex.c"
 MOCKAPI CUresult cuMemcpy2DUnaligned_v2(const struct memcpy2d *c) { mock_called("cuMemcpy2DUnaligned_v2"); return cuMemcpy2D_v2(c); }
 MOCKAPI CUresult cuMemcpy2DAsync_v2(const struct memcpy2d *c, CUstream s) { mock_called("cuMemcpy2DAsync_v2"); (void)s; return cuMemcpy2D_v2(c); }
 
@@ -922,9 +934,9 @@ MOCKAPI CUresult cuMemsetD32_v2(CUdeviceptr d, unsigned v, size_t n) { mock_call
     if (v == 0) memset(p, 0, n * 4); else for (size_t i = 0; i < n; i++) p[i] = v;
     return CUDA_SUCCESS;
 }
-MOCKAPI CUresult cuMemsetD8Async(CUdeviceptr d, unsigned char v, size_t n, CUstream s) { mock_called("cuMemsetD8Async"); (void)s; return cuMemsetD8_v2(d, v, n); }
-MOCKAPI CUresult cuMemsetD16Async(CUdeviceptr d, unsigned short v, size_t n, CUstream s) { mock_called("cuMemsetD16Async"); (void)s; return cuMemsetD16_v2(d, v, n); }
-MOCKAPI CUresult cuMemsetD32Async(CUdeviceptr d, unsigned v, size_t n, CUstream s) { mock_called("cuMemsetD32Async"); (void)s; return cuMemsetD32_v2(d, v, n); }
+MOCKAPI CUresult cuMemsetD8Async(CUdeviceptr d, unsigned char v, size_t n, CUstream s) { mock_called("cuMemsetD8Async"); if (captured_fill(s, P(d), v, n, 1)) return CUDA_SUCCESS; return cuMemsetD8_v2(d, v, n); }
+MOCKAPI CUresult cuMemsetD16Async(CUdeviceptr d, unsigned short v, size_t n, CUstream s) { mock_called("cuMemsetD16Async"); if (captured_fill(s, P(d), v, n, 2)) return CUDA_SUCCESS; return cuMemsetD16_v2(d, v, n); }
+MOCKAPI CUresult cuMemsetD32Async(CUdeviceptr d, unsigned v, size_t n, CUstream s) { mock_called("cuMemsetD32Async"); if (captured_fill(s, P(d), v, n, 4)) return CUDA_SUCCESS; return cuMemsetD32_v2(d, v, n); }
 MOCKAPI CUresult cuMemsetD2D8_v2(CUdeviceptr d, size_t pitch, unsigned char v, size_t w, size_t h) { mock_called("cuMemsetD2D8_v2");
     for (size_t y = 0; y < h; y++) memset((char *)P(d) + y * pitch, v, w);
     return CUDA_SUCCESS;
@@ -976,9 +988,13 @@ static void *obj(unsigned magic, size_t size) {
     return o;
 }
 
+static struct stream *g_streams;
 MOCKAPI CUresult cuStreamCreate(CUstream *s, unsigned f) { mock_called("cuStreamCreate");
     struct stream *st = (struct stream *)obj(MAGIC_STREAM, sizeof(struct stream));
     st->flags = f; st->id = (unsigned long long)InterlockedIncrement(&g_ids);
+    EnterCriticalSection(&g_lock);
+    st->all = g_streams; g_streams = st;
+    LeaveCriticalSection(&g_lock);
     *s = st;
     return CUDA_SUCCESS;
 }
@@ -990,7 +1006,16 @@ MOCKAPI CUresult cuStreamCreateWithPriority(CUstream *s, unsigned f, int prio) {
 MOCKAPI CUresult cuStreamDestroy_v2(CUstream s) { mock_called("cuStreamDestroy_v2"); (void)s; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuStreamSynchronize(CUstream s) { mock_called("cuStreamSynchronize"); (void)s; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuStreamQuery(CUstream s) { mock_called("cuStreamQuery"); (void)s; return CUDA_SUCCESS; }
-MOCKAPI CUresult cuStreamWaitEvent(CUstream s, CUevent e, unsigned f) { mock_called("cuStreamWaitEvent"); (void)s; (void)e; (void)f; return CUDA_SUCCESS; }
+MOCKAPI CUresult cuStreamWaitEvent(CUstream s, CUevent e, unsigned f) { mock_called("cuStreamWaitEvent"); (void)f;
+    /* a stream that waits for an event recorded in a capture joins the capture (CUDA) */
+    struct event *ev = (struct event *)e;
+    if (ev && ev->cap && ev->cap->open && s && (uintptr_t)s > 2 && !((struct stream *)s)->capturing) {
+        ((struct stream *)s)->capturing = 1;
+        ((struct stream *)s)->cap = ev->cap;
+        LOG("capture_joined\tstream=%llu", ((struct stream *)s)->id);
+    }
+    return CUDA_SUCCESS;
+}
 MOCKAPI CUresult cuStreamGetFlags(CUstream s, unsigned *f) { mock_called("cuStreamGetFlags"); *f = s ? ((struct stream *)s)->flags : 0; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuStreamGetPriority(CUstream s, int *p) { mock_called("cuStreamGetPriority"); *p = (s && (uintptr_t)s > 2) ? ((struct stream *)s)->priority : 0; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuStreamGetCtx(CUstream s, struct ctx **c) { mock_called("cuStreamGetCtx"); (void)s; *c = cur_ctx() ? cur_ctx() : &g_primary; return CUDA_SUCCESS; }
@@ -1001,7 +1026,11 @@ MOCKAPI CUresult cuStreamGetId(CUstream s, unsigned long long *id) { mock_called
 }
 typedef void (*host_cb)(void *);
 typedef void (*stream_cb)(CUstream, CUresult, void *);
-MOCKAPI CUresult cuLaunchHostFunc(CUstream s, host_cb fn, void *data) { mock_called("cuLaunchHostFunc"); (void)s; fn(data); return CUDA_SUCCESS; }
+MOCKAPI CUresult cuLaunchHostFunc(CUstream s, host_cb fn, void *data) { mock_called("cuLaunchHostFunc");
+    struct graph *g = g_exec ? stream_graph(s) : NULL;
+    if (g) { struct gnode *n = gnode_new(N_HOST); n->host = fn; n->data = data; graph_add(g, n); return CUDA_SUCCESS; }
+    fn(data); return CUDA_SUCCESS;
+}
 MOCKAPI CUresult cuStreamAddCallback(CUstream s, stream_cb fn, void *data, unsigned f) { mock_called("cuStreamAddCallback"); (void)f; fn(s, CUDA_SUCCESS, data); return CUDA_SUCCESS; }
 static int stream_capturing(CUstream s) { return s && (uintptr_t)s > 2 && ((struct stream *)s)->capturing; }
 MOCKAPI CUresult cuStreamIsCapturing(CUstream s, int *status) { mock_called("cuStreamIsCapturing"); *status = stream_capturing(s); return CUDA_SUCCESS; }
@@ -1026,13 +1055,26 @@ MOCKAPI CUresult cuStreamGetCaptureInfo_v3(CUstream s, int *status, unsigned lon
 }
 MOCKAPI CUresult cuStreamBeginCapture_v2(CUstream s, int mode) { mock_called("cuStreamBeginCapture_v2");
     LOG("cuStreamBeginCapture\tmode=%d", mode);
-    if (s && (uintptr_t)s > 2) ((struct stream *)s)->capturing = 1;
+    if (s && (uintptr_t)s > 2) {
+        struct graph *g = (struct graph *)obj(MAGIC_GRAPH, sizeof(struct graph));
+        g->open = 1;
+        ((struct stream *)s)->capturing = 1;
+        ((struct stream *)s)->cap = g;
+    }
     return CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuStreamEndCapture(CUstream s, CUgraph *g) { mock_called("cuStreamEndCapture");
     LOG("cuStreamEndCapture");
-    if (s && (uintptr_t)s > 2) ((struct stream *)s)->capturing = 0;
-    *g = obj(MAGIC_GRAPH, sizeof(struct graph));
+    struct graph *cap = (s && (uintptr_t)s > 2) ? ((struct stream *)s)->cap : NULL;
+    if (!cap) { *g = obj(MAGIC_GRAPH, sizeof(struct graph)); return CUDA_SUCCESS; }
+    int streams = 0;
+    EnterCriticalSection(&g_lock);
+    for (struct stream *st = g_streams; st; st = st->all)
+        if (st->cap == cap) { st->capturing = 0; st->cap = NULL; streams++; }
+    LeaveCriticalSection(&g_lock);
+    cap->open = 0;
+    LOG("capture_ended\tnodes=%d\tstreams=%d", cap->count, streams);
+    *g = cap;
     return CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuThreadExchangeStreamCaptureMode(int *mode) { mock_called("cuThreadExchangeStreamCaptureMode"); (void)mode; return CUDA_SUCCESS; }
@@ -1047,8 +1089,14 @@ MOCKAPI CUresult cuEventCreate(CUevent *e, unsigned f) { mock_called("cuEventCre
     return CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuEventDestroy_v2(CUevent e) { mock_called("cuEventDestroy_v2"); (void)e; return CUDA_SUCCESS; }
-MOCKAPI CUresult cuEventRecord(CUevent e, CUstream s) { mock_called("cuEventRecord"); (void)e; (void)s; return CUDA_SUCCESS; }
-MOCKAPI CUresult cuEventRecordWithFlags(CUevent e, CUstream s, unsigned f) { mock_called("cuEventRecordWithFlags"); (void)e; (void)s; (void)f; return CUDA_SUCCESS; }
+MOCKAPI CUresult cuEventRecord(CUevent e, CUstream s) { mock_called("cuEventRecord");
+    if (e) ((struct event *)e)->cap = stream_graph(s);
+    return CUDA_SUCCESS;
+}
+MOCKAPI CUresult cuEventRecordWithFlags(CUevent e, CUstream s, unsigned f) { mock_called("cuEventRecordWithFlags"); (void)f;
+    if (e) ((struct event *)e)->cap = stream_graph(s);
+    return CUDA_SUCCESS;
+}
 MOCKAPI CUresult cuEventSynchronize(CUevent e) { mock_called("cuEventSynchronize"); (void)e; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuEventQuery(CUevent e) { mock_called("cuEventQuery"); (void)e; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuEventElapsedTime(float *ms, CUevent a, CUevent b) { mock_called("cuEventElapsedTime"); (void)a; (void)b; *ms = 0.001f; return CUDA_SUCCESS; }
@@ -1057,9 +1105,12 @@ MOCKAPI CUresult cuEventElapsedTime_v2(float *ms, CUevent a, CUevent b) { mock_c
 MOCKAPI CUresult cuGraphCreate(CUgraph *g, unsigned f) { mock_called("cuGraphCreate"); (void)f; *g = obj(MAGIC_GRAPH, sizeof(struct graph)); return CUDA_SUCCESS; }
 MOCKAPI CUresult cuGraphDestroy(CUgraph g) { mock_called("cuGraphDestroy"); (void)g; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuGraphInstantiateWithFlags(CUgraphExec *e, CUgraph g, unsigned long long f) { mock_called("cuGraphInstantiateWithFlags");
-    (void)g; (void)f;
-    LOG("cuGraphInstantiate");
-    *e = obj(MAGIC_GRAPH, sizeof(struct graph));
+    (void)f;
+    struct graph *x = (struct graph *)obj(MAGIC_GRAPH, sizeof(struct graph));
+    x->exec = 1;
+    x->src = (struct graph *)g;
+    LOG("cuGraphInstantiate\tnodes=%d", g ? ((struct graph *)g)->count : 0);
+    *e = x;
     return CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuGraphInstantiate_v2(CUgraphExec *e, CUgraph g, void **err, char *log, size_t n) { mock_called("cuGraphInstantiate_v2");
@@ -1067,7 +1118,12 @@ MOCKAPI CUresult cuGraphInstantiate_v2(CUgraphExec *e, CUgraph g, void **err, ch
     return cuGraphInstantiateWithFlags(e, g, 0);
 }
 MOCKAPI CUresult cuGraphInstantiateWithParams(CUgraphExec *e, CUgraph g, void *params) { mock_called("cuGraphInstantiateWithParams"); (void)params; return cuGraphInstantiateWithFlags(e, g, 0); }
-MOCKAPI CUresult cuGraphLaunch(CUgraphExec e, CUstream s) { mock_called("cuGraphLaunch"); (void)e; (void)s; LOG("cuGraphLaunch"); return CUDA_SUCCESS; }
+MOCKAPI CUresult cuGraphLaunch(CUgraphExec e, CUstream s) { mock_called("cuGraphLaunch"); (void)s;
+    struct graph *x = (struct graph *)e;
+    LOG("cuGraphLaunch\tnodes=%d", x && x->src ? x->src->count : 0);
+    if (g_exec && x && x->src) graph_replay(x->src);
+    return CUDA_SUCCESS;
+}
 MOCKAPI CUresult cuGraphUpload(CUgraphExec e, CUstream s) { mock_called("cuGraphUpload"); (void)e; (void)s; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuGraphExecDestroy(CUgraphExec e) { mock_called("cuGraphExecDestroy"); (void)e; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuGraphGetNodes(CUgraph g, void **nodes, size_t *n) { mock_called("cuGraphGetNodes"); (void)g; (void)nodes; *n = 0; return CUDA_SUCCESS; }
@@ -1079,19 +1135,19 @@ MOCKAPI CUresult cuGraphExecUpdate_v2(CUgraphExec e, CUgraph g, void *info) { mo
 MOCKAPI CUresult cuModuleLoadData(struct module **m, const void *image) { mock_called("cuModuleLoadData");
     if (!image) return CUDA_ERROR_INVALID_VALUE;
     *m = module_new("cuModuleLoadData", image);
-    return CUDA_SUCCESS;
+    return g_exec ? exec_module_load(*m) : CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuModuleLoadDataEx(struct module **m, const void *image, unsigned n, int *opts, void **vals) { mock_called("cuModuleLoadDataEx");
     for (unsigned i = 0; i < n; i++) LOG("jit_option\t%d", opts[i]);
     (void)vals;
     if (!image) return CUDA_ERROR_INVALID_VALUE;
     *m = module_new("cuModuleLoadDataEx", image);
-    return CUDA_SUCCESS;
+    return g_exec ? exec_module_load(*m) : CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuModuleLoadFatBinary(struct module **m, const void *image) { mock_called("cuModuleLoadFatBinary");
     if (!image) return CUDA_ERROR_INVALID_VALUE;
     *m = module_new("cuModuleLoadFatBinary", image);
-    return CUDA_SUCCESS;
+    return g_exec ? exec_module_load(*m) : CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuModuleLoad(struct module **m, const char *path) { mock_called("cuModuleLoad");
     LOG("cuModuleLoad\t%s", path);
@@ -1104,17 +1160,29 @@ MOCKAPI CUresult cuModuleLoad(struct module **m, const char *path) { mock_called
     fread(buf, 1, (size_t)n, f);
     fclose(f);
     *m = module_new("cuModuleLoad", buf);
-    return CUDA_SUCCESS;
+    return g_exec ? exec_module_load(*m) : CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuModuleUnload(struct module *m) { mock_called("cuModuleUnload"); (void)m; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuModuleGetFunction(struct func **f, struct module *m, const char *name) { mock_called("cuModuleGetFunction");
     if (!m || m->magic != MAGIC_MOD) return CUDA_ERROR_INVALID_HANDLE;
     *f = module_func(m, name);
     LOG("cuModuleGetFunction\tmod=%d\t%s", m->id, name);
-    return CUDA_SUCCESS;
+    return g_exec ? exec_resolve(*f) : CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, struct module *m, const char *name) { mock_called("cuModuleGetGlobal_v2");
     if (!m || m->magic != MAGIC_MOD) return CUDA_ERROR_INVALID_HANDLE;
+    size_t xsize = 0;
+    void *xg = g_exec ? exec_global(m, name, &xsize) : NULL;
+    if (xg) {
+        if (dptr) *dptr = (CUdeviceptr)(uintptr_t)xg;
+        if (bytes) *bytes = xsize;
+        LOG("cuModuleGetGlobal\tmod=%d\t%s\tsize=%zu\tbuilt", m->id, name, xsize);
+        return CUDA_SUCCESS;
+    }
+    if (g_exec && m->x && !m->lazy) {
+        LOG("cuModuleGetGlobal\tmod=%d\t%s\tnot_found", m->id, name);
+        return CUDA_ERROR_NOT_FOUND;
+    }
     struct global *g = module_global(m, name);
     if (!g) {
         LOG("cuModuleGetGlobal\tmod=%d\t%s\tnot_found", m->id, name);
@@ -1135,14 +1203,14 @@ MOCKAPI CUresult cuLibraryLoadData(struct library **lib, const void *code, int *
     struct library *l = (struct library *)obj(MAGIC_LIB, sizeof(struct library));
     l->mod = module_new("cuLibraryLoadData", code);
     *lib = l;
-    return CUDA_SUCCESS;
+    return g_exec ? exec_module_load(l->mod) : CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuLibraryUnload(struct library *l) { mock_called("cuLibraryUnload"); (void)l; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuLibraryGetModule(struct module **m, struct library *l) { mock_called("cuLibraryGetModule"); *m = l->mod; return CUDA_SUCCESS; }
 MOCKAPI CUresult cuLibraryGetKernel(struct func **k, struct library *l, const char *name) { mock_called("cuLibraryGetKernel");
     *k = module_func(l->mod, name);
     LOG("cuLibraryGetKernel\tmod=%d\t%s", l->mod->id, name);
-    return CUDA_SUCCESS;
+    return g_exec ? exec_resolve(*k) : CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, struct library *l, const char *name) { mock_called("cuLibraryGetGlobal");
     return cuModuleGetGlobal_v2(dptr, bytes, l->mod, name);
@@ -1169,6 +1237,11 @@ static int func_attribute(struct func *f, int a) {
 }
 MOCKAPI CUresult cuFuncGetAttribute(int *v, int a, struct func *f) { mock_called("cuFuncGetAttribute"); *v = func_attribute(f, a); return CUDA_SUCCESS; }
 MOCKAPI CUresult cuFuncSetAttribute(struct func *f, int a, int v) { mock_called("cuFuncSetAttribute");
+    if (g_exec && a == 8 && f && f->static_shared + (size_t)v > g_shared_limit && !f->gs_variant) {
+        /* what HIP answers on a GPU whose blocks have 64 KiB (ZLUDA patch 0004 accepts it with a variant) */
+        LOG("exec\tmax_dynamic_shared_refused\t%s\t%d", f->name, v);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     if (a == 8) f->max_dyn_smem = v;
     if (a == 9) f->carveout = v;
     return CUDA_SUCCESS;
@@ -1194,7 +1267,8 @@ static const char *args_kind(void **params, void **extra, char *buf, size_t n) {
 }
 
 static CUresult launch(const char *api, struct func *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
-                       unsigned by, unsigned bz, unsigned smem, const char *args) {
+                       unsigned by, unsigned bz, unsigned smem, const char *args, CUstream s, void **params,
+                       void **extra) {
     if (!f || f->magic != MAGIC_FUNC) {
         LOG("%s\tINVALID_HANDLE", api);
         return CUDA_ERROR_INVALID_HANDLE;
@@ -1204,26 +1278,28 @@ static CUresult launch(const char *api, struct func *f, unsigned gx, unsigned gy
     if (n <= g_launch_log_limit)
         LOG("launch\t%s\tmod=%d\t%s\tgrid=%u,%u,%u\tblock=%u,%u,%u\tsmem=%u\t%s", api, f->mod ? f->mod->id : -1,
             f->name, gx, gy, gz, bx, by, bz, smem, args);
+    if (g_exec) {
+        unsigned grid[3] = {gx, gy, gz}, block[3] = {bx, by, bz};
+        return exec_launch(f, grid, block, smem, s, params, extra);
+    }
     return CUDA_SUCCESS;
 }
 MOCKAPI CUresult cuLaunchKernel(struct func *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,
                                 unsigned bz, unsigned smem, CUstream s, void **params, void **extra) { mock_called("cuLaunchKernel");
-    (void)s;
     char a[64];
-    return launch("cuLaunchKernel", f, gx, gy, gz, bx, by, bz, smem, args_kind(params, extra, a, sizeof a));
+    return launch("cuLaunchKernel", f, gx, gy, gz, bx, by, bz, smem, args_kind(params, extra, a, sizeof a), s, params, extra);
 }
 MOCKAPI CUresult cuLaunchCooperativeKernel(struct func *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
                                            unsigned by, unsigned bz, unsigned smem, CUstream s, void **params) { mock_called("cuLaunchCooperativeKernel");
-    (void)s;
     char a[64];
     return launch("cuLaunchCooperativeKernel", f, gx, gy, gz, bx, by, bz, smem,
-                  args_kind(params, NULL, a, sizeof a));
+                  args_kind(params, NULL, a, sizeof a), s, params, NULL);
 }
 struct launch_config { unsigned gx, gy, gz, bx, by, bz, smem; CUstream s; void *attrs; unsigned nattrs; };
 MOCKAPI CUresult cuLaunchKernelEx(const struct launch_config *c, struct func *f, void **params, void **extra) { mock_called("cuLaunchKernelEx");
     char a[64];
     return launch("cuLaunchKernelEx", f, c->gx, c->gy, c->gz, c->bx, c->by, c->bz, c->smem,
-                  args_kind(params, extra, a, sizeof a));
+                  args_kind(params, extra, a, sizeof a), c->s, params, extra);
 }
 
 MOCKAPI CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *n, struct func *f, int bs, size_t smem) { mock_called("cuOccupancyMaxActiveBlocksPerMultiprocessor");
