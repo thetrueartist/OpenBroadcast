@@ -5,9 +5,13 @@
  *
  *   vfx_harness.exe <runtime dir> <effect> [--mode N] [--strength F] [--width W] [--height H]
  *                   [--scale S] [--frames N] [--input image.ppm] [--save out_prefix]
- *                   [--composite 1]
+ *                   [--composite 1] [--mask matte.pgm]
  *
  * effect: GreenScreen | BackgroundBlur | Denoising | SuperRes | ArtifactReduction | Upscale
+ *
+ * --mask matte.pgm (BackgroundBlur): the matte to blur around, the size of the frame: the one a
+ * GreenScreen run saved, so that the blur is NVIDIA's own on NVIDIA's own matte. Without it the
+ * mask is the synthetic subject's ellipse.
  *
  * --composite 1 (GreenScreen): after segmentation, composite the frame over a background picture
  * (NvCVImage_Composite, background replacement) and over a constant colour
@@ -121,6 +125,18 @@ static int load_ppm(const char *path, unsigned char **px, unsigned *w, unsigned 
     unsigned char t = (*px)[3 * i]; (*px)[3 * i] = (*px)[3 * i + 2]; (*px)[3 * i + 2] = t;
   }
   return n == (size_t)(*w) * (*h) * 3;
+}
+
+/* A binary PGM (P5, 8 bit) of exactly w x h into rows of `pitch` bytes. */
+static int load_pgm(const char *path, unsigned char *px, size_t pitch, unsigned w, unsigned h) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  unsigned pw = 0, ph = 0;
+  int maxv = 0, ok = fscanf(f, "P5 %u %u %d", &pw, &ph, &maxv) == 3 && pw == w && ph == h && maxv == 255;
+  if (ok) fgetc(f);
+  for (unsigned y = 0; ok && y < h; ++y) ok = fread(px + (size_t)y * pitch, 1, w, f) == w;
+  fclose(f);
+  return ok;
 }
 
 /* Statistics of a CPU image: mean, min, max, count of NaN, over all components. */
@@ -237,7 +253,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: vfx_harness <runtime dir> <effect> [options]\n");
     return 2;
   }
-  const char *rt = argv[1], *effect = argv[2], *input = NULL, *save = NULL;
+  const char *rt = argv[1], *effect = argv[2], *input = NULL, *save = NULL, *mask = NULL;
   unsigned mode = 0, w = 640, h = 360, frames = 3;
   float strength = 0.5f, scale = 2.0f;
   int composite = 0;
@@ -251,6 +267,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--input")) input = argv[i + 1];
     else if (!strcmp(argv[i], "--save")) save = argv[i + 1];
     else if (!strcmp(argv[i], "--composite")) composite = atoi(argv[i + 1]);
+    else if (!strcmp(argv[i], "--mask")) mask = argv[i + 1];
   }
   SetDllDirectoryA(rt);
   HMODULE cv = LoadLibraryA("NVCVImage.dll"), vfx = LoadLibraryA("NVVideoEffects.dll");
@@ -335,7 +352,7 @@ int main(int argc, char **argv) {
     STEP("alloc CPU output", F.alloc(&dstCpu, w, h, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 1));
     STEP("upload source", F.transfer(&srcCpu, &srcGpu, 1.0f, stream, &tmp));
   } else if (!strcmp(effect, "BackgroundBlur")) {
-    /* the mask a green-screen pass would produce: the synthetic subject's ellipse */
+    /* the mask a green-screen pass produced (--mask), or the synthetic subject's ellipse */
     NvCVImage maskCpu;
     memset(&maskCpu, 0, sizeof maskCpu);
     STEP("alloc GPU source", F.alloc(&srcGpu, w, h, NVCV_BGR, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
@@ -348,6 +365,11 @@ int main(int argc, char **argv) {
         double dx = ((double)x - w * 0.5) / (w * 0.22), dy = ((double)y - h * 0.55) / (h * 0.38);
         ((unsigned char *)maskCpu.pixels)[(size_t)y * maskCpu.pitch + x] = dx * dx + dy * dy < 1.0 ? 255 : 0;
       }
+    if (mask) {
+      int loaded = load_pgm(mask, (unsigned char *)maskCpu.pixels, (size_t)maskCpu.pitch, w, h);
+      printf("{\"step\": \"load mask\", \"ok\": %s}\n", loaded ? "true" : "false");
+      if (!loaded) return 2;
+    }
     STEP("upload source", F.transfer(&srcCpu, &srcGpu, 1.0f, stream, &tmp));
     STEP("upload mask", F.transfer(&maskCpu, &maskGpu, 1.0f, stream, &tmp));
     F.dealloc(&maskCpu);
