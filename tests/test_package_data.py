@@ -48,3 +48,18 @@ def test_every_place_that_names_the_version_agrees():
     iss = (root / "installer" / "openbroadcast.iss").read_text(encoding="utf-8")
     assert re.search(r'#define AppVersion "([^"]+)"', iss).group(1) == APP_VERSION
     assert (root / "docs" / "release-notes" / f"{APP_VERSION}.md").is_file()
+
+
+def test_every_model_download_names_a_revision():
+    """A model's URL names the commit or release it comes from, not a branch: the files of a branch
+    change, and a build then stops at the SHA-256 check (the DeepFilterNet graphs, December 2026)."""
+    import re
+    from openbroadcast.core.models import MODELS
+    for m in MODELS.values():
+        assert len(m.sha256) == 64 and m.size > 0, m.key
+        assert "/resolve/main/" not in m.url and "/raw/main/" not in m.url, m.key
+        if "huggingface.co" in m.url:
+            assert re.search(r"/resolve/[0-9a-f]{40}/", m.url), m.key
+        else:
+            assert "/releases/download/" in m.url, m.key
+

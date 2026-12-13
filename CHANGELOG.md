@@ -39,6 +39,8 @@ Also:
 * Workflow jobs hand their builds to each other through the workflow cache; artifacts are kept three
   days and are no longer required (an account's artifact storage can be full).
 * `vfx_harness --mask` runs BackgroundBlur on a matte from a file (NVIDIA's own, from GreenScreen).
+* The open models are downloaded from a named revision of their repositories. They were pinned by
+  SHA-256 only, and the build stopped when the DeepFilterNet repository replaced its files.
 
 Checked without a GPU only.
 
