@@ -1,11 +1,17 @@
 """Runs the NVIDIA worker for the engine.
 
-When the inference mode wants NVIDIA's engine, the service starts the worker, loads NVIDIA's models
-in it in the background (the first load on an AMD GPU translates and compiles their GPU code, which
-can take minutes), and then hands the pipelines ready proxies through the factories in
-openbroadcast.nvidia. Until then a request for an NVIDIA effect raises with the current state, so
-each effect reports "loading" (and falls back, or, in NVIDIA only mode, does not run) instead of
-blocking the audio or video thread.
+When the inference mode wants NVIDIA's engine, the service starts the worker and hands the
+pipelines proxies through the factories in openbroadcast.nvidia. The worker is ready as soon as it
+answers: video and AR are then available, and each loads a model at its first use, in the
+background (openbroadcast/nvidia/worker/client.py). An audio model is loaded when an effect first
+asks for it, also in the background: the request raises Loading, the effect runs as its mode says
+meanwhile (OpenBroadcast's model, or nothing in NVIDIA only mode), and the pipelines are rebuilt
+when the model is in. A loaded audio model is kept when its effect is switched off, so switching
+it on again is immediate. The first load of a model on an AMD GPU translates and compiles its GPU
+code, which can take minutes; later loads take seconds.
+
+1.1.19 loaded three audio models before anything else was available: two and a half minutes on an
+RX 9070 XT during which every effect ran on OpenBroadcast's models, whatever was switched on.
 
 If the worker dies, requests raise with the reason; the service starts a new worker, at most three
 times in five minutes, so a runtime that crashes on start does not loop.
@@ -19,12 +25,12 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ...core.log import get_logger
-from .client import ARProxy, AudioProxy, LaunchSpec, VideoProxy, WorkerClient, WorkerError
+from .client import ARProxy, AudioProxy, LaunchSpec, Loading, VideoProxy, WorkerClient, WorkerError
 
 log = get_logger("nvidia.service")
 
-#: audio models loaded ahead of use, in this order
-PREWARM_AUDIO = ("noise_removal", "room_echo_removal", "noise_and_echo_removal")
+#: after an audio model failed to load, how long until it is tried again
+RETRY_AUDIO_AFTER = 60.0
 
 
 class NvidiaService:
@@ -39,7 +45,9 @@ class NvidiaService:
         self.detail = ""
         self.hello: dict = {}
         self.via = ""
-        self._audio: dict[str, list] = {}
+        self._audio: dict[str, list] = {}            # effect id -> loaded proxies nobody is using
+        self._audio_loading: set = set()
+        self._audio_failed: dict = {}                # effect id -> (why, when)
         self._video: Optional[VideoProxy] = None
         self._ar: Optional[ARProxy] = None
         self._lock = threading.RLock()
@@ -79,9 +87,10 @@ class NvidiaService:
                 old, self.client = self.client, None
                 stale = [p for lst in self._audio.values() for p in lst] + [self._video, self._ar]
                 self._audio, self._video, self._ar = {}, None, None
+                self._audio_loading, self._audio_failed = set(), {}
             for p in stale:
                 if p is not None:
-                    p.close()
+                    getattr(p, "destroy", p.close)()
             if old is not None:
                 old.stop()
             spec = self._launch()
@@ -91,22 +100,11 @@ class NvidiaService:
             log.info("NVIDIA worker started (%s): %s", spec.via, (self.hello or {}).get("cuda"))
             with self._lock:
                 self.client = client
-            self._set("loading", "loading NVIDIA's models (the first time on this GPU can take minutes)")
-            self._on_change()
-            if runtimes.get("afx"):
-                for eid in PREWARM_AUDIO:
-                    try:
-                        self._audio.setdefault(eid, []).append(AudioProxy(client, eid, runtimes["afx"]))
-                    except WorkerError as e:
-                        log.warning("NVIDIA %s did not load: %s", eid, e)
-                        self._audio.setdefault(eid, [])
-                        self._audio_error = str(e)
-                        if not client.alive():
-                            raise
+            # the live camera never waits for a model: its proxies load in the background
             if runtimes.get("vfx"):
-                self._video = VideoProxy(client, runtimes["vfx"])
+                self._video = VideoProxy(client, runtimes["vfx"], wait_for_loads=False)
             if runtimes.get("ar"):
-                self._ar = ARProxy(client, runtimes["ar"])
+                self._ar = ARProxy(client, runtimes["ar"], wait_for_loads=False)
             self._set("ready", f"running ({spec.via})")
         except Exception as e:  # noqa: BLE001
             reason = str(e) if isinstance(e, WorkerError) else f"{type(e).__name__}: {e}"
@@ -117,8 +115,9 @@ class NvidiaService:
         with self._lock:
             for lst in self._audio.values():
                 for p in lst:
-                    p.close()
+                    p.destroy()
             self._audio = {}
+            self._audio_loading, self._audio_failed = set(), {}
             for p in (self._video, self._ar):
                 if p is not None:
                     p.close()
@@ -140,15 +139,63 @@ class NvidiaService:
         return self.client
 
     def audio(self, effect_id: str):
+        """A loaded proxy for the effect, or Loading while its model is loaded in the background
+        (the pipelines are rebuilt through on_change when it is in)."""
         client = self._check()
+        runtime = self._runtimes().get("afx")
+        if not runtime:
+            raise WorkerError("NVIDIA's Audio Effects runtime is not set up (run the setup in Settings)")
         with self._lock:
             pool = self._audio.get(effect_id)
             if pool:
                 return pool.pop()
-        runtime = self._runtimes().get("afx")
-        if not runtime:
-            raise WorkerError("NVIDIA's Audio Effects runtime is not set up (run the setup in Settings)")
-        return AudioProxy(client, effect_id, runtime)
+            failed = self._audio_failed.get(effect_id)
+            if failed and time.monotonic() - failed[1] < RETRY_AUDIO_AFTER:
+                raise WorkerError(failed[0])
+            if effect_id not in self._audio_loading:
+                self._audio_loading.add(effect_id)
+                threading.Thread(target=self._load_audio, args=(client, effect_id, runtime),
+                                 name=f"nvidia-load-{effect_id}", daemon=True).start()
+        raise Loading(f"loading NVIDIA's {effect_id.replace('_', ' ')} model")
+
+    def _load_audio(self, client: WorkerClient, effect_id: str, runtime: str) -> None:
+        t0 = time.monotonic()
+        try:
+            proxy = AudioProxy(client, effect_id, runtime)
+            proxy.release = self._give_back
+            with self._lock:
+                if self.client is client:
+                    self._audio.setdefault(effect_id, []).append(proxy)
+                    self._audio_failed.pop(effect_id, None)
+                    proxy = None
+            if proxy is not None:                  # the worker was replaced meanwhile
+                proxy.destroy()
+                return
+            log.info("NVIDIA's %s model loaded in %.1f s", effect_id, time.monotonic() - t0)
+        except Exception as e:  # noqa: BLE001
+            why = str(e) if isinstance(e, WorkerError) else f"{type(e).__name__}: {e}"
+            log.warning("NVIDIA's %s model did not load after %.1f s: %s", effect_id, time.monotonic() - t0, why)
+            with self._lock:
+                self._audio_failed[effect_id] = (why, time.monotonic())
+        finally:
+            with self._lock:
+                self._audio_loading.discard(effect_id)
+        self._on_change()
+
+    def _give_back(self, proxy: AudioProxy) -> None:
+        """An effect is done with its proxy: the model stays loaded for whoever asks next."""
+        client = self.client
+        if client is not None and proxy.ch.client is client and client.alive():
+            try:
+                proxy.reset()
+            except WorkerError:
+                proxy.destroy()
+                return
+            with self._lock:
+                if self.client is client:
+                    self._audio.setdefault(proxy.effect_id, []).append(proxy)
+                    return
+        proxy.destroy()
 
     def video(self):
         self._check()

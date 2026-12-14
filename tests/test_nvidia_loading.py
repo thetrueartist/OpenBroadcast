@@ -1,0 +1,356 @@
+"""NVIDIA's models are loaded without the camera or the interface waiting for them, and a failure
+of NVIDIA's engine is temporary.
+
+On an RX 9070 XT, 1.1.19 stopped the camera for 37 to 52 s at the first use of each NVIDIA video
+effect (the video thread made the call that loaded the model), made every effect run on
+OpenBroadcast's models for the first two and a half minutes (three audio models were loaded before
+anything else was available), and after one failed call used OpenBroadcast's segmentation for the
+rest of the session. The worker here is the test stand-in: these tests are about who waits for what,
+not about inference.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from openbroadcast.core import engines
+from openbroadcast.nvidia.worker import client as wc
+from openbroadcast.nvidia.worker.client import ARProxy, LaunchSpec, Loading, VideoProxy, WorkerClient, WorkerError, default_command
+from openbroadcast.video import effects as vfx
+from openbroadcast.video import vision
+from openbroadcast.video.pipeline import EffectRunner
+
+ROOT = Path(__file__).resolve().parents[1]
+LOAD = 0.6            # seconds the stand-in takes to "load a model"
+
+
+@pytest.fixture
+def client(tmp_path):
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),
+                                          "OPENBROADCAST_WORKER_FAKE_LOAD": str(LOAD)}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    yield c
+    c.stop()
+
+
+def _frame(h=72, w=128, seed=1):
+    return np.random.default_rng(seed).integers(0, 255, (h, w, 3), dtype=np.uint8)
+
+
+def _until(fn, timeout=30.0):
+    """fn()'s result once it stops saying Loading."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return fn()
+        except Loading:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
+
+
+def test_a_live_call_does_not_wait_for_the_model(client):
+    v = VideoProxy(client, "unused", wait_for_loads=False)
+    f = _frame()
+    t0 = time.perf_counter()
+    with pytest.raises(Loading, match="GreenScreen"):
+        v.matte(f)
+    assert time.perf_counter() - t0 < LOAD / 3            # the load went on without the caller
+    assert v.loading() == "GreenScreen"
+    # while it loads, every call on the connection says so at once: nothing queues up behind the load
+    t0 = time.perf_counter()
+    for _ in range(5):
+        with pytest.raises(Loading):
+            v.denoise(f, 1.0)
+    assert time.perf_counter() - t0 < LOAD / 3
+    m = _until(lambda: v.matte(f))
+    assert m.shape == f.shape[:2] and v.loading() is None
+    t0 = time.perf_counter()
+    v.matte(f)                                             # loaded: answered within a frame
+    assert time.perf_counter() - t0 < LOAD / 3
+    v.close()
+
+
+def test_the_load_uses_its_own_copy_of_the_frame(client):
+    """The caller's frame is the camera's buffer and changes under the load."""
+    v = VideoProxy(client, "unused", wait_for_loads=False)
+    f = _frame()
+    with pytest.raises(Loading):
+        v.denoise(f, 1.0)
+    f[:] = 0                                               # the camera moves on
+    out = _until(lambda: v.denoise(f, 1.0))
+    assert np.array_equal(out, f // 2)
+    v.close()
+
+
+def test_a_setting_that_needs_another_model_loads_it_in_the_background_too(client):
+    v = VideoProxy(client, "unused", wait_for_loads=False)
+    f = _frame()
+    _until(lambda: v.matte(f, 0))
+    with pytest.raises(Loading):                           # the other GreenScreen model
+        v.matte(f, 1)
+    _until(lambda: v.matte(f, 1))
+    t0 = time.perf_counter()
+    v.matte(f, 0)
+    v.matte(f, 1)                                          # both stay known: no load on going back
+    assert time.perf_counter() - t0 < LOAD / 3
+    with pytest.raises(Loading):                           # another frame size is another load
+        v.matte(_frame(36, 64))
+    v.close()
+
+
+def test_a_chain_needs_every_model_of_its_steps(client):
+    v = VideoProxy(client, "unused", wait_for_loads=False)
+    f = _frame()
+    steps = [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}), ("blur", {"strength": 0.5})]
+    with pytest.raises(Loading, match="Denoising, GreenScreen"):
+        v.chain(f, steps)
+    out, _ = _until(lambda: v.chain(f, steps))
+    assert out.shape == f.shape
+    # what the chain loaded, the single calls have too
+    t0 = time.perf_counter()
+    v.matte(f, 0)
+    v.denoise(f, 1.0)
+    assert time.perf_counter() - t0 < LOAD / 3
+    v.close()
+
+
+def test_a_caller_that_is_not_live_waits_for_the_load(client):
+    """The hardware test and anything that is not the live camera: the call returns the result."""
+    v = VideoProxy(client, "unused")
+    f = _frame()
+    t0 = time.perf_counter()
+    assert v.matte(f).shape == f.shape[:2]
+    assert time.perf_counter() - t0 >= LOAD * 0.9
+    a = ARProxy(client, "unused")
+    assert a.face_boxes(f) == [(10.0, 20.0, 30.0, 40.0)]
+    v.close()
+    a.close()
+
+
+def test_a_load_that_fails_is_reported_and_tried_again_later(client, monkeypatch):
+    v = VideoProxy(client, "unused", wait_for_loads=False)
+    f = _frame()
+    with pytest.raises(Loading):
+        v.matte(f, 7)                                      # the stand-in has no model for mode 7
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            v.matte(f, 7)
+        except Loading:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        except WorkerError as e:
+            assert "no model for mode 7" in str(e)
+            break
+    for _ in range(3):                                     # not loaded again with every frame
+        with pytest.raises(WorkerError, match="no model for mode 7"):
+            v.matte(f, 7)
+    assert v.loading() is None
+    monkeypatch.setattr(wc, "RETRY_LOAD_AFTER", 0.0)       # ... but again after a while
+    with pytest.raises(Loading):
+        v.matte(f, 7)
+    _until(lambda: v.matte(f, 0))                          # and the connection still works
+    v.close()
+
+
+def test_a_background_picture_is_sent_once(client):
+    v = VideoProxy(client, "unused")
+    f, bg = _frame(), _frame(seed=2)
+    steps = [("matte", {"mode": 0}), ("composite", {})]
+    sent = []
+    real = v.ch.call
+
+    def call(oid, method, arrays=(), *a, **k):
+        sent.append(len(arrays))
+        return real(oid, method, arrays, *a, **k)
+    monkeypatch_call = pytest.MonkeyPatch()
+    monkeypatch_call.setattr(v.ch, "call", call)
+    try:
+        for _ in range(3):
+            out, _ = v.chain(f, steps, background=bg)
+            assert np.array_equal(out, bg)                 # the stand-in's composite is the background
+        assert sent == [2, 1, 1]                           # the picture went with the first frame only
+        other = _frame(seed=3)
+        out, _ = v.chain(f, steps, background=other)       # another picture is sent
+        assert np.array_equal(out, other) and sent[-1] == 2
+    finally:
+        monkeypatch_call.undo()
+    v.close()
+
+
+def test_the_worker_accounts_for_its_frames(client):
+    v = VideoProxy(client, "unused")
+    f = _frame()
+    for _ in range(4):
+        v.denoise(f, 1.0)
+    st = v.stats()
+    assert st["frames"] == 4 and "upload" in st
+    assert v.stats()["frames"] == 0
+    v.close()
+
+
+# -- the pipeline --------------------------------------------------------------------------------------
+
+class _Maxine:
+    """NVIDIA's video engine as the pipeline sees it: loading for the first `loading` calls, then
+    working, or failing while `broken`."""
+    SUPERRES_SCALES = (4 / 3, 1.5, 2.0, 3.0, 4.0)
+
+    def __init__(self, loading=0):
+        self.loading_calls = loading
+        self.broken = False
+        self.calls: list = []
+
+    def _gate(self, name):
+        self.calls.append(name)
+        if self.broken:
+            raise RuntimeError(f"{name}: CUDA_ERROR_LAUNCH_FAILED")
+        if self.loading_calls > 0:
+            self.loading_calls -= 1
+            raise Loading("loading NVIDIA's GreenScreen (1 s)")
+
+    def matte(self, frame, mode=0):
+        self._gate("matte")
+        return np.full(frame.shape[:2], 1.0, np.float32)
+
+    def blur(self, frame, matte, strength):
+        self._gate("blur")
+        return np.full_like(frame, 7)
+
+    def denoise(self, frame, strength):
+        self._gate("denoise")
+        return np.full_like(frame, 9)
+
+    def chain(self, frame, steps, background=None, want_matte=False):
+        self._gate("chain")
+        return np.full_like(frame, 7), None
+
+    def close(self):
+        pass
+
+
+def _runner(maxine, strict: bool, monkeypatch) -> EffectRunner:
+    r = EffectRunner(realtime=True)
+    r.hub.nvidia_requested, r.hub.strict = True, strict
+    r.hub.maxine = maxine
+    # OpenBroadcast's own segmentation, as a constant matte (no model files in the tests)
+    monkeypatch.setattr(r.hub, "segment", lambda frame, mode: (_ for _ in ()).throw(engines.StrictRefusal("strict"))
+                        if strict else np.full((18, 32), 0.5, np.float32))
+    return r
+
+
+def test_while_nvidias_model_loads_the_open_one_runs_and_then_nvidias_takes_over(monkeypatch):
+    """NVIDIA preferred: the effect is on from the first frame, on OpenBroadcast's model, says that
+    NVIDIA's is loading, and NVIDIA's runs once it is in. The engine is never dropped."""
+    m = _Maxine(loading=6)
+    r = _runner(m, False, monkeypatch)
+    r.update({"background_blur": {"strength": 0.7}})
+    f = _frame()
+    out, _ = r.process(f.copy())
+    info = r.engine_info()["background_blur"]
+    assert info["engine"] == engines.OPEN and "GreenScreen" in info["loading"]
+    assert engines.describe(info)[1] == "loading"
+    assert not np.array_equal(out, f)                      # blurred by OpenBroadcast's meanwhile
+    assert r.hub.maxine is m
+    for _ in range(4):
+        out, _ = r.process(f.copy())
+    info = r.engine_info()["background_blur"]
+    assert info["engine"] == engines.NVIDIA and not info.get("loading"), info
+    assert np.all(out == 7)
+
+
+def test_in_nvidia_only_mode_the_frame_passes_while_the_model_loads(monkeypatch):
+    m = _Maxine(loading=4)
+    r = _runner(m, True, monkeypatch)
+    r.update({"background_blur": {"strength": 0.7}, "video_noise_removal": {"strength": 1.0}})
+    f = _frame()
+    out, _ = r.process(f.copy())
+    assert np.array_equal(out, f)                          # nothing substitutes for NVIDIA's model
+    info = r.engine_info()
+    assert all(i["engine"] == engines.FAILED and i["loading"] for i in info.values()), info
+    assert engines.describe(info["background_blur"])[1] == "loading"
+    for _ in range(4):
+        out, _ = r.process(f.copy())
+    assert all(i["engine"] == engines.NVIDIA for i in r.engine_info().values()), r.engine_info()
+    assert np.all(out == 7)
+
+
+def test_a_failure_of_nvidias_engine_is_tried_again(monkeypatch):
+    """One failed call does not put the effect on OpenBroadcast's model for the rest of the session."""
+    m = _Maxine()
+    r = _runner(m, False, monkeypatch)
+    r.update({"background_blur": {"strength": 0.7}})
+    f = _frame()
+    r.process(f.copy())
+    assert r.engine_info()["background_blur"]["engine"] == engines.NVIDIA
+    m.broken = True
+    out, _ = r.process(f.copy())
+    info = r.engine_info()["background_blur"]
+    assert info["engine"] == engines.OPEN and "CUDA_ERROR_LAUNCH_FAILED" in info["fallback"], info
+    assert r.hub.maxine is m                               # still there
+    n = len(m.calls)
+    for _ in range(5):
+        r.process(f.copy())
+    assert len(m.calls) == n                               # and not hammered with every frame meanwhile
+    m.broken = False
+    monkeypatch.setattr(EffectRunner, "RETRY_AFTER", 0.0)
+    monkeypatch.setattr(vfx.VideoEffect, "RETRY_AFTER", 0.0)
+    r.hub.matte_retry_at = 0.0
+    out, _ = r.process(f.copy())
+    assert r.engine_info()["background_blur"]["engine"] == engines.NVIDIA
+    assert np.all(out == 7)
+
+
+def test_a_background_effect_alone_is_one_call(monkeypatch):
+    """Blur on its own is a matte and a blur: one chain call, not a call for each with the frame
+    uploaded twice."""
+    m = _Maxine()
+    r = _runner(m, True, monkeypatch)
+    r.update({"background_blur": {"strength": 0.7}})
+    f = _frame()
+    for _ in range(3):
+        r.process(f.copy())
+    assert m.calls == ["chain"] * 3
+    assert r.engine_info()["background_blur"]["engine"] == engines.NVIDIA
+
+
+def test_noise_removal_alone_is_still_one_call(monkeypatch):
+    m = _Maxine()
+    r = _runner(m, True, monkeypatch)
+    r.update({"video_noise_removal": {"strength": 1.0}})
+    r.process(_frame())
+    assert m.calls == ["denoise"]
+
+
+# -- audio ---------------------------------------------------------------------------------------------
+
+def test_while_the_combined_audio_model_loads_the_single_ones_are_not_loaded(monkeypatch):
+    """Noise and echo removal together use NVIDIA's combined model. While it loads, the two effects
+    wait for it: asking for the two single models as well would load three models to use one."""
+    from openbroadcast import nvidia
+    from openbroadcast.audio import effects as afx
+    from openbroadcast.core import catalog
+    asked: list = []
+
+    def factory(effect_id):
+        asked.append(effect_id)
+        raise Loading(f"loading NVIDIA's {effect_id.replace('_', ' ')} model")
+    monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
+    nvidia.set_factories(audio=factory)
+    try:
+        chain = afx.AudioChain(catalog.MICROPHONE, allow_download=False, engine="nvidia", strict=True)
+        chain.update({"noise_removal": {"strength": 1.0}, "room_echo_removal": {"strength": 1.0}})
+        assert asked == ["noise_and_echo_removal"]
+        info = chain.backend_info()
+        assert set(info) == {"noise_removal", "room_echo_removal"}
+        assert all(i["engine"] == engines.FAILED and "noise and echo" in i["loading"] for i in info.values()), info
+        x = np.ones(480, np.float32)
+        assert np.array_equal(chain.process(x), x)         # NVIDIA only: passes unchanged meanwhile
+    finally:
+        nvidia.set_factories()

@@ -116,7 +116,24 @@ def test_unpack_rejects_descriptions_outside_the_buffer():
             protocol.unpack(buf, [spec])
 
 
-def test_service_loads_ahead_and_restarts_after_a_crash(tmp_path):
+def _audio_when_loaded(svc, effect_id: str, timeout: float = 60.0):
+    """The service's proxy for an audio effect, asking as the pipelines do until its model is in."""
+    from openbroadcast.nvidia.worker.client import Loading
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return svc.audio(effect_id)
+        except Loading:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
+
+
+def test_service_loads_on_demand_and_restarts_after_a_crash(tmp_path):
+    """The worker is ready as soon as it answers, with video available at once. An audio model is
+    loaded when it is first asked for, in the background: the request says Loading, the service
+    says when it is in, and a model given back stays loaded."""
+    from openbroadcast.nvidia.worker.client import Loading
     from openbroadcast.nvidia.worker.service import NvidiaService
     changes = []
     svc = NvidiaService(_spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None},
@@ -128,8 +145,16 @@ def test_service_loads_ahead_and_restarts_after_a_crash(tmp_path):
     while svc.state not in ("ready", "failed") and time.monotonic() < deadline:
         time.sleep(0.05)
     assert svc.state == "ready", svc.detail
-    p = svc.audio("noise_removal")
+    video = svc.video()                                  # there without waiting for any audio model
+    assert video.wait_for_loads is False                 # and the live camera's proxy never waits for a load
+    seen = len(changes)
+    with pytest.raises(Loading, match="noise removal"):
+        svc.audio("noise_removal")
+    p = _audio_when_loaded(svc, "noise_removal")
+    assert len(changes) > seen                           # the pipelines were told it is in
     assert np.allclose(p.process(np.ones(480, np.float32)), 0.5)
+    p.close()                                            # switched off: back to the service, still loaded
+    assert svc.audio("noise_removal") is p
     with pytest.raises(WorkerError, match="AR runtime is not set up"):
         svc.ar()
     svc.client.proc.kill()
@@ -140,7 +165,8 @@ def test_service_loads_ahead_and_restarts_after_a_crash(tmp_path):
     while svc.state != "ready" and time.monotonic() < deadline:
         time.sleep(0.05)
     assert svc.state == "ready"
-    assert np.allclose(svc.audio("room_echo_removal").process(np.ones(480, np.float32)), 0.5)
+    q = _audio_when_loaded(svc, "room_echo_removal")
+    assert np.allclose(q.process(np.ones(480, np.float32)), 0.5)
     svc.stop()
     assert changes
 
@@ -185,9 +211,19 @@ def test_engine_routes_nvidia_effects_through_the_worker(tmp_path, monkeypatch):
             time.sleep(0.05)
         assert e.nvidia.state == "ready", e.nvidia.detail
         assert e.nvidia.status()["via"] == "direct"
-        chain = AudioChain(catalog.MICROPHONE, allow_download=False, engine="nvidia")
-        chain.update({"noise_removal": {"strength": 1.0}})
-        info = chain.backend_info()["noise_removal"]
+        # the model is loaded in the background: the effect says loading (and OpenBroadcast's runs),
+        # then NVIDIA's runs
+        deadline = time.monotonic() + 60
+        while True:
+            chain = AudioChain(catalog.MICROPHONE, allow_download=False, engine="nvidia")
+            chain.update({"noise_removal": {"strength": 1.0}})
+            info = chain.backend_info()["noise_removal"]
+            if info["engine"] == engines.NVIDIA or time.monotonic() > deadline:
+                break
+            assert info["engine"] == engines.OPEN and "noise removal" in info["loading"], info
+            assert engines.describe(info)[1] == "loading"
+            chain.reload()
+            time.sleep(0.05)
         assert info["engine"] == engines.NVIDIA and "not NVIDIA" in info["detail"]   # the stand-in says so
         st.update_settings(inference_mode="open_only")
         e._on_state("settings", {"inference_mode": "open_only"})

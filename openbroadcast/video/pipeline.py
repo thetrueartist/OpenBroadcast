@@ -22,8 +22,9 @@ log = get_logger("video.pipeline")
 class EffectRunner:
     """Applies the enabled camera effects (except frame generation) to frames."""
 
-    #: the NVIDIA engine a chain failed on (chains are not tried on it again)
+    #: (the NVIDIA engine a chain failed on, when): chains are tried on it again after RETRY_AFTER s
     _chain_failed = None
+    RETRY_AFTER = 20.0
 
     def __init__(self, hub: Optional[VisionHub] = None, realtime: bool = True):
         self.hub = hub or VisionHub()
@@ -84,7 +85,9 @@ class EffectRunner:
         for eid, eff in effs:
             if eid in chained:
                 continue
-            if eid in groups:                       # a run of NVIDIA effects, in one GPU pass
+            # a run of NVIDIA effects, in one GPU pass; a lone background effect only while no other
+            # effect has made the matte for this frame already (it then needs one call, not two)
+            if eid in groups and (len(groups[eid]) > 1 or not ctx._mask_done):
                 ctx.frame = out
                 done = self._run_chain(groups[eid], ctx)
                 if done:
@@ -103,6 +106,8 @@ class EffectRunner:
                 if res is not None:
                     out = res
                 ctx.frame = out
+            except engines.StrictLoading as e:       # NVIDIA only, its model still loading
+                eff.last_engine = engines.loading(str(e))
             except fx.StrictRefusal as e:
                 eff.last_engine = engines.failed(str(e))
             except Exception as e:  # noqa: BLE001
@@ -120,8 +125,10 @@ class EffectRunner:
                  "video_super_resolution")
 
     def _chain_groups(self, effs: list) -> dict:
-        """{first effect id: [(id, effect), ...]} for each run of two or more consecutive effects
-        NVIDIA's runtime can run back to back on the GPU, when its runtime offers chain()."""
+        """{first effect id: [(id, effect), ...]} for each run of consecutive effects NVIDIA's
+        runtime can run back to back on the GPU, when its runtime offers chain(): two or more
+        effects, or one background effect, which is a matte and a blur or compositing step (two
+        calls to the worker, and the frame uploaded twice, when it is not chained)."""
         maxine = getattr(self.hub, "maxine", None)
         if maxine is None or not hasattr(maxine, "chain"):
             return {}
@@ -130,7 +137,7 @@ class EffectRunner:
             if eid in self.CHAINABLE:
                 cur.append((eid, eff))
                 continue
-            if len(cur) >= 2:
+            if len(cur) >= 2 or (cur and isinstance(cur[0][1], fx.Background)):
                 groups[cur[0][0]] = cur
             cur = []
         return groups
@@ -143,8 +150,11 @@ class EffectRunner:
         maxine = getattr(self.hub, "maxine", None)
         frame = ctx.frame
         h, w = frame.shape[:2]
+        failed = self._chain_failed
+        if failed is not None and failed[0] is maxine and time.monotonic() - failed[1] < self.RETRY_AFTER:
+            return set()
         plan = [(eid, eff, eff.chain_steps(w, h)) for eid, eff in group]
-        if maxine is None or any(p is None for _, _, p in plan) or self._chain_failed is maxine:
+        if maxine is None or any(p is None for _, _, p in plan):
             return set()
         steps = [st for _, _, p in plan for st in p["steps"]]
         background = next((p["background"] for _, _, p in plan if p.get("background") is not None), None)
@@ -153,11 +163,16 @@ class EffectRunner:
         t0 = time.perf_counter()
         try:
             out, matte = maxine.chain(frame, steps, background=background, want_matte=want_matte)
+        except engines.NotReady:
+            return set()            # a model is loading: each effect says so on its own, this frame
         except Exception as e:  # noqa: BLE001
-            # not tried again on this engine (each effect then runs, and reports, on its own)
-            self._chain_failed = maxine
-            log.warning("NVIDIA chain failed (%s); running the effects one at a time", e)
+            # each effect then runs, and reports, on its own; the chain is tried again after a while
+            if failed is None or failed[0] is not maxine:
+                log.warning("NVIDIA chain failed (%s); running the effects one at a time and trying the "
+                            "chain again in %d s", e, self.RETRY_AFTER)
+            self._chain_failed = (maxine, time.monotonic())
             return set()
+        self._chain_failed = None
         if resize is not None:
             out = cv2.resize(out, resize, interpolation=cv2.INTER_LANCZOS4)
         names = ", ".join(p["detail"].split(",")[0] for _, _, p in plan)
@@ -267,11 +282,41 @@ class VideoPipeline:
         self.running = False
 
     # ------------------------------------------------------------ threads
+    #: seconds between lines in the log that say how the camera is doing
+    LOG_EVERY = 15.0
+
+    def _log_timings(self) -> None:
+        """One line in the application's log (and so in a hardware test export): the camera's mode,
+        the frames a second in and out, the time of a frame and of each effect, the engine of
+        each, and where NVIDIA's worker says its frames' time went."""
+        if self.bypass or not self.runner.enabled_ids:
+            return
+        try:
+            hub = self.runner.hub
+            info = self.runner.engine_info()
+            effects = ", ".join(
+                f"{eid} {self.runner.timings.get(eid, 0.0):.1f} ms ["
+                + (("loading: " + str(i["loading"])) if i.get("loading") else i.get("engine", "?")
+                   + (f": {i.get('fallback') or i.get('error')}" if i.get("fallback") or i.get("error") else ""))
+                + "]" for eid, i in info.items())
+            worker = []
+            for name, rt in (("video", getattr(hub, "maxine", None)), ("AR", getattr(hub, "maxine_ar", None))):
+                stats = rt.stats() if rt is not None and hasattr(rt, "stats") else None
+                if stats and stats.get("frames"):
+                    worker.append(f"{name} " + ", ".join(f"{k} {v:g}" for k, v in stats.items()))
+            log.info("camera %dx%d@%.0f: %.1f fps in, %.1f fps out, %.1f ms a frame; %s%s",
+                     self.capture.width, self.capture.height, self.capture.fps, self.stats["inFps"],
+                     self.stats["outFps"], self.stats["procMs"], effects,
+                     ("; NVIDIA worker, ms a frame: " + "; ".join(worker)) if worker else "")
+        except Exception:  # noqa: BLE001  (a diagnostic must not stop the camera)
+            log.debug("camera timings not logged", exc_info=True)
+
     def _loop(self):
         seq = 0
         prev_out: Optional[np.ndarray] = None
         n_in = 0
         t_stat = time.monotonic()
+        t_log = time.monotonic()
         while not self._stop.is_set():
             if not self.capture.is_open:
                 w, h = self.placeholder_size
@@ -309,6 +354,9 @@ class VideoPipeline:
                 self.stats["inFps"] = n_in / (now - t_stat)
                 n_in = 0
                 t_stat = now
+            if now - t_log >= self.LOG_EVERY:
+                t_log = now
+                self._log_timings()
 
     def _schedule(self, frames: list, alpha, raw, out_fps: float, span: float):
         now = time.monotonic()

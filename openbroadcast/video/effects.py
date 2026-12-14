@@ -55,21 +55,38 @@ class VideoEffect:
     last_engine: Optional[dict] = None
     #: set by the runner in NVIDIA only mode
     _strict = False
-    #: (NVIDIA engine object, error) once a call on it failed: that engine is not called again
+    #: (NVIDIA engine object, error, when) once a call on it failed: that engine is not called on
+    #: every frame again, and is asked once more after RETRY_AFTER seconds
     _nv_failed: Optional[tuple] = None
+    RETRY_AFTER = 20.0
+    #: what NVIDIA's engine is loading for this effect, for the frame being processed
+    _nv_loading: Optional[str] = None
 
     def nvidia(self, rt):
         """`rt` (hub.maxine or hub.maxine_ar) if this effect should call it, else None. After a call
-        failed, the same engine is not called on every frame again; a new one (after the worker
-        restarted or a setting changed) is tried."""
-        if rt is None or (self._nv_failed is not None and self._nv_failed[0] is rt):
+        failed, the same engine is left alone for a while and then tried again; a new engine (after
+        the worker restarted or a setting changed) is tried at once."""
+        self._nv_loading = None
+        if rt is None:
             return None
+        if self._nv_failed is not None and self._nv_failed[0] is rt:
+            if time.monotonic() - self._nv_failed[2] < self.RETRY_AFTER:
+                return None
+            self._nv_failed = None
         return rt
 
     def nvidia_failed(self, rt, what: str, e: Exception) -> Exception:
-        """A failed call on `rt`: logged once, and that engine is not called again by this effect."""
-        self._nv_failed = (rt, e)
-        log.warning("NVIDIA %s failed (%s); using OpenBroadcast's until NVIDIA's engine is reloaded", what, e)
+        """A call on `rt` that did not give a result. While NVIDIA's model loads (NotReady) that is
+        not a failure: the effect says so and asks again with the next frame. Anything else is
+        logged, and the engine is asked again after RETRY_AFTER seconds."""
+        if isinstance(e, engines.NotReady):
+            self._nv_loading = str(e)
+            return e
+        first = self._nv_failed is None or str(self._nv_failed[1]) != str(e)
+        self._nv_failed = (rt, e, time.monotonic())
+        if first:
+            log.warning("NVIDIA %s failed (%s); using OpenBroadcast's and trying NVIDIA's again in %d s",
+                        what, e, self.RETRY_AFTER)
         return e
 
     def chain_steps(self, w: int, h: int) -> Optional[dict]:
@@ -99,6 +116,8 @@ class VideoEffect:
             rt = getattr(hub, "maxine_ar" if ar else "maxine", None)
             if rt is not None and self._nv_failed[0] is rt:
                 err = self._nv_failed[1]
+        if isinstance(err, engines.NotReady):
+            return str(err)
         if err is not None:
             return f"NVIDIA call failed: {type(err).__name__}: {err}"
         if self.nvidia_none:
@@ -107,9 +126,11 @@ class VideoEffect:
         return why or "NVIDIA's runtime is not loaded"
 
     def used(self, engine: str, detail: str, fallback: Optional[str] = None) -> None:
+        loading, self._nv_loading = self._nv_loading, None
         if engine == engines.OPEN and fallback and self._strict:
-            raise StrictRefusal(fallback)
-        self.last_engine = engines.info(engine, detail, fallback)
+            raise (engines.StrictLoading(loading) if loading else StrictRefusal(fallback))
+        self.last_engine = (engines.loading(loading, detail) if loading and engine == engines.OPEN
+                            else engines.info(engine, detail, fallback))
 
     def engine_info(self, hub) -> dict:
         """The engine of the last frame, or, before the first frame, the one that would run."""
@@ -752,6 +773,9 @@ class Background(VideoEffect):
         inv = 1.0 - a
         fg = frame
         maxine = self.nvidia(getattr(ctx.hub, "maxine", None))
+        if ctx.mask_loading:                  # the matte's model is loading: NVIDIA's blur and
+            self._nv_loading = ctx.mask_loading     # compositing wait for it with this frame
+            maxine = None
         err = None
         if self.effect_id == "background_blur" and maxine is not None:
             try:   # NVIDIA's BackgroundBlur composites the frame itself
@@ -780,9 +804,9 @@ class Background(VideoEffect):
             except Exception as e:  # noqa: BLE001
                 err = self.nvidia_failed(maxine, "compositing", e)
         seg = {"rvm": "RVM", "modnet": "MODNet"}.get(ctx.hub.segmenter_backend, ctx.hub.segmenter_backend)
-        matte = "NVIDIA GreenScreen matte, " if ctx.hub.maxine is not None else f"{seg} matte, "
+        matte = "NVIDIA GreenScreen matte, " if ctx.mask_from_nvidia else f"{seg} matte, "
         self.used(engines.OPEN, matte + "OpenBroadcast compositing",
-                  self.why_not_nvidia(ctx.hub, err))
+                  self._nv_loading or getattr(ctx.hub, "matte_failed", None) or self.why_not_nvidia(ctx.hub, err))
         if self.effect_id == "background_blur":
             bg = np.clip(self._blur(frame, m), 0, 255).astype(np.uint8)
         elif self.effect_id == "background_replace":

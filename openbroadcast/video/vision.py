@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -241,6 +242,12 @@ class VisionContext:
         self._faces = None
         self._mesh_done = False
         self.alpha: Optional[np.ndarray] = None  # set by background removal
+        #: whether this frame's matte is NVIDIA's (GreenScreen) or OpenBroadcast's segmentation
+        self.mask_from_nvidia = False
+        #: why NVIDIA's matte was not used for this frame while its model loads, if that is why
+        self.mask_loading: Optional[str] = None
+        #: NVIDIA only mode: why this frame has no matte, for every effect that asks for one
+        self._mask_refused: Optional[Exception] = None
 
     def rebind(self, frame: np.ndarray) -> None:
         """The frame changed (e.g. after an effect); masks must be recomputed
@@ -248,6 +255,7 @@ class VisionContext:
         self.frame = frame
         self._mask = None
         self._mask_done = False
+        self._mask_refused = None
 
     def remap_faces(self, M: np.ndarray) -> None:
         """Apply a 2x3 affine (e.g. auto-frame crop) to cached face geometry."""
@@ -267,22 +275,44 @@ class VisionContext:
         self._mesh_done = all(f.mesh is not None for f in self._faces[:1])
 
     def mask(self, mode: Optional[str] = None) -> Optional[np.ndarray]:
+        if self._mask_refused is not None:
+            raise self._mask_refused
+        try:
+            return self._make_mask(mode)
+        except engines.StrictRefusal as e:
+            self._mask_refused = e
+            raise
+
+    def _make_mask(self, mode: Optional[str]) -> Optional[np.ndarray]:
         if not self._mask_done:
             self._mask_done = True
-            maxine = self.hub.maxine
+            hub = self.hub
+            maxine = hub.maxine if time.monotonic() >= hub.matte_retry_at else None
             if maxine is not None:
                 try:   # NVIDIA's matte is full resolution and already refined
                     self._mask = maxine.matte(self.frame, 1 if mode == "performance" else 0)
+                    self.mask_from_nvidia = True
+                    hub.matte_failed = None
                     return self._mask
+                except engines.NotReady as e:        # its model is loading: not a failure
+                    self.mask_loading = str(e)
+                    if engines.strict(hub):
+                        raise engines.StrictLoading(str(e)) from None
                 except Exception as e:  # noqa: BLE001
+                    # NVIDIA's engine stays: it is asked again after a while. 1.1.19 dropped it for
+                    # the rest of the session at the first failure, whatever the failure was.
                     why = f"NVIDIA GreenScreen failed: {type(e).__name__}: {e}"
-                    self.hub.set_maxine(None)
-                    self.hub.maxine_unavailable = why
-                    if engines.strict(self.hub):     # NVIDIA only: no open segmentation instead
-                        log.warning("%s; NVIDIA only mode, so no matte", why)
-                        raise engines.StrictRefusal(why)
-                    log.warning("%s; using OpenBroadcast's segmentation", why)
-            low = self.hub.segment(self.frame, mode)
+                    hub.matte_retry_at = time.monotonic() + hub.RETRY_AFTER
+                    if why != hub.matte_failed:
+                        log.warning("%s; %s, and trying NVIDIA's again in %d s", why,
+                                    "NVIDIA only mode, so no matte" if engines.strict(hub)
+                                    else "using OpenBroadcast's segmentation", hub.RETRY_AFTER)
+                    hub.matte_failed = why
+                    if engines.strict(hub):          # NVIDIA only: no open segmentation instead
+                        raise engines.StrictRefusal(why) from None
+            elif hub.maxine is not None and engines.strict(hub):
+                raise engines.StrictRefusal(hub.matte_failed or "NVIDIA GreenScreen failed")
+            low = hub.segment(self.frame, mode)
             self._mask = refine_mask(self.frame, low) if low is not None else None
         return self._mask
 
@@ -325,6 +355,12 @@ class VisionHub:
         self.maxine_unavailable: Optional[str] = None
         self.maxine_ar_unavailable: Optional[str] = None
         self._retired: list = []
+        #: NVIDIA's matte after a failed call: why, and when it is asked again
+        self.matte_failed: Optional[str] = None
+        self.matte_retry_at = 0.0
+
+    #: seconds until NVIDIA's engine is asked again after a call on it failed
+    RETRY_AFTER = 20
 
     def set_maxine(self, maxine) -> None:
         """Swap the NVIDIA engine. The old one is closed by the pipeline thread at its next frame
@@ -332,6 +368,8 @@ class VisionHub:
         with self._lock:
             if self.maxine is not None and self.maxine is not maxine:
                 self._retired.append(self.maxine)
+            if self.maxine is not maxine:
+                self.matte_failed, self.matte_retry_at = None, 0.0
             self.maxine = maxine
 
     def set_maxine_ar(self, maxine_ar) -> None:

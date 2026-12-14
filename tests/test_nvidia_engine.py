@@ -198,7 +198,21 @@ int NvCVImage_Alloc(Img *im, unsigned w, unsigned h, int f, int t, unsigned layo
   size_t bytes = (size_t)w * pb * h * (layout ? ncomp(f) : 1);
   void *p = calloc(1, bytes); NvCVImage_Init(im, w, h, w * pb, p, f, t, layout, mem);
   im->deletePtr = p; im->bufferBytes = bytes; return 0; }
-void NvCVImage_Dealloc(Img *im) { free(im->deletePtr); im->deletePtr = im->pixels = 0; }
+/* Work queued on a CUDA stream has not happened until the stream is waited for, or until later
+   work on the same stream, which runs after it. An image written on one stream and read on another
+   in between is read too early on a GPU: the stand-in refuses that (status 3). */
+#define NPEND 64
+static struct { const void *px; void *stream; } g_pend[NPEND];
+static int races(const Img *im, void *stream) {
+  for (int i = 0; i < NPEND; ++i) if (im->pixels && g_pend[i].px == im->pixels) return g_pend[i].stream && g_pend[i].stream != stream;
+  return 0; }
+static void written(const Img *im, void *stream) { int spare = -1;
+  for (int i = 0; i < NPEND; ++i) { if (g_pend[i].px == im->pixels) { g_pend[i].stream = stream; return; }
+    if (!g_pend[i].px && spare < 0) spare = i; }
+  if (spare >= 0) { g_pend[spare].px = im->pixels; g_pend[spare].stream = stream; } }
+void NvCVImage_Dealloc(Img *im) {
+  for (int i = 0; i < NPEND; ++i) if (g_pend[i].px == im->pixels) g_pend[i].px = 0, g_pend[i].stream = 0;
+  free(im->deletePtr); im->deletePtr = im->pixels = 0; }
 static float get(const Img *im, unsigned x, unsigned y, int c) {
   const unsigned char *row = (const unsigned char *)im->pixels + (size_t)y * im->pitch
       + (im->planar ? (size_t)c * im->pitch * im->height : 0);
@@ -211,49 +225,67 @@ static void put(Img *im, unsigned x, unsigned y, int c, float v) {
   if (im->componentType == 7) *(float *)(row + off) = v;
   else row[off] = (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f); }
 int NvCVImage_Transfer(const Img *s, Img *d, float scale, void *stream, Img *tmp) {
-  (void)stream; (void)tmp;
+  (void)tmp;
   if (s->width != d->width || s->height != d->height || s->numComponents != d->numComponents) return 1;
+  if (races(s, stream)) return 3;
   for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x)
     for (int c = 0; c < s->numComponents; ++c) put(d, x, y, c, get(s, x, y, c) * scale);
+  if (d->gpuMem) written(d, stream);
   return 0; }
 /* NVIDIA's compositing arithmetic (its CPU code computes exactly this) */
 int NvCVImage_Composite(const Img *fg, const Img *bg, const Img *mat, Img *dst, void *stream) {
-  (void)stream; if (!fg->gpuMem || fg->gpuMem != bg->gpuMem || bg->gpuMem != mat->gpuMem) return 2;
+  if (!fg->gpuMem || fg->gpuMem != bg->gpuMem || bg->gpuMem != mat->gpuMem) return 2;
+  if (races(fg, stream) || races(bg, stream) || races(mat, stream)) return 3;
+  written(dst, stream);
   for (unsigned y = 0; y < fg->height; ++y) for (unsigned x = 0; x < fg->width; ++x) {
     float m = get(mat, x, y, 0);
     for (int c = 0; c < 3; ++c) put(dst, x, y, c, (get(fg, x, y, c) * m + get(bg, x, y, c) * (255 - m)) / 255); }
   return 0; }
 int NvCVImage_CompositeOverConstant(const Img *src, const Img *mat, const void *color, Img *dst, void *stream) {
-  (void)stream; const unsigned char *col = color;
+  const unsigned char *col = color;
+  if (races(src, stream) || races(mat, stream)) return 3;
+  written(dst, stream);
   for (unsigned y = 0; y < src->height; ++y) for (unsigned x = 0; x < src->width; ++x) {
     float m = get(mat, x, y, 0);
     for (int c = 0; c < 3; ++c) put(dst, x, y, c, (get(src, x, y, c) * m + col[c] * (255 - m)) / 255); }
   return 0; }
-typedef struct { char name[32]; int has_dir, has_state; unsigned mode; float strength;
-                 Img *src, *src1, *dst; } Fx;
+typedef struct { char name[32]; int has_dir, has_state, loads; unsigned mode; float strength, loaded_strength;
+                 Img *src, *src1, *dst; void *stream; } Fx;
 int NvVFX_CreateEffect(const char *n, void **h) {
   if (strcmp(n, "GreenScreen") && strcmp(n, "BackgroundBlur") && strcmp(n, "Denoising") && strcmp(n, "SuperRes")) return 1;
   Fx *f = calloc(1, sizeof(Fx)); strncpy(f->name, n, 31); *h = f; return 0; }
 void NvVFX_DestroyEffect(void *h) { free(h); }
-int NvVFX_SetString(void *h, const char *p, const char *v) { (void)v; if (strcmp(p, "ModelDir")) return 1; ((Fx *)h)->has_dir = 1; return 0; }
+/* BackgroundBlur is a filter with no model: NVIDIA's runtime answers -2 to a model folder for it */
+int NvVFX_SetString(void *h, const char *p, const char *v) { (void)v; if (strcmp(p, "ModelDir")) return 1;
+  if (!strcmp(((Fx *)h)->name, "BackgroundBlur")) return -2;
+  ((Fx *)h)->has_dir = 1; return 0; }
 int NvVFX_SetU32(void *h, const char *p, unsigned v) { if (strcmp(p, "Mode")) return 1; ((Fx *)h)->mode = v; return 0; }
 int NvVFX_SetF32(void *h, const char *p, float v) { if (strcmp(p, "Strength")) return 1; ((Fx *)h)->strength = v; return 0; }
 int NvVFX_SetImage(void *h, const char *p, Img *im) { Fx *f = h;
   if (!strcmp(p, "SrcImage0")) f->src = im; else if (!strcmp(p, "SrcImage1")) f->src1 = im;
   else if (!strcmp(p, "DstImage0")) f->dst = im; else return 1; return 0; }
-int NvVFX_SetCudaStream(void *h, const char *p, void *s) { (void)h; (void)s; return strcmp(p, "CudaStream") ? 1 : 0; }
+int NvVFX_SetCudaStream(void *h, const char *p, void *s) { if (strcmp(p, "CudaStream")) return 1; ((Fx *)h)->stream = s; return 0; }
 int NvVFX_AllocateState(void *h, void **s) { (void)h; *s = malloc(8); return 0; }
 int NvVFX_DeallocateState(void *h, void *s) { (void)h; free(s); return 0; }
 int NvVFX_SetStateObjectHandleArray(void *h, const char *p, void **s) { ((Fx *)h)->has_state = s && s[0] && !strcmp(p, "State"); return 0; }
-int NvVFX_Load(void *h) { Fx *f = h; return f->has_dir && f->src && f->dst ? 0 : 1; }
-int NvVFX_CudaStreamCreate(void **s) { *s = (void *)1; return 0; }
+/* a setting takes effect at Load, as in NVIDIA's runtime */
+int NvVFX_Load(void *h) { Fx *f = h;
+  if (!((f->has_dir || !strcmp(f->name, "BackgroundBlur")) && f->src && f->dst)) return 1;
+  f->loaded_strength = f->strength; f->loads++; return 0; }
+static size_t g_streams;
+int NvVFX_CudaStreamCreate(void **s) { *s = (void *)(++g_streams); return 0; }
 int NvVFX_CudaStreamDestroy(void *s) { (void)s; return 0; }
-int NvVFX_CudaStreamSynchronize(void *s) { (void)s; return 0; }
+int NvVFX_CudaStreamSynchronize(void *s) {
+  for (int i = 0; i < NPEND; ++i) if (g_pend[i].stream == s) g_pend[i].stream = 0;
+  return 0; }
+int stub_loads(void *h) { return ((Fx *)h)->loads; }
 /* STUB_INTERFERE: Denoising's output shifts when another effect ran since its last run, the kind
    of cross-effect disturbance the stack test's replay has to catch */
 static void *g_last;
 int NvVFX_Run(void *h, int async) { Fx *f = h; (void)async; Img *s = f->src, *d = f->dst;
   float shift = getenv("STUB_INTERFERE") && g_last && g_last != h ? 1.0f / 255 : 0; g_last = h;
+  if (races(s, f->stream) || (f->src1 && races(f->src1, f->stream))) return 3;
+  written(d, f->stream);
   if (!strcmp(f->name, "SuperRes")) {   /* nearest neighbour into the larger output; mode 1 marks red */
     if (f->has_state || d->width <= s->width) return 1;
     for (unsigned y = 0; y < d->height; ++y) for (unsigned x = 0; x < d->width; ++x)
@@ -263,7 +295,8 @@ int NvVFX_Run(void *h, int async) { Fx *f = h; (void)async; Img *s = f->src, *d 
   for (unsigned y = 0; y < s->height; ++y) for (unsigned x = 0; x < s->width; ++x) {
     if (!strcmp(f->name, "GreenScreen")) put(d, x, y, 0, get(s, x, y, 1) > 100 ? 255 : 0);
     else if (!strcmp(f->name, "BackgroundBlur")) { float m = get(f->src1, x, y, 0);
-      for (int c = 0; c < 3; ++c) put(d, x, y, c, m > 127 ? get(s, x, y, c) : 0); }
+      /* the background goes to a grey that says which strength was loaded (0 at 0.5) */
+      for (int c = 0; c < 3; ++c) put(d, x, y, c, m > 127 ? get(s, x, y, c) : (f->loaded_strength - 0.5f) * 100); }
     else { if (!f->has_state) return 1; for (int c = 0; c < 3; ++c) put(d, x, y, c, 1.0f - get(s, x, y, c) - shift); } }
   return 0; }
 """
@@ -300,6 +333,92 @@ def test_video_models_marshal_frames(vfx_runtime):
     # a new frame size reloads the effect
     g = _frame(20, 30, 5)
     np.testing.assert_array_equal(mv.denoise(g, 1.0), 255 - g)
+    mv.close()
+
+
+def test_blur_has_no_model_folder_and_its_strength_changes_on_the_loaded_effect(vfx_runtime):
+    """NVIDIA's runtime refuses a model folder for BackgroundBlur (status -2; 1.1.19 set one, and blur
+    failed on every GPU). Its strength is a setting of the filter: changing it keeps the effect."""
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    mv = MaxineVideo(vfx_runtime)
+    f = _frame()
+    matte = np.zeros(f.shape[:2], np.float32)                  # all background: the output shows the strength
+    assert np.all(mv.blur(f, matte, 0.5) == 0)
+    fx = next(v for k, v in mv._fx.items() if k[0] == "BackgroundBlur")
+    assert np.all(mv.blur(f, matte, 0.8) == 30)                # (0.8 - 0.5) * 100 in the stand-in
+    assert np.all(mv.blur(f, matte, 0.6) == 10)
+    assert [v for k, v in mv._fx.items() if k[0] == "BackgroundBlur"] == [fx]      # the same effect throughout
+    mv.close()
+
+
+def test_a_setting_used_before_is_still_loaded(vfx_runtime, monkeypatch):
+    """Going back to the other GreenScreen mode or Denoising strength loads nothing: on a GPU a load
+    is seconds at best. Another frame size closes what was loaded for the old one."""
+    from openbroadcast.nvidia import vfx as binding
+    made = []
+    real = binding.NvVfxEffect.__init__
+
+    def counting(self, api, effect, *a, **k):
+        made.append((effect, k.get("mode"), k.get("strength")))
+        real(self, api, effect, *a, **k)
+    monkeypatch.setattr(binding.NvVfxEffect, "__init__", counting)
+    mv = binding.MaxineVideo(vfx_runtime)
+    f = _frame()
+    for mode in (0, 1, 0, 1, 0):
+        mv.matte(f, mode)
+    for strength in (1.0, 0.0, 0.9, 0.2):
+        mv.denoise(f, strength)
+    assert made == [("GreenScreen", 0, None), ("GreenScreen", 1, None), ("Denoising", None, 1.0),
+                    ("Denoising", None, 0.0)]
+    mv.matte(_frame(20, 30), 0)
+    assert [k[1:3] for k in mv._fx if k[0] == "GreenScreen"] == [(30, 20)]
+    mv.close()
+
+
+def test_everything_is_queued_on_one_stream(vfx_runtime):
+    """The effects, the transfers between them and the compositing share the engine's stream, so
+    they run in order with one wait a frame. (The stand-in refuses an image read on another stream
+    than the one it was written on without a wait in between.)"""
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    mv = MaxineVideo(vfx_runtime)
+    f, bg = _frame(), _frame(seed=9)
+    mv.chain(f, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}), ("blur", {"strength": 0.5})])
+    mv.chain(f, [("matte", {"mode": 0}), ("composite", {})], background=bg)
+    owners = [*mv._fx.values(), mv._comp, mv._car]
+    assert len(owners) == 5 and all(o.stream.value == mv.stream.value for o in owners)
+    mv.close()
+
+
+def test_a_still_background_is_uploaded_once(vfx_runtime):
+    from openbroadcast.nvidia.vfx import MaxineVideo, NvVFXError
+    mv = MaxineVideo(vfx_runtime)
+    f, bg = _frame(), _frame(seed=9)
+    steps = [("matte", {"mode": 0}), ("composite", {})]
+    with pytest.raises(NvVFXError, match="needs a background"):
+        mv.chain(f, steps, keep_background=True)               # nothing was uploaded yet
+    first, _ = mv.chain(f, steps, background=bg)
+    again, _ = mv.chain(f, steps, keep_background=True)
+    np.testing.assert_array_equal(again, first)
+    g = _frame(seed=11)                                        # another frame over the kept picture
+    kept, _ = mv.chain(g, steps, keep_background=True)
+    sent, _ = mv.chain(g, steps, background=bg)
+    np.testing.assert_array_equal(kept, sent)
+    mv.close()
+
+
+def test_the_engine_says_where_a_frames_time_went(vfx_runtime):
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    mv = MaxineVideo(vfx_runtime)
+    f = _frame()
+    for _ in range(3):
+        mv.chain(f, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}), ("blur", {"strength": 0.5})])
+    st = mv.stats()
+    assert st["frames"] == 3
+    assert {"upload", "download", "gpu_copy", "Denoising", "GreenScreen", "BackgroundBlur"} <= set(st)
+    assert all(v >= 0 for v in st.values())
+    assert mv.stats() == {"frames": 0}
+    mv.matte(f)
+    assert mv.stats()["frames"] == 1
     mv.close()
 
 

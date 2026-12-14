@@ -15,12 +15,18 @@ SDK); the image formats and the call sequence follow this project's harness
 
 Frames cross to and from the GPU with NvCVImage_Transfer from numpy buffers wrapped in place
 (NvCVImage_Init), so there is one copy each way.
+
+Everything a MaxineVideo does is queued on one CUDA stream, as in NVIDIA's sample applications: an
+effect, the transfers into and out of its images and NVCVImage's compositing then run in the order
+they were asked for, and the stream is waited for once a frame, when the result is read back.
+BackgroundBlur has no model: NVIDIA's runtime refuses a model folder for it (NvCV status -2).
 """
 from __future__ import annotations
 
 import ctypes
 import logging
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -111,14 +117,25 @@ class NvVFX:
 
 
 class _GpuFrames:
-    """GPU images at a fixed frame size on one CUDA stream, and copies to and from numpy."""
+    """GPU images at a fixed frame size on one CUDA stream, and copies to and from numpy. `stream`
+    is the stream of the MaxineVideo this belongs to; without one it makes its own."""
 
-    def __init__(self, api: NvVFX, width: int, height: int):
+    def __init__(self, api: NvVFX, width: int, height: int, stream: Optional[ctypes.c_void_p] = None,
+                 clock: Optional[dict] = None):
         self.api, self.width, self.height = api, width, height
-        self.stream = ctypes.c_void_p()
+        self._own_stream = stream is None
+        self.stream = ctypes.c_void_p() if stream is None else stream
         self.tmp = NvCVImage()
         self._gpu: list[NvCVImage] = []
-        api.check(api.CudaStreamCreate(ctypes.byref(self.stream)), "NvVFX_CudaStreamCreate")
+        #: seconds spent, by kind of step (MaxineVideo.stats)
+        self.clock = clock if clock is not None else {}
+        if self._own_stream:
+            api.check(api.CudaStreamCreate(ctypes.byref(self.stream)), "NvVFX_CudaStreamCreate")
+
+    def _spent(self, what: str, t0: float) -> None:
+        c = self.clock.setdefault(what, [0, 0.0])
+        c[0] += 1
+        c[1] += time.perf_counter() - t0
 
     def _gpu_image(self, fmt: int, ctype: int, layout: int, size: Optional[tuple] = None) -> NvCVImage:
         im = NvCVImage()
@@ -137,11 +154,16 @@ class _GpuFrames:
         return im
 
     def _up(self, arr: np.ndarray, fmt: int, gpu: NvCVImage, scale: float = 1.0) -> None:
+        t0 = time.perf_counter()
         src = self._wrap(arr, fmt)
         self.api.check(self.api.NvCVImage_Transfer(ctypes.byref(src), ctypes.byref(gpu), scale, self.stream,
                                                    ctypes.byref(self.tmp)), "NvCVImage_Transfer (upload)")
+        self._spent("upload", t0)
 
     def _down(self, gpu: NvCVImage, channels: int, scale: float = 1.0, size: Optional[tuple] = None) -> np.ndarray:
+        """The image as numpy. The one place a frame waits for the GPU: everything queued on the
+        stream before it has run when this returns."""
+        t0 = time.perf_counter()
         w, h = size or (self.width, self.height)
         out = np.empty((h, w) if channels == 1 else (h, w, 3), np.uint8)
         dst = self._wrap(out, NVCV_A if channels == 1 else NVCV_BGR)
@@ -149,6 +171,7 @@ class _GpuFrames:
                                                    ctypes.byref(self.tmp)), "NvCVImage_Transfer (download)")
         if self.api.sync is not None:
             self.api.check(self.api.sync(self.stream), "NvVFX_CudaStreamSynchronize")
+        self._spent("download", t0)
         return out
 
     def _frame(self, frame_bgr: np.ndarray) -> np.ndarray:
@@ -158,22 +181,25 @@ class _GpuFrames:
         return frame
 
     def close(self) -> None:
+        if self.stream and self.api.sync is not None and (self._gpu or self.tmp.pixels):
+            self.api.sync(self.stream)              # nothing queued may still use the images freed here
         for im in self._gpu + [self.tmp]:
             self.api.NvCVImage_Dealloc(ctypes.byref(im))
         self._gpu = []
-        if self.stream:
+        if self.stream and self._own_stream:
             self.api.CudaStreamDestroy(self.stream)
-            self.stream = ctypes.c_void_p()
+        self.stream = ctypes.c_void_p()
 
 
 class NvCompositor(_GpuFrames):
     """NVIDIA's own compositing on the GPU: a frame over a picture (NvCVImage_Composite) or over a
     colour (NvCVImage_CompositeOverConstant), through a matte."""
 
-    def __init__(self, api: NvVFX, width: int, height: int):
+    def __init__(self, api: NvVFX, width: int, height: int, stream: Optional[ctypes.c_void_p] = None,
+                 clock: Optional[dict] = None):
         if api.NvCVImage_Composite is None or api.NvCVImage_CompositeOverConstant is None:
             raise NvVFXError("this NVCVImage has no compositing functions")
-        super().__init__(api, width, height)
+        super().__init__(api, width, height, stream, clock)
         try:
             self.fg = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
             self.bg = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
@@ -185,6 +211,8 @@ class NvCompositor(_GpuFrames):
             self.close()
             raise
         self._color: Optional[tuple] = None
+        #: whether `bg` holds a picture (MaxineVideo.chain keeps it between frames)
+        self.has_background = False
 
     def run(self, frame_bgr: np.ndarray, matte_u8: np.ndarray, background: Optional[np.ndarray] = None,
             color_bgr: Optional[tuple] = None) -> np.ndarray:
@@ -193,6 +221,7 @@ class NvCompositor(_GpuFrames):
         self._up(np.ascontiguousarray(matte_u8, np.uint8), NVCV_A, self.mat)
         if background is not None:
             self._up(self._frame(background), NVCV_BGR, self.bg)
+            self.has_background = True
             api.check(api.NvCVImage_Composite(ctypes.byref(self.fg), ctypes.byref(self.bg), ctypes.byref(self.mat),
                                               ctypes.byref(self.dst), self.stream), "NvCVImage_Composite")
         else:
@@ -209,8 +238,9 @@ class NvCompositor(_GpuFrames):
 class _Carrier(_GpuFrames):
     """The frame a chain of effects works on, in GPU memory."""
 
-    def __init__(self, api: NvVFX, width: int, height: int):
-        super().__init__(api, width, height)
+    def __init__(self, api: NvVFX, width: int, height: int, stream: Optional[ctypes.c_void_p] = None,
+                 clock: Optional[dict] = None):
+        super().__init__(api, width, height, stream, clock)
         try:
             self.cur = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
         except Exception:
@@ -223,9 +253,11 @@ class NvVfxEffect(_GpuFrames):
 
     def __init__(self, api: NvVFX, effect: str, model_dir: Path, width: int, height: int,
                  mode: Optional[int] = None, strength: Optional[float] = None,
-                 out_size: Optional[tuple] = None):
-        super().__init__(api, width, height)
+                 out_size: Optional[tuple] = None, stream: Optional[ctypes.c_void_p] = None,
+                 clock: Optional[dict] = None):
+        super().__init__(api, width, height, stream, clock)
         self.effect = effect
+        self.strength = strength
         self.handle = ctypes.c_void_p()
         self.state = (ctypes.c_void_p * 1)()
         #: SuperRes writes a larger image than it reads
@@ -246,7 +278,8 @@ class NvVfxEffect(_GpuFrames):
                 self.dst = self._gpu_image(NVCV_BGR, NVCV_U8, NVCV_CHUNKY)
             else:
                 raise NvVFXError(f"{effect}: not wired into OpenBroadcast")
-            c(api.SetString(self.handle, b"ModelDir", str(model_dir).encode()), "NvVFX_SetString(ModelDir)")
+            if effect != "BackgroundBlur":             # a filter, with no model: NVIDIA's runtime refuses the folder
+                c(api.SetString(self.handle, b"ModelDir", str(model_dir).encode()), "NvVFX_SetString(ModelDir)")
             c(api.SetCudaStream(self.handle, b"CudaStream", self.stream), "NvVFX_SetCudaStream")
             c(api.SetImage(self.handle, b"SrcImage0", ctypes.byref(self.src)), "NvVFX_SetImage(SrcImage0)")
             if effect == "BackgroundBlur":
@@ -265,19 +298,29 @@ class NvVfxEffect(_GpuFrames):
             self.close()
             raise
 
+    def set_strength(self, strength: float) -> None:
+        """BackgroundBlur's strength, on the loaded effect: it is a setting of the filter, and
+        Load takes it up (there is no model to load again)."""
+        if self.strength is not None and abs(float(strength) - self.strength) < 1e-6:
+            return
+        c = self.api.check
+        c(self.api.SetF32(self.handle, b"Strength", float(strength)), "NvVFX_SetF32(Strength)")
+        c(self.api.Load(self.handle), "NvVFX_Load")
+        self.strength = float(strength)
+
     def run(self, frame_bgr: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
         self._up(self._frame(frame_bgr), NVCV_BGR, self.src, 1.0 / 255.0 if self.planar_f32 else 1.0)
         if self.effect == "BackgroundBlur":
             self._up(np.ascontiguousarray(mask, np.uint8), NVCV_A, self.mask)
-        self.api.check(self.api.Run(self.handle, 0), "NvVFX_Run")
+        self.run_gpu()
         return self._down(self.dst, 1 if self.effect == "GreenScreen" else 3, 255.0 if self.planar_f32 else 1.0,
                           self.out_size)
 
     def run_gpu(self) -> None:
         """Run on whatever is already in the effect's GPU images (see MaxineVideo.chain)."""
+        t0 = time.perf_counter()
         self.api.check(self.api.Run(self.handle, 0), "NvVFX_Run")
-        if self.api.sync is not None:
-            self.api.check(self.api.sync(self.stream), "NvVFX_CudaStreamSynchronize")
+        self._spent(self.effect, t0)
 
     def close(self) -> None:
         api = self.api
@@ -292,9 +335,13 @@ class NvVfxEffect(_GpuFrames):
 
 class MaxineVideo:
     """NVIDIA's video models for OpenBroadcast: a matte (GreenScreen), a blurred background
-    (BackgroundBlur), video noise removal (Denoising), and NVIDIA's compositing for background
-    replacement and removal. Effects are created for the frame size they first see and recreated
-    when it changes."""
+    (BackgroundBlur), video noise removal (Denoising), SuperRes, and NVIDIA's compositing for
+    background replacement and removal.
+
+    An effect is loaded for the frame size and setting it is first asked for, and stays loaded:
+    going back to a setting used before (the other GreenScreen mode, the other Denoising strength)
+    costs nothing. Effects loaded for another frame size are closed. BackgroundBlur's strength is
+    changed on the loaded effect."""
 
     backend = ENGINE
 
@@ -304,25 +351,58 @@ class MaxineVideo:
         self.api = api or NvVFX(self.runtime_dir)
         self._fx: dict[tuple, NvVfxEffect] = {}
         self._comp: Optional[NvCompositor] = None
+        self._car: Optional[_Carrier] = None
+        #: {step: [calls, seconds]} since the last stats()
+        self.clock: dict = {}
+        self.frames = 0
+        self.stream = ctypes.c_void_p()
+        self.api.check(self.api.CudaStreamCreate(ctypes.byref(self.stream)), "NvVFX_CudaStreamCreate")
+
+    def stats(self) -> dict:
+        """Where the time of the frames since the last call went, in milliseconds a frame:
+        {"frames", "upload", "download" (which includes the wait for the GPU), "<Effect>", ...}."""
+        clock, frames = self.clock, self.frames
+        self.clock, self.frames = {}, 0
+        for owner in [*self._fx.values(), self._comp, self._car]:
+            if owner is not None:
+                owner.clock = self.clock
+        out = {"frames": frames}
+        for what, (_n, seconds) in clock.items():
+            out[what] = round(1000.0 * seconds / max(frames, 1), 3)
+        return out
 
     def _effect(self, name: str, w: int, h: int, **params) -> NvVfxEffect:
+        strength = params.pop("strength", None) if name == "BackgroundBlur" else None
         key = (name, w, h, tuple(sorted(params.items())))
         fx = self._fx.get(key)
+        if fx is not None and strength is not None:
+            try:
+                fx.set_strength(strength)
+            except NvVFXError as e:              # this build wants a new effect for a new strength
+                log.info("NVIDIA BackgroundBlur: %s; making it again", e)
+                self._fx.pop(key).close()
+                fx = None
         if fx is None:
-            for old in [k for k in self._fx if k[0] == name]:
+            for old in [k for k in self._fx if k[0] == name and k[1:3] != (w, h)]:
                 self._fx.pop(old).close()
             out = params.pop("out", None)
-            fx = self._fx[key] = NvVfxEffect(self.api, name, self.model_dir, w, h, out_size=out, **params)
-            log.info("NVIDIA %s loaded at %dx%d %s", name, w, h, params or "")
+            t0 = time.perf_counter()
+            if strength is not None:
+                params["strength"] = strength
+            fx = self._fx[key] = NvVfxEffect(self.api, name, self.model_dir, w, h, out_size=out,
+                                             stream=self.stream, clock=self.clock, **params)
+            log.info("NVIDIA %s loaded at %dx%d %s in %.1f s", name, w, h, params or "", time.perf_counter() - t0)
         return fx
 
     def matte(self, frame: np.ndarray, mode: int = 0) -> np.ndarray:
         """Person matte in [0, 1] at the frame's size (GreenScreen; mode 0 quality, 1 performance)."""
         h, w = frame.shape[:2]
+        self.frames += 1
         return self._effect("GreenScreen", w, h, mode=mode).run(frame).astype(np.float32) / 255.0
 
     def blur(self, frame: np.ndarray, matte: np.ndarray, strength: float) -> np.ndarray:
         h, w = frame.shape[:2]
+        self.frames += 1
         return self._effect("BackgroundBlur", w, h, strength=round(float(strength), 2)).run(frame, _matte_u8(matte))
 
     #: the upscaling factors NVIDIA's SuperRes model supports
@@ -335,10 +415,12 @@ class MaxineVideo:
             raise NvVFXError(f"SuperRes does not support a factor of {scale:g}")
         h, w = frame.shape[:2]
         out = (int(round(w * scale)), int(round(h * scale)))
+        self.frames += 1
         return self._effect("SuperRes", w, h, mode=int(mode), out=out).run(frame)
 
     def denoise(self, frame: np.ndarray, strength: float) -> np.ndarray:
         h, w = frame.shape[:2]
+        self.frames += 1
         # Denoising has two strengths, 0 (weak) and 1 (strong)
         return self._effect("Denoising", w, h, strength=1.0 if strength >= 0.5 else 0.0).run(frame)
 
@@ -347,39 +429,41 @@ class MaxineVideo:
         if comp is None or (comp.width, comp.height) != (w, h):
             if comp is not None:
                 comp.close()
-            comp = self._comp = NvCompositor(self.api, w, h)
+            comp = self._comp = NvCompositor(self.api, w, h, self.stream, self.clock)
         return comp
 
     def composite(self, frame: np.ndarray, matte: np.ndarray, background: np.ndarray) -> np.ndarray:
         """Background replacement: the frame over a picture of the same size, through the matte."""
         h, w = frame.shape[:2]
+        self.frames += 1
         return self._compositor(w, h).run(frame, _matte_u8(matte), background=background)
 
     def remove(self, frame: np.ndarray, matte: np.ndarray, color_bgr: tuple) -> np.ndarray:
         """Background removal: the frame over a constant colour, through the matte."""
         h, w = frame.shape[:2]
+        self.frames += 1
         return self._compositor(w, h).run(frame, _matte_u8(matte), color_bgr=color_bgr)
 
     # -- several effects in one pass, the frame staying on the GPU -------------------------------
     def _carrier(self, w: int, h: int) -> "_Carrier":
-        car = getattr(self, "_car", None)
+        car = self._car
         if car is None or (car.width, car.height) != (w, h):
             if car is not None:
                 car.close()
-            car = self._car = _Carrier(self.api, w, h)
+            car = self._car = _Carrier(self.api, w, h, self.stream, self.clock)
         return car
 
     def _gpu_copy(self, owner: _GpuFrames, src: NvCVImage, dst: NvCVImage, scale: float = 1.0) -> None:
-        """GPU to GPU, converting the layout and component type as NvCVImage_Transfer does, on the
-        owner's stream, which is then synchronised so the next effect sees the result."""
+        """GPU to GPU, converting the layout and component type as NvCVImage_Transfer does. It is
+        queued on the one stream, so what was queued before it has run when it does."""
+        t0 = time.perf_counter()
         api = self.api
-        api.check(api.NvCVImage_Transfer(ctypes.byref(src), ctypes.byref(dst), scale, owner.stream,
+        api.check(api.NvCVImage_Transfer(ctypes.byref(src), ctypes.byref(dst), scale, self.stream,
                                          ctypes.byref(owner.tmp)), "NvCVImage_Transfer (GPU)")
-        if api.sync is not None:
-            api.check(api.sync(owner.stream), "NvVFX_CudaStreamSynchronize")
+        owner._spent("gpu_copy", t0)
 
     def chain(self, frame: np.ndarray, steps: list, background: Optional[np.ndarray] = None,
-              want_matte: bool = False) -> tuple:
+              want_matte: bool = False, keep_background: bool = False) -> tuple:
         """Run NVIDIA effects one after another on one frame with a single upload and a single
         download: every intermediate image stays in GPU memory. steps, in pipeline order:
 
@@ -387,55 +471,26 @@ class MaxineVideo:
             ("composite", {}), ("remove", {"color"}), ("superres", {"scale", "mode"})
 
         blur, composite and remove use the matte of an earlier "matte" step; superres must be last.
-        Returns (frame, matte in [0, 1] or None)."""
+        `keep_background`: composite over the picture the last chain uploaded (a still picture is
+        sent and uploaded once, not with every frame). Returns (frame, matte in [0, 1] or None)."""
         frame = np.ascontiguousarray(frame, np.uint8)
         h, w = frame.shape[:2]
-        car = self._carrier(w, h)
-        car._up(frame, NVCV_BGR, car.cur)
-        matte: Optional[NvCVImage] = None
-        matte_owner: Optional[_GpuFrames] = None
-        result = None
+        self.frames += 1
+        # every effect of the chain first: one that has to be loaded is loaded before anything is
+        # queued for this frame
+        plan = []
         for i, (op, p) in enumerate(steps):
             if op == "denoise":
-                fx = self._effect("Denoising", w, h, strength=1.0 if p.get("strength", 1.0) >= 0.5 else 0.0)
-                self._gpu_copy(car, car.cur, fx.src, 1.0 / 255.0)
-                fx.run_gpu()
-                self._gpu_copy(fx, fx.dst, car.cur, 255.0)
+                plan.append(self._effect("Denoising", w, h, strength=1.0 if p.get("strength", 1.0) >= 0.5 else 0.0))
             elif op == "matte":
-                fx = self._effect("GreenScreen", w, h, mode=int(p.get("mode", 0)))
-                self._gpu_copy(car, car.cur, fx.src)
-                fx.run_gpu()
-                matte, matte_owner = fx.dst, fx
-            elif op in ("blur", "composite", "remove"):
-                if matte is None:
-                    raise NvVFXError(f"{op} needs a matte step before it")
-                if op == "blur":
-                    fx = self._effect("BackgroundBlur", w, h, strength=round(float(p.get("strength", 0.5)), 2))
-                    self._gpu_copy(car, car.cur, fx.src)
-                    self._gpu_copy(matte_owner, matte, fx.mask)
-                    fx.run_gpu()
-                    self._gpu_copy(fx, fx.dst, car.cur)
-                else:
-                    comp = self._compositor(w, h)
-                    self._gpu_copy(car, car.cur, comp.fg)
-                    self._gpu_copy(matte_owner, matte, comp.mat)
-                    api = self.api
-                    if op == "composite":
-                        if background is None:
-                            raise NvVFXError("composite needs a background")
-                        comp._up(comp._frame(background), NVCV_BGR, comp.bg)
-                        api.check(api.NvCVImage_Composite(ctypes.byref(comp.fg), ctypes.byref(comp.bg),
-                                                          ctypes.byref(comp.mat), ctypes.byref(comp.dst),
-                                                          comp.stream), "NvCVImage_Composite")
-                    else:
-                        color = tuple(int(c) for c in p.get("color", (0, 0, 0)))
-                        if color != comp._color:
-                            comp._up(np.array([[color]], np.uint8), NVCV_BGR, comp.color)
-                            comp._color = color
-                        api.check(api.NvCVImage_CompositeOverConstant(ctypes.byref(comp.fg), ctypes.byref(comp.mat),
-                                                                      comp.color.pixels, ctypes.byref(comp.dst),
-                                                                      comp.stream), "NvCVImage_CompositeOverConstant")
-                    self._gpu_copy(comp, comp.dst, car.cur)
+                plan.append(self._effect("GreenScreen", w, h, mode=int(p.get("mode", 0))))
+            elif op == "blur":
+                plan.append(self._effect("BackgroundBlur", w, h, strength=round(float(p.get("strength", 0.5)), 2)))
+            elif op in ("composite", "remove"):
+                comp = self._compositor(w, h)
+                if op == "composite" and background is None and not (keep_background and comp.has_background):
+                    raise NvVFXError("composite needs a background")
+                plan.append(comp)
             elif op == "superres":
                 if i != len(steps) - 1:
                     raise NvVFXError("superres must be the last step")
@@ -443,12 +498,59 @@ class MaxineVideo:
                 if not any(abs(scale - x) < 1e-3 for x in self.SUPERRES_SCALES):
                     raise NvVFXError(f"SuperRes does not support a factor of {scale:g}")
                 out = (int(round(w * scale)), int(round(h * scale)))
-                fx = self._effect("SuperRes", w, h, mode=int(p.get("mode", 1)), out=out)
-                self._gpu_copy(car, car.cur, fx.src, 1.0 / 255.0)
-                fx.run_gpu()
-                result = fx._down(fx.dst, 3, 255.0, out)
+                plan.append(self._effect("SuperRes", w, h, mode=int(p.get("mode", 1)), out=out))
             else:
                 raise NvVFXError(f"unknown chain step {op!r}")
+        if any(op in ("blur", "composite", "remove") for op, _ in steps):
+            first = next(i for i, (op, _) in enumerate(steps) if op in ("blur", "composite", "remove"))
+            if not any(op == "matte" for op, _ in steps[:first]):
+                raise NvVFXError(f"{steps[first][0]} needs a matte step before it")
+        car = self._carrier(w, h)
+        car._up(frame, NVCV_BGR, car.cur)
+        matte: Optional[NvCVImage] = None
+        matte_owner: Optional[_GpuFrames] = None
+        result = None
+        api = self.api
+        for (op, p), fx in zip(steps, plan):
+            if op == "denoise":
+                self._gpu_copy(car, car.cur, fx.src, 1.0 / 255.0)
+                fx.run_gpu()
+                self._gpu_copy(fx, fx.dst, car.cur, 255.0)
+            elif op == "matte":
+                self._gpu_copy(car, car.cur, fx.src)
+                fx.run_gpu()
+                matte, matte_owner = fx.dst, fx
+            elif op == "blur":
+                self._gpu_copy(car, car.cur, fx.src)
+                self._gpu_copy(matte_owner, matte, fx.mask)
+                fx.run_gpu()
+                self._gpu_copy(fx, fx.dst, car.cur)
+            elif op in ("composite", "remove"):
+                comp = fx
+                self._gpu_copy(car, car.cur, comp.fg)
+                self._gpu_copy(matte_owner, matte, comp.mat)
+                t0 = time.perf_counter()
+                if op == "composite":
+                    if background is not None:
+                        comp._up(comp._frame(background), NVCV_BGR, comp.bg)
+                        comp.has_background = True
+                    api.check(api.NvCVImage_Composite(ctypes.byref(comp.fg), ctypes.byref(comp.bg),
+                                                      ctypes.byref(comp.mat), ctypes.byref(comp.dst),
+                                                      self.stream), "NvCVImage_Composite")
+                else:
+                    color = tuple(int(c) for c in p.get("color", (0, 0, 0)))
+                    if color != comp._color:
+                        comp._up(np.array([[color]], np.uint8), NVCV_BGR, comp.color)
+                        comp._color = color
+                    api.check(api.NvCVImage_CompositeOverConstant(ctypes.byref(comp.fg), ctypes.byref(comp.mat),
+                                                                  comp.color.pixels, ctypes.byref(comp.dst),
+                                                                  self.stream), "NvCVImage_CompositeOverConstant")
+                comp._spent("composite", t0)
+                self._gpu_copy(comp, comp.dst, car.cur)
+            else:                                          # superres, the last step
+                self._gpu_copy(car, car.cur, fx.src, 1.0 / 255.0)
+                fx.run_gpu()
+                result = fx._down(fx.dst, 3, 255.0, fx.out_size)
         if result is None:
             result = car._down(car.cur, 3)
         m = None
@@ -463,9 +565,12 @@ class MaxineVideo:
         if self._comp is not None:
             self._comp.close()
             self._comp = None
-        if getattr(self, "_car", None) is not None:
+        if self._car is not None:
             self._car.close()
             self._car = None
+        if self.stream:
+            self.api.CudaStreamDestroy(self.stream)
+            self.stream = ctypes.c_void_p()
 
 
 def _matte_u8(matte: np.ndarray) -> np.ndarray:

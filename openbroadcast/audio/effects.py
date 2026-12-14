@@ -234,8 +234,14 @@ class UnavailableEffect:
         pass
 
 
+class LoadingReason(str):
+    """Why NVIDIA's effect is not running yet: its model is being loaded. The chain is rebuilt
+    when it is in (the NVIDIA service's on_change)."""
+
+
 def _nvidia_effect(effect_id: str, nvidia_dir: Optional[str]):
-    """(NVIDIA's effect, None) or (None, why it cannot run)."""
+    """(NVIDIA's effect, None) or (None, why it cannot run; a LoadingReason while its model loads)."""
+    from ..core import engines
     from ..nvidia import afx_runtime_dir, audio_factory
     from ..nvidia.afx import EFFECTS as NV_EFFECTS
     if effect_id not in NV_EFFECTS:
@@ -244,6 +250,8 @@ def _nvidia_effect(effect_id: str, nvidia_dir: Optional[str]):
     if factory is not None:                     # the NVIDIA worker process (openbroadcast/nvidia/worker)
         try:
             return factory(effect_id), None
+        except engines.NotReady as e:
+            return None, LoadingReason(str(e))
         except Exception as e:  # noqa: BLE001
             return None, f"{type(e).__name__}: {e}"
     from ..nvidia import in_process_refused
@@ -262,20 +270,23 @@ def _nvidia_effect(effect_id: str, nvidia_dir: Optional[str]):
 
 
 def create_effect(effect_id: str, allow_download: bool = True, engine: str = "openbroadcast",
-                  nvidia_dir: Optional[str] = None, strict: bool = False):
+                  nvidia_dir: Optional[str] = None, strict: bool = False, loading: Optional[str] = None):
     """`engine` "nvidia" uses NVIDIA's original model (openbroadcast/nvidia) when it can run.
     Otherwise OpenBroadcast's own runs and says why (NVIDIA preferred), or, with `strict` (NVIDIA
     only), nothing runs and an UnavailableEffect says why. The returned effect's `backend` names the
-    engine that actually runs."""
-    reason = None
+    engine that actually runs. `loading`: NVIDIA's model for this effect is already known to be
+    loading (the combined model of a pair), so NVIDIA's engine is not asked for it again."""
+    reason = LoadingReason(loading) if loading else None
     if engine == "nvidia":
-        eff, reason = _nvidia_effect(effect_id, nvidia_dir)
-        if eff is not None:
-            return eff
+        if reason is None:
+            eff, reason = _nvidia_effect(effect_id, nvidia_dir)
+            if eff is not None:
+                return eff
+        say = log.info if isinstance(reason, LoadingReason) else log.warning
         if strict:
-            log.warning("%s: NVIDIA engine cannot run (%s); NVIDIA only mode, so not processing", effect_id, reason)
+            say("%s: NVIDIA engine cannot run (%s); NVIDIA only mode, so not processing", effect_id, reason)
             return UnavailableEffect(effect_id, reason)
-        log.warning("%s: NVIDIA engine not used (%s); using OpenBroadcast's", effect_id, reason)
+        say("%s: NVIDIA engine not used (%s); using OpenBroadcast's", effect_id, reason)
     eff = _open_effect(effect_id, allow_download)
     eff.nvidia_fallback = reason
     return eff
@@ -323,8 +334,10 @@ class AudioChain:
         if getattr(cur, "covers", None) == pair:
             return cur
         eff, why = _nvidia_effect(COMBINED_MODEL, self.nvidia_dir)
+        self._combined_loading = str(why) if isinstance(why, LoadingReason) else None
         if eff is None:
-            log.info("combined noise and echo model unavailable (%s); running them separately", why)
+            if not self._combined_loading:
+                log.info("combined noise and echo model unavailable (%s); running them separately", why)
             return None
         eff.covers = pair
         for eid in pair:
@@ -339,7 +352,11 @@ class AudioChain:
         active = []
         pair = COMBINED.get(self.section)
         use_pair = (pair is not None and self.engine == "nvidia" and all(e in enabled for e in pair))
+        self._combined_loading = None
         combined = self._combined(pair) if use_pair else None
+        # while the combined model loads, its two effects wait for it: NVIDIA's single models are
+        # not loaded as well, only to be dropped when the combined one is in
+        waiting = self._combined_loading if use_pair and combined is None else None
         for eid in self.order:
             if eid not in enabled:
                 continue
@@ -356,7 +373,8 @@ class AudioChain:
                 eff = None
             if eff is None:
                 eff = create_effect(eid, self.allow_download, enabled[eid].get("engine", self.engine),
-                                    self.nvidia_dir, self.strict)
+                                    self.nvidia_dir, self.strict,
+                                    loading=waiting if waiting and eid in pair else None)
                 self._effects[eid] = eff
             eff.configure(enabled[eid])
             active.append(eff)
@@ -405,7 +423,8 @@ class AudioChain:
                 info[eid] = engines.info(engines.NVIDIA, detail)
                 continue
             if getattr(e, "backend", "") == engines.FAILED:
-                info[eid] = engines.failed(e.reason)
+                info[eid] = (engines.loading(str(e.reason)) if isinstance(e.reason, LoadingReason)
+                             else engines.failed(e.reason))
                 continue
             if hasattr(e, "_nr") and hasattr(e, "_dr"):   # studio voice: its two stages
                 detail = (f"{names.get(e._nr.backend, e._nr.backend)} + "
@@ -413,7 +432,9 @@ class AudioChain:
             else:
                 b = getattr(e, "backend", "dsp")
                 detail = names.get(b, b)
-            info[eid] = engines.info(engines.OPEN, detail, getattr(e, "nvidia_fallback", None))
+            why = getattr(e, "nvidia_fallback", None)
+            info[eid] = (engines.loading(str(why), detail) if isinstance(why, LoadingReason)
+                         else engines.info(engines.OPEN, detail, why))
         return info
 
     def process(self, x: np.ndarray) -> np.ndarray:

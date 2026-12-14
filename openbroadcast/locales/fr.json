@@ -431,5 +431,8 @@
  "not on this computer: the setup downloads NVIDIA's runtime, unmodified, from {app}'s releases (no NVIDIA account needed)": "absent de cet ordinateur : la configuration télécharge le runtime de NVIDIA, non modifié, depuis les versions publiées par {app} (aucun compte NVIDIA nécessaire)",
  "{app}'s package of NVIDIA's {name} runtime could not be downloaded: {why}. You can get the runtime from NVIDIA instead, or leave it out and run the setup again later.": "Le paquet de {app} contenant le runtime {name} de NVIDIA n'a pas pu être téléchargé : {why}. Vous pouvez obtenir le runtime auprès de NVIDIA à la place, ou le laisser de côté et relancer la configuration plus tard.",
  "Record every CUDA call NVIDIA's runtimes make (ZLUDA trace): slower, for finding out why something fails. The export includes a summary of it, without NVIDIA's code.": "Enregistrer chaque appel CUDA des environnements d’exécution de NVIDIA (trace ZLUDA) : plus lent, pour comprendre pourquoi quelque chose échoue. L’export en contient un résumé, sans le code de NVIDIA.",
- "Only on an AMD GPU. The trace itself stays on this computer.": "Uniquement avec un GPU AMD. La trace elle-même reste sur cet ordinateur."
+ "Only on an AMD GPU. The trace itself stays on this computer.": "Uniquement avec un GPU AMD. La trace elle-même reste sur cet ordinateur.",
+ "LOADING": "CHARGEMENT",
+ "NVIDIA's model is loading ({reason}). The effect starts when it is ready.": "Le modèle de NVIDIA se charge ({reason}). L'effet démarre dès qu'il est prêt.",
+ "NVIDIA's model is loading ({reason}). Until it is ready: OpenBroadcast ({detail})": "Le modèle de NVIDIA se charge ({reason}). En attendant : OpenBroadcast ({detail})"
 }

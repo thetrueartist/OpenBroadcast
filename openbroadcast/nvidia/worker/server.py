@@ -34,8 +34,8 @@ STACK_BYTES = 128 << 20          # Python on Windows accepts less than 256 MiB
 #: what each kind of object may be asked to do
 METHODS = {
     "afx": {"configure", "process", "reset"},
-    "vfx": {"matte", "blur", "denoise", "composite", "remove", "superres", "chain"},
-    "ar": {"face_boxes", "eye_contact"},
+    "vfx": {"matte", "blur", "denoise", "composite", "remove", "superres", "chain", "stats"},
+    "ar": {"face_boxes", "eye_contact", "stats"},
 }
 
 
@@ -72,18 +72,32 @@ class _FakeAudio:
 
 
 class _FakeVideo:
+    """With OPENBROADCAST_WORKER_FAKE_LOAD=<seconds>, the first call that needs a "model" (a method
+    at a frame size and mode) takes that long, as a load does; GreenScreen mode 7 never loads."""
     model_name = "FAKE (transport test, not NVIDIA)"
+    _kept = None
 
     def __init__(self, runtime: str):
-        pass
+        self._loaded: set = set()
+        self._frames = 0
+
+    def _load(self, *key) -> None:
+        self._frames += 1
+        if key not in self._loaded:
+            time.sleep(float(os.environ.get("OPENBROADCAST_WORKER_FAKE_LOAD", "0") or 0))
+            if key[0] == "matte" and key[-1] == 7:
+                raise RuntimeError("no model for mode 7")
+            self._loaded.add(key)
 
     def matte(self, frame, mode=0):
+        self._load("matte", frame.shape[:2], int(mode))
         return np.full(frame.shape[:2], 0.5, np.float32)
 
     def blur(self, frame, matte, strength):
         return (255 - frame).astype(np.uint8)
 
     def denoise(self, frame, strength):
+        self._load("denoise", frame.shape[:2], float(strength) >= 0.5)
         return frame // 2
 
     def composite(self, frame, matte, background):
@@ -99,13 +113,21 @@ class _FakeVideo:
         h, w = frame.shape[:2]
         return cv2.resize(frame, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_NEAREST)
 
-    def chain(self, frame, steps, background=None, want_matte=False):
+    def stats(self):
+        frames, self._frames = self._frames, 0
+        return {"frames": frames, "upload": 0.0}
+
+    def chain(self, frame, steps, background=None, want_matte=False, keep_background=False):
+        if background is None and keep_background:
+            background = self._kept
+        else:                                    # its own copy: the caller's is in the shared block
+            self._kept = background = None if background is None else np.array(background)
         out, m = frame, None
         for op, p in steps:
             if op == "denoise":
                 out = self.denoise(out, p.get("strength", 1.0))
             elif op == "matte":
-                m = self.matte(out)
+                m = self.matte(out, p.get("mode", 0))
             elif op == "blur":
                 out = self.blur(out, m, p.get("strength", 0.5))
             elif op == "composite":
@@ -117,6 +139,7 @@ class _FakeVideo:
         return out, (m if want_matte else None)
 
     def face_boxes(self, frame):
+        self._load("face_boxes", frame.shape[:2])
         return [(10.0, 20.0, 30.0, 40.0)]
 
     def eye_contact(self, frame):
@@ -203,6 +226,7 @@ def serve(conn) -> None:
     blocks: dict[str, object] = {}
     failed: set = set()
     next_id = 1
+    arrays = res = outs = None
     while True:
         try:
             msg = protocol.recv(conn)
@@ -245,7 +269,8 @@ def serve(conn) -> None:
                         blocks.pop(old).close()
                     blocks[name] = protocol.attach(name)
                 buf = blocks[name].buf if name else memoryview(b"")
-                arrays = protocol.unpack(buf, msg.get("arrays") or [])
+                # views of the shared block: the results are written to it only after the call
+                arrays = protocol.unpack(buf, msg.get("arrays") or [], copy=False)
                 args = msg.get("args") or {}
                 if not isinstance(args, dict):
                     raise ValueError("args must be an object")
@@ -255,7 +280,8 @@ def serve(conn) -> None:
                 elif method == "chain":
                     steps = [(str(op), dict(prm)) for op, prm in args.get("steps", [])]
                     res = obj.chain(arrays[0], steps, background=arrays[1] if len(arrays) > 1 else None,
-                                    want_matte=bool(args.get("want_matte")))
+                                    want_matte=bool(args.get("want_matte")),
+                                    keep_background=bool(args.get("keep_background")))
                 else:
                     res = getattr(obj, method)(*arrays, **args)
                 if isinstance(res, tuple):           # several images (chain: frame, matte or None)
@@ -263,9 +289,14 @@ def serve(conn) -> None:
                     protocol.send(conn, {"ok": True, "arrays": protocol.pack(buf, outs)})
                 elif isinstance(res, np.ndarray):
                     protocol.send(conn, {"ok": True, "arrays": protocol.pack(buf, [res])})
+                elif isinstance(res, dict):          # stats: numbers by name
+                    protocol.send(conn, {"ok": True, "value": {str(k): float(v) for k, v in res.items()}})
                 else:
                     value = [list(map(float, b)) for b in res] if isinstance(res, list) else None
                     protocol.send(conn, {"ok": True, "value": value})
+                # the arguments were views of the shared block, which cannot be closed while one is
+                # alive (the channel replaces its block when a frame needs a larger one)
+                arrays = res = outs = None
             elif op == "close":
                 kind, obj = objs.pop(int(msg["id"]), (None, None))
                 if obj is not None:
@@ -279,6 +310,7 @@ def serve(conn) -> None:
             else:
                 raise ValueError(f"unknown operation {op!r}")
         except Exception as e:  # noqa: BLE001
+            arrays = res = outs = None
             tb = traceback.extract_tb(e.__traceback__)
             where = f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""
             if op == "call":                          # once per object and error, not per frame

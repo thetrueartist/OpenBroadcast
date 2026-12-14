@@ -11,6 +11,7 @@ feature under the mock driver:
 from __future__ import annotations
 
 import ctypes
+import time
 import logging
 import sys
 from pathlib import Path
@@ -212,6 +213,20 @@ class MaxineAR:
         self.model_dir = Path(runtime_dir) / "models"
         self.api = api or NvAR(Path(runtime_dir))
         self._f: dict[str, NvArFeature] = {}
+        self._clock: dict = {}
+        self._frames = 0
+
+    def _timed(self, what: str, fn):
+        t0 = time.perf_counter()
+        r = fn()
+        self._clock[what] = self._clock.get(what, 0.0) + time.perf_counter() - t0
+        return r
+
+    def stats(self) -> dict:
+        """Milliseconds a frame since the last call, by feature (upload and run) and download."""
+        clock, frames = self._clock, self._frames
+        self._clock, self._frames = {}, 0
+        return {"frames": frames, **{k: round(1000.0 * v / max(frames, 1), 3) for k, v in clock.items()}}
 
     def _feature(self, name: str, w: int, h: int) -> NvArFeature:
         f = self._f.get(name)
@@ -224,13 +239,15 @@ class MaxineAR:
 
     def face_boxes(self, frame: np.ndarray) -> list[tuple[float, float, float, float]]:
         f = self._feature("FaceBoxDetection", frame.shape[1], frame.shape[0])
-        f.run(frame)
+        self._frames += 1
+        self._timed("FaceBoxDetection", lambda: f.run(frame))
         return f.boxes()
 
     def eye_contact(self, frame: np.ndarray) -> np.ndarray:
         f = self._feature("GazeRedirection", frame.shape[1], frame.shape[0])
-        f.run(frame)
-        return f.output_image()
+        self._frames += 1
+        self._timed("GazeRedirection", lambda: f.run(frame))
+        return self._timed("download", f.output_image)
 
     def close(self) -> None:
         for f in self._f.values():

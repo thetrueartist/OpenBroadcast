@@ -5,6 +5,12 @@ Proxies stand in for NVIDIA's effect objects with the same interface as the in-p
 proxy has its own connection, so a slow video call never delays audio. A call that times out or
 finds the worker gone raises WorkerError; the pipelines treat that like any NVIDIA failure (fall
 back and say why, or, in NVIDIA only mode, stop the effect and say why).
+
+The first call that needs a model loads it, which takes seconds once its GPU code is cached and
+minutes the first time on a GPU. The live camera does not wait for that (wait_for_loads False):
+the load runs in the background, calls raise Loading until it is done, and the pipeline shows the
+frame as it can meanwhile. On an RX 9070 XT the camera stood still for 37 to 52 s at the first use
+of each effect, and again whenever a setting needed another model.
 """
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
 from multiprocessing.connection import Client
@@ -30,6 +37,15 @@ log = get_logger("nvidia.worker")
 
 class WorkerError(RuntimeError):
     """The worker is gone, timed out, or refused a request."""
+
+
+class Loading(WorkerError, engines.NotReady):
+    """NVIDIA's runtime is loading what the call needs, or is busy loading something else on the
+    same connection. Not a failure: the same call works once the load is done."""
+
+
+#: after a load failed, how long until it is tried again (a frame asks many times a second)
+RETRY_LOAD_AFTER = 30.0
 
 
 @dataclass
@@ -62,10 +78,17 @@ class Channel:
         self.shm: Optional[shared_memory.SharedMemory] = None
         self.broken: Optional[str] = None
 
-    def request(self, msg: dict, timeout: float) -> dict:
-        with self.lock:
+    def request(self, msg: dict, timeout: float, wait: bool = True, before=None) -> dict:
+        """`wait` False: if another request is in progress on this connection (a model being
+        loaded), raise Loading instead of waiting for it. `before` runs once the connection is
+        this request's (it fills the shared block, which the request in progress was using)."""
+        if not self.lock.acquire(blocking=wait):
+            raise Loading("NVIDIA's runtime is loading a model")
+        try:
             if self.broken:
                 raise WorkerError(self.broken)
+            if before is not None:
+                msg = before() or msg
             try:
                 protocol.send(self.conn, msg)
                 reply = protocol.recv(self.conn, timeout)
@@ -77,8 +100,17 @@ class Channel:
             except (EOFError, OSError, ValueError) as e:
                 self.broken = self.client.failure(wait=2.0) or f"lost the NVIDIA worker: {type(e).__name__}"
                 raise WorkerError(self.broken) from None
-        if not reply.get("ok"):
-            raise WorkerError(str(reply.get("error", "the worker refused the request")))
+            if not reply.get("ok"):
+                raise WorkerError(str(reply.get("error", "the worker refused the request")))
+            return self._result(reply) if before is not None else reply
+        finally:
+            self.lock.release()
+
+    def _result(self, reply: dict) -> dict:
+        """The arrays of a reply, copied out of the shared block while the connection is still
+        this request's (the next request overwrites the block)."""
+        if reply.get("arrays") and self.shm is not None:
+            reply["_arrays"] = protocol.unpack(self.shm.buf, reply["arrays"])
         return reply
 
     def _block(self, size: int):
@@ -94,14 +126,18 @@ class Channel:
         return int(r["id"]), r.get("info") or {}
 
     def call(self, oid: int, method: str, arrays=(), args=None, timeout: float = 5.0, out_bytes: int = 0,
-             all_arrays: bool = False):
+             all_arrays: bool = False, wait: bool = True):
         arrays = [np.asarray(a) for a in arrays]
-        shm = self._block(max(protocol.need(arrays), out_bytes)) if (arrays or out_bytes) else None
-        specs = protocol.pack(shm.buf, arrays) if shm is not None else []
-        r = self.request({"op": "call", "id": oid, "method": method, "shm": shm.name if shm else "",
-                          "arrays": specs, "args": args or {}}, timeout)
-        if r.get("arrays"):
-            got = protocol.unpack(shm.buf, r["arrays"])
+
+        def fill() -> dict:                    # with the connection held: the block is this call's
+            shm = self._block(max(protocol.need(arrays), out_bytes)) if (arrays or out_bytes) else None
+            specs = protocol.pack(shm.buf, arrays) if shm is not None else []
+            return {"op": "call", "id": oid, "method": method, "shm": shm.name if shm else "",
+                    "arrays": specs, "args": args or {}}
+
+        r = self.request({"op": "call", "method": method}, timeout, wait, before=fill)
+        got = r.get("_arrays")
+        if got:
             return got if all_arrays else got[0]
         return [] if all_arrays else r.get("value")
 
@@ -259,6 +295,8 @@ class AudioProxy:
         self.model_name = info.get("model_name", "")
         self.latency = int(info.get("latency", 0))
         self.params: dict = {}
+        #: set by the service: called instead of closing, so a loaded model is kept for the next user
+        self.release = None
         # the first frame may load and translate GPU code: wait for it here, not in the audio thread
         self.ch.call(self.id, "process", [np.zeros(self.FRAME, np.float32)], {}, open_timeout)
 
@@ -274,6 +312,14 @@ class AudioProxy:
         self.ch.call(self.id, "reset", [], {}, 5.0)
 
     def close(self) -> None:
+        """Done with the effect. A proxy the service handed out goes back to it with the model still
+        loaded (loading one takes far longer than anything else here); otherwise it is destroyed."""
+        if self.release is not None and not self.ch.broken:
+            self.release(self)
+            return
+        self.destroy()
+
+    def destroy(self) -> None:
         try:
             self.ch.request({"op": "close", "id": self.id}, 5.0)
         except WorkerError:
@@ -282,27 +328,85 @@ class AudioProxy:
 
 
 class _FrameProxy:
-    """Shared by the video and AR proxies: the first call at a frame size may load models and
-    translate GPU code, so it gets the long timeout; later calls get the per-frame one."""
+    """Shared by the video and AR proxies. A call names what it needs loaded (`needs`: the effect,
+    the frame size and the settings that select a model). What has been loaded is answered within
+    the per-frame timeout. What has not is loaded by the call itself, which then takes as long as
+    the load: the caller waits (wait_for_loads, the default: the hardware test, anything that is
+    not live), or the load runs in the background and the call raises Loading until it is done."""
 
     kind = ""
     backend = engines.NVIDIA
 
     def __init__(self, client: WorkerClient, runtime: str, open_timeout: float = 900.0,
-                 frame_timeout: float = 3.0):
+                 frame_timeout: float = 3.0, wait_for_loads: bool = True):
         self.ch = client.channel()
         self.open_timeout, self.frame_timeout = open_timeout, frame_timeout
+        self.wait_for_loads = wait_for_loads
         self.id, info = self.ch.open(self.kind, {"runtime": runtime}, open_timeout)
         self.model_name = info.get("model_name", "")
         self._seen: set = set()
+        self._state = threading.Lock()
+        self._loading: Optional[tuple] = None           # (what, since)
+        self._failed: dict = {}                         # needs -> (error, when)
 
-    def _call(self, method: str, arrays, args=None, out_like: Optional[np.ndarray] = None):
-        key = (method, tuple(np.asarray(arrays[0]).shape))
-        timeout = self.frame_timeout if key in self._seen else self.open_timeout
-        out_bytes = np.asarray(arrays[0]).nbytes * 2 if out_like is None else out_like.nbytes
-        r = self.ch.call(self.id, method, arrays, args or {}, timeout, out_bytes)
-        self._seen.add(key)
-        return r
+    def loaded(self, needs: tuple) -> bool:
+        return all(n in self._seen for n in needs)
+
+    def _call(self, method: str, arrays, args=None, out_bytes: int = 0, needs: tuple = (),
+              all_arrays: bool = False):
+        args = args or {}
+        if self.loaded(needs):
+            return self.ch.call(self.id, method, arrays, args, self.frame_timeout, out_bytes, all_arrays,
+                                wait=self.wait_for_loads)
+        if self.wait_for_loads:
+            r = self.ch.call(self.id, method, arrays, args, self.open_timeout, out_bytes, all_arrays)
+            self._seen.update(needs)
+            return r
+        missing = tuple(n for n in needs if n not in self._seen)
+        what = ", ".join(dict.fromkeys(str(n[0]) for n in missing))
+        with self._state:
+            failed = self._failed.get(missing)
+            if failed and time.monotonic() - failed[1] < RETRY_LOAD_AFTER:
+                raise WorkerError(failed[0])
+            if self._loading is None:
+                self._loading = (what, time.monotonic())
+                # the frame is the caller's and changes under it: the load gets its own copy
+                copies = [np.array(a) for a in arrays]
+                threading.Thread(target=self._load, name="nvidia-load", daemon=True,
+                                 args=(missing, what, method, copies, dict(args), out_bytes, all_arrays)).start()
+            what, since = self._loading
+        raise Loading(f"loading NVIDIA's {what} ({time.monotonic() - since:.0f} s)")
+
+    def _load(self, needs: tuple, what: str, method: str, arrays, args, out_bytes: int, all_arrays: bool) -> None:
+        t0 = time.monotonic()
+        try:
+            self.ch.call(self.id, method, arrays, args, self.open_timeout, out_bytes, all_arrays)
+            self._seen.update(needs)
+            self._failed.pop(needs, None)
+            log.info("NVIDIA's %s loaded in %.1f s", what, time.monotonic() - t0)
+        except WorkerError as e:
+            self._failed[needs] = (str(e), time.monotonic())
+            log.warning("NVIDIA's %s did not load after %.1f s: %s", what, time.monotonic() - t0, e)
+        except Exception as e:  # noqa: BLE001  (never let the thread die silently)
+            self._failed[needs] = (f"{type(e).__name__}: {e}", time.monotonic())
+            log.exception("loading NVIDIA's %s", what)
+        finally:
+            with self._state:
+                self._loading = None
+
+    def loading(self) -> Optional[str]:
+        """What is being loaded in the background, if anything."""
+        cur = self._loading
+        return cur[0] if cur else None
+
+    def stats(self) -> dict:
+        """The worker's account of where the frames' time went since the last call ({} if it is
+        busy or does not keep one)."""
+        try:
+            r = self.ch.call(self.id, "stats", [], {}, 2.0, wait=False)
+        except WorkerError:
+            return {}
+        return r if isinstance(r, dict) else {}
 
     def close(self) -> None:
         try:
@@ -312,49 +416,96 @@ class _FrameProxy:
         self.ch.close()
 
 
+def _size(frame) -> tuple:
+    return tuple(np.asarray(frame).shape[:2])
+
+
 class VideoProxy(_FrameProxy):
     """NVIDIA's video effects in the worker (as openbroadcast.nvidia.vfx.MaxineVideo)."""
     kind = "vfx"
 
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._background = None                         # weak reference to the picture the worker holds
+
+    # what each call needs loaded: (effect, frame size, the settings that select a model)
+    @staticmethod
+    def _needs_matte(frame, mode) -> tuple:
+        return ("GreenScreen", _size(frame), int(mode))
+
+    @staticmethod
+    def _needs_denoise(frame, strength) -> tuple:
+        return ("Denoising", _size(frame), float(strength) >= 0.5)
+
     def matte(self, frame, mode: int = 0):
         h, w = frame.shape[:2]
-        return self._call("matte", [frame], {"mode": int(mode)}, np.empty((h, w), np.float32))
+        return self._call("matte", [frame], {"mode": int(mode)}, h * w * 4, (self._needs_matte(frame, mode),))
 
     def blur(self, frame, matte, strength: float):
-        return self._call("blur", [frame, np.asarray(matte, np.float32)], {"strength": float(strength)}, frame)
+        return self._call("blur", [frame, np.asarray(matte, np.float32)], {"strength": float(strength)},
+                          frame.nbytes, (("BackgroundBlur", _size(frame)),))
 
     def denoise(self, frame, strength: float):
-        return self._call("denoise", [frame], {"strength": float(strength)}, frame)
+        return self._call("denoise", [frame], {"strength": float(strength)}, frame.nbytes,
+                          (self._needs_denoise(frame, strength),))
 
     def composite(self, frame, matte, background):
-        return self._call("composite", [frame, np.asarray(matte, np.float32), background], {}, frame)
+        return self._call("composite", [frame, np.asarray(matte, np.float32), background], {}, frame.nbytes,
+                          (("compositing", _size(frame)),))
 
     def remove(self, frame, matte, color_bgr):
         return self._call("remove", [frame, np.asarray(matte, np.float32)],
-                          {"color_bgr": [int(c) for c in color_bgr]}, frame)
-
+                          {"color_bgr": [int(c) for c in color_bgr]}, frame.nbytes, (("compositing", _size(frame)),))
 
     SUPERRES_SCALES = (4 / 3, 1.5, 2.0, 3.0, 4.0)
 
+    def chain_needs(self, frame, steps: list) -> tuple:
+        needs = []
+        for op, p in steps:
+            if op == "matte":
+                needs.append(self._needs_matte(frame, p.get("mode", 0)))
+            elif op == "denoise":
+                needs.append(self._needs_denoise(frame, p.get("strength", 1.0)))
+            elif op == "blur":
+                needs.append(("BackgroundBlur", _size(frame)))
+            elif op in ("composite", "remove"):
+                needs.append(("compositing", _size(frame)))
+            elif op == "superres":
+                needs.append(("SuperRes", _size(frame), round(float(p["scale"]), 3), int(p.get("mode", 1))))
+        return tuple(dict.fromkeys(needs))
+
     def chain(self, frame, steps: list, background=None, want_matte: bool = False):
         """Several NVIDIA effects in one call, the frame staying in GPU memory in the worker
-        (MaxineVideo.chain): one round trip and one upload and download per frame."""
+        (MaxineVideo.chain): one round trip and one upload and download per frame. A background
+        picture is sent when it changes, not with every frame: the worker keeps it on the GPU."""
         h, w = frame.shape[:2]
         scale = next((float(p["scale"]) for op, p in steps if op == "superres"), 1.0)
         out_bytes = int(round(h * scale)) * int(round(w * scale)) * 3 + h * w * 4 + 64
-        arrays = [frame] + ([background] if background is not None else [])
-        key = ("chain", tuple(frame.shape), tuple(op for op, _ in steps))
-        timeout = self.frame_timeout if key in self._seen else self.open_timeout
-        got = self.ch.call(self.id, "chain", arrays, {"steps": [[op, dict(p)] for op, p in steps],
-                                                       "want_matte": bool(want_matte)},
-                           timeout, out_bytes, all_arrays=True)
-        self._seen.add(key)
+        needs = self.chain_needs(frame, steps)
+        held, held_size = (self._background[0](), self._background[1]) if self._background else (None, None)
+        keep = background is not None and held is background and held_size == _size(frame) and self.loaded(needs)
+        arrays = [frame] + ([background] if background is not None and not keep else [])
+        try:
+            got = self._call("chain", arrays, {"steps": [[op, dict(p)] for op, p in steps],
+                                               "want_matte": bool(want_matte), "keep_background": keep},
+                             out_bytes, needs, all_arrays=True)
+        except Loading:
+            raise
+        except WorkerError:
+            self._background = None                     # whatever happened, send the picture again
+            raise
+        if background is not None and not keep:
+            try:
+                self._background = (weakref.ref(background), _size(frame))
+            except TypeError:
+                self._background = None
         return got[0], (got[1].astype(np.float32) if len(got) > 1 else None)
 
     def superres(self, frame, scale: float, mode: int = 1):
         h, w = frame.shape[:2]
-        out = np.empty((int(round(h * scale)), int(round(w * scale)), 3), np.uint8)
-        return self._call("superres", [frame], {"scale": float(scale), "mode": int(mode)}, out)
+        return self._call("superres", [frame], {"scale": float(scale), "mode": int(mode)},
+                          int(round(h * scale)) * int(round(w * scale)) * 3,
+                          (("SuperRes", _size(frame), round(float(scale), 3), int(mode)),))
 
 
 class ARProxy(_FrameProxy):
@@ -362,7 +513,7 @@ class ARProxy(_FrameProxy):
     kind = "ar"
 
     def face_boxes(self, frame):
-        return [tuple(b) for b in (self._call("face_boxes", [frame]) or [])]
+        return [tuple(b) for b in (self._call("face_boxes", [frame], {}, 0, (("face detection", _size(frame)),)) or [])]
 
     def eye_contact(self, frame):
-        return self._call("eye_contact", [frame], {}, frame)
+        return self._call("eye_contact", [frame], {}, frame.nbytes, (("eye contact", _size(frame)),))
