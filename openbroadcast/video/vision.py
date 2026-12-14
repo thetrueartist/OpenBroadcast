@@ -241,7 +241,8 @@ class VisionContext:
         self._mask_done = False
         self._faces = None
         self._mesh_done = False
-        self.alpha: Optional[np.ndarray] = None  # set by background removal
+        #: set by background removal, for the preview: float 0 to 1, or uint8 0 to 255
+        self.alpha: Optional[np.ndarray] = None
         #: whether this frame's matte is NVIDIA's (GreenScreen) or OpenBroadcast's segmentation
         self.mask_from_nvidia = False
         #: why NVIDIA's matte was not used for this frame while its model loads, if that is why

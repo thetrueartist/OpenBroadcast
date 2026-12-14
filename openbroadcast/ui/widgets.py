@@ -679,8 +679,8 @@ def bgr_to_qimage(frame: np.ndarray, max_w: int = 0, alpha: Optional[np.ndarray]
         if alpha is not None:
             alpha = cv2.resize(alpha, (max_w, nh), interpolation=cv2.INTER_AREA)
         h, w = nh, max_w
-    if alpha is not None:
-        a = np.clip(alpha * 255, 0, 255).astype(np.uint8)
+    if alpha is not None:       # uint8 0 to 255 (NVIDIA's matte as it is) or float 0 to 1
+        a = alpha if alpha.dtype == np.uint8 else np.clip(alpha * 255, 0, 255).astype(np.uint8)
         bgra = np.dstack([frame, a])
         rgba = np.ascontiguousarray(bgra[..., [2, 1, 0, 3]])
         return QImage(rgba.data, w, h, w * 4, QImage.Format_RGBA8888).copy()

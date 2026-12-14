@@ -827,6 +827,11 @@ def test_a_chain_on_the_gpu_matches_the_effects_one_by_one(vfx_runtime):
                           want_matte=True)
     np.testing.assert_array_equal(out, mv.blur(d, m, 0.5))
     np.testing.assert_array_equal(matte, m)
+    # the same matte as NVIDIA's effect made it, a byte a pixel, with no float copy
+    _, raw = mv.chain(f, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}), ("blur", {"strength": 0.5})],
+                      want_matte=True, matte_u8=True)
+    assert raw.dtype == np.uint8
+    np.testing.assert_array_equal(raw.astype(np.float32) / 255.0, m)
     bg = _frame(36, 64, 11)
     out, _ = mv.chain(f, [("matte", {"mode": 0}), ("composite", {})], background=bg)
     np.testing.assert_array_equal(out, mv.composite(f, mv.matte(f), bg))

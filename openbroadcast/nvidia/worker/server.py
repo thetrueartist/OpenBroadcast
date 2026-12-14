@@ -117,7 +117,7 @@ class _FakeVideo:
         frames, self._frames = self._frames, 0
         return {"frames": frames, "upload": 0.0}
 
-    def chain(self, frame, steps, background=None, want_matte=False, keep_background=False):
+    def chain(self, frame, steps, background=None, want_matte=False, keep_background=False, matte_u8=False):
         if background is None and keep_background:
             background = self._kept
         else:                                    # its own copy: the caller's is in the shared block
@@ -136,6 +136,8 @@ class _FakeVideo:
                 out = self.remove(out, m, p.get("color", (0, 0, 0)))
             elif op == "superres":
                 out = self.superres(out, p["scale"])
+        if m is not None and matte_u8:
+            m = np.clip(m * 255.0 + 0.5, 0, 255).astype(np.uint8)
         return out, (m if want_matte else None)
 
     def face_boxes(self, frame):
@@ -281,7 +283,8 @@ def serve(conn) -> None:
                     steps = [(str(op), dict(prm)) for op, prm in args.get("steps", [])]
                     res = obj.chain(arrays[0], steps, background=arrays[1] if len(arrays) > 1 else None,
                                     want_matte=bool(args.get("want_matte")),
-                                    keep_background=bool(args.get("keep_background")))
+                                    keep_background=bool(args.get("keep_background")),
+                                    matte_u8=bool(args.get("matte_u8")))
                 else:
                     res = getattr(obj, method)(*arrays, **args)
                 if isinstance(res, tuple):           # several images (chain: frame, matte or None)

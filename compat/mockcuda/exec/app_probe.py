@@ -11,6 +11,7 @@ OPENBROADCAST_NVIDIA_AFX, _VFX and _AR; the CUDA driver is whatever nvcuda.dll t
 
 Cases:
     hwtest     the hardware test's gpu, inference and combined stages (openbroadcast.validation.runner)
+    performance  the hardware test's performance stage: what a user switches on, at 720p and 1080p
     audio      each audio model through its proxy: loaded, a second of noise processed, closed
     effects    every method of the video and AR proxies on a photo, each output saved as a PNG
     pipeline   the video runner in NVIDIA only mode with the effect sets a user can switch on, and
@@ -90,6 +91,26 @@ def case_hwtest(out: Path, a) -> dict:
                           for k, v in (res.get("inference", {}).get("details") or {}).items()},
             "combined": {k: {"status": v.get("status"), "engines": v.get("engines"), "timing": v.get("timing")}
                          for k, v in (res.get("combined", {}).get("details") or {}).items()}}
+
+
+def case_performance(out: Path, a) -> dict:
+    """The stage as the hardware test runs it. Its figures mean nothing here (no GPU); what is
+    checked is that every case loads, runs on NVIDIA's engine and is accounted for by the worker."""
+    from openbroadcast.validation import runner
+    runner.PERFORMANCE_FRAMES = max(3, a.frames)
+    run = runner.Run(out / "performance", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)
+    try:
+        res = run._performance()
+    finally:
+        if run.client is not None:
+            run.client.stop()
+    (out / "performance" / "results.json").write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+    d = res.get("details") or {}
+    for k, v in d.items():
+        print(json.dumps({"case": "performance", "step": k, "ok": v.get("status") == "pass",
+                          **{x: v.get(x) for x in ("status", "fps", "first_frame_ms", "worker_ms_per_frame", "why", "timing")
+                             if v.get(x) is not None}}), flush=True)
+    return {"ok": bool(d) and all(v.get("status") == "pass" for v in d.values()), "summary": res.get("summary")}
 
 
 def case_effects(out: Path, a) -> dict:
@@ -263,7 +284,8 @@ def case_pipeline(out: Path, a) -> dict:
     return res
 
 
-CASES = {"hwtest": case_hwtest, "audio": case_audio, "effects": case_effects, "pipeline": case_pipeline}
+CASES = {"hwtest": case_hwtest, "performance": case_performance, "audio": case_audio, "effects": case_effects,
+         "pipeline": case_pipeline}
 
 
 def main() -> int:

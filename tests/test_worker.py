@@ -278,7 +278,9 @@ def test_video_chain_is_one_round_trip(client):
     f = np.random.default_rng(1).integers(0, 255, (180, 320, 3), dtype=np.uint8)
     out, m = v.chain(f, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}), ("blur", {"strength": 0.5}),
                          ("superres", {"scale": 2.0})], want_matte=True)
-    assert out.shape == (360, 640, 3) and m.shape == f.shape[:2] and m.dtype == np.float32
+    # the matte crosses as GreenScreen makes it, a byte a pixel: it is for the preview
+    assert out.shape == (360, 640, 3) and m.shape == f.shape[:2] and m.dtype == np.uint8
+    assert np.all(m == 128)                                      # the stand-in's 0.5
     np.testing.assert_array_equal(out[::2, ::2], 255 - f // 2)   # the stand-in's denoise then blur
     bg = np.zeros_like(f)
     out, m = v.chain(f, [("matte", {}), ("composite", {})], background=bg)

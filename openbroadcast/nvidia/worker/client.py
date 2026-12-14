@@ -487,17 +487,20 @@ class VideoProxy(_FrameProxy):
     def chain(self, frame, steps: list, background=None, want_matte: bool = False):
         """Several NVIDIA effects in one call, the frame staying in GPU memory in the worker
         (MaxineVideo.chain): one round trip and one upload and download per frame. A background
-        picture is sent when it changes, not with every frame: the worker keeps it on the GPU."""
+        picture is sent when it changes, not with every frame: the worker keeps it on the GPU.
+        The matte comes back as GreenScreen made it, uint8 0 to 255: it is for the preview, and a
+        float copy of it cost more than the effect (20 ms of a 1080p frame, here without a GPU)."""
         h, w = frame.shape[:2]
         scale = next((float(p["scale"]) for op, p in steps if op == "superres"), 1.0)
-        out_bytes = int(round(h * scale)) * int(round(w * scale)) * 3 + h * w * 4 + 64
+        out_bytes = int(round(h * scale)) * int(round(w * scale)) * 3 + h * w + 64
         needs = self.chain_needs(frame, steps)
         held, held_size = (self._background[0](), self._background[1]) if self._background else (None, None)
         keep = background is not None and held is background and held_size == _size(frame) and self.loaded(needs)
         arrays = [frame] + ([background] if background is not None and not keep else [])
         try:
             got = self._call("chain", arrays, {"steps": [[op, dict(p)] for op, p in steps],
-                                               "want_matte": bool(want_matte), "keep_background": keep},
+                                               "want_matte": bool(want_matte), "keep_background": keep,
+                                               "matte_u8": True},
                              out_bytes, needs, all_arrays=True)
         except Loading:
             raise
@@ -509,7 +512,7 @@ class VideoProxy(_FrameProxy):
                 self._background = (weakref.ref(background), _size(frame))
             except TypeError:
                 self._background = None
-        return got[0], (got[1].astype(np.float32) if len(got) > 1 else None)
+        return got[0], (got[1] if len(got) > 1 else None)
 
     def superres(self, frame, scale: float, mode: int = 1):
         h, w = frame.shape[:2]

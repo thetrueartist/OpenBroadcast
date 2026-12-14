@@ -463,7 +463,7 @@ class MaxineVideo:
         owner._spent("gpu_copy", t0)
 
     def chain(self, frame: np.ndarray, steps: list, background: Optional[np.ndarray] = None,
-              want_matte: bool = False, keep_background: bool = False) -> tuple:
+              want_matte: bool = False, keep_background: bool = False, matte_u8: bool = False) -> tuple:
         """Run NVIDIA effects one after another on one frame with a single upload and a single
         download: every intermediate image stays in GPU memory. steps, in pipeline order:
 
@@ -472,7 +472,9 @@ class MaxineVideo:
 
         blur, composite and remove use the matte of an earlier "matte" step; superres must be last.
         `keep_background`: composite over the picture the last chain uploaded (a still picture is
-        sent and uploaded once, not with every frame). Returns (frame, matte in [0, 1] or None)."""
+        sent and uploaded once, not with every frame). Returns (frame, matte in [0, 1] or None);
+        with `matte_u8` the matte is as GreenScreen made it, uint8 0 to 255, with no conversion (a
+        float matte of a 1080p frame is 8 MB to convert and move for a preview that shows it small)."""
         frame = np.ascontiguousarray(frame, np.uint8)
         h, w = frame.shape[:2]
         self.frames += 1
@@ -555,7 +557,9 @@ class MaxineVideo:
             result = car._down(car.cur, 3)
         m = None
         if want_matte and matte is not None:
-            m = matte_owner._down(matte, 1).astype(np.float32) / 255.0
+            m = matte_owner._down(matte, 1)
+            if not matte_u8:
+                m = m.astype(np.float32) / 255.0
         return result, m
 
     def close(self) -> None:

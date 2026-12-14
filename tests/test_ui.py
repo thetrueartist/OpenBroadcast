@@ -767,3 +767,17 @@ def test_declining_the_fallback_leaves_audio_effects_out_and_says_why(app, engin
     assert engine.state.setting("nvidia_vfx_dir") and engine.state.setting("nvidia_ar_dir")
     assert not engine.state.setting("nvidia_afx_dir") and w._plan() == ["afx"]
     w.reject()
+
+
+def test_the_preview_takes_a_matte_of_bytes_or_of_floats():
+    """Background removal's matte reaches the preview as NVIDIA made it (uint8) or as OpenBroadcast's
+    segmentation gives it (float 0 to 1): the transparency shown is the same."""
+    import numpy as np
+    from openbroadcast.ui.widgets import bgr_to_qimage
+    frame = np.full((4, 6, 3), 200, np.uint8)
+    matte = np.zeros((4, 6), np.uint8)
+    matte[:, 3:] = 255
+    a = bgr_to_qimage(frame, 0, matte)
+    b = bgr_to_qimage(frame, 0, matte.astype(np.float32) / 255.0)
+    assert a == b
+    assert a.pixelColor(0, 0).alpha() == 0 and a.pixelColor(5, 0).alpha() == 255
