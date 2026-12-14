@@ -97,7 +97,7 @@ def case_performance(out: Path, a) -> dict:
     """The stage as the hardware test runs it. Its figures mean nothing here (no GPU); what is
     checked is that every case loads, runs on NVIDIA's engine and is accounted for by the worker."""
     from openbroadcast.validation import runner
-    runner.PERFORMANCE_FRAMES = max(3, a.frames)
+    runner.PERFORMANCE_FRAMES = runner.PROFILE_FRAMES = max(3, a.frames)
     run = runner.Run(out / "performance", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)
     try:
         res = run._performance()
@@ -105,11 +105,16 @@ def case_performance(out: Path, a) -> dict:
         if run.client is not None:
             run.client.stop()
     (out / "performance" / "results.json").write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+    # the report as the application writes it, to read how the stage's tables come out
+    runner.write_report(out / "performance", {"app": "offline", "started": "", "stages": {"performance": res}})
     d = res.get("details") or {}
     for k, v in d.items():
         print(json.dumps({"case": "performance", "step": k, "ok": v.get("status") == "pass",
-                          **{x: v.get(x) for x in ("status", "fps", "first_frame_ms", "worker_ms_per_frame", "why", "timing")
-                             if v.get(x) is not None}}), flush=True)
+                          **{x: v.get(x) for x in ("status", "fps", "first_frame_ms", "worker_ms_per_frame", "why", "timing",
+                                                   "launches_per_frame", "wait_ms_per_frame", "call_ms_per_frame", "shapes")
+                             if v.get(x) is not None},
+                          **({"longest": [f"{r['kernel'][:60]} x{r['launches']:g}" for r in v["kernels"][:3]]}
+                             if v.get("kernels") else {})}), flush=True)
     return {"ok": bool(d) and all(v.get("status") == "pass" for v in d.values()), "summary": res.get("summary")}
 
 

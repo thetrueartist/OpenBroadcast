@@ -35,6 +35,15 @@ what this release changes.
   own, waited for after every step). Background blur, replacement or removal on its own is one
   call to the worker instead of two with the frame uploaded twice. A still background picture is
   sent and uploaded once, not with every frame.
+* **The matte of a removed background crosses as bytes.** The worker converted NVIDIA's matte to
+  32-bit floats and the application converted it back for the preview and the virtual camera:
+  20 ms of a 1080p frame here. It is sent as it comes from NVIDIA's runtime.
+* **A compiled module is kept for the compiler that made it** (ZLUDA patch 0010). ZLUDA keeps every
+  GPU module it compiles and looked one up by its text, the GPU and ZLUDA's commit, which is the
+  same for every build made from these patches: a computer that had run an earlier release went on
+  using what that release had compiled, whatever had changed in the compiler since. The key now
+  holds a hash of the compiler's sources. After this update each model is compiled once more, the
+  first time it loads: minutes, in the background.
 * **The hardware test measures real use.** A recorded run waits for the GPU after every kernel
   launch: the 75 ms a frame of the 1.1.19 report is that, not the speed of the effect, and it made
   the translator's kernel stage last over an hour (170 to 210 ms a launch; 2 µs without). The
@@ -43,6 +52,14 @@ what this release changes.
   frame's time went. One failed check no longer hides the ones after it (blur's failure hid
   compositing). The export includes the application's log, which now has a line every 15 s with the
   camera's mode, the frames a second in and out, each effect's time and engine.
+* **Which kernels a frame's time goes to.** A program queues a model's kernels and waits once, so
+  a frame's time could not be told apart by kernel. ZLUDA has a measuring mode for it (patch 0009,
+  `ZLUDA_PROFILE_LAUNCHES`): every launch is made alone and timed. The performance stage runs
+  each of NVIDIA's video and AR models twenty frames that way, in a worker of its own, and the
+  report lists the kernels by the time a frame spends in them, with the launch calls (the
+  driver's work on the processor) apart from the waiting (the GPU's).
+* **The export has the test's pictures**: what NVIDIA's models made of the test's own drawn frame
+  (nothing from a camera), so that a run on a GPU can be compared with the same frame run here.
 
 Not changed, and known: file processing does not use NVIDIA's video models; one corpus kernel
 (`atomic_return`) has an expectation that depends on the order threads run in.

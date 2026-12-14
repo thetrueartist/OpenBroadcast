@@ -141,6 +141,9 @@ Settings › Effects engine › **Test on this GPU** runs, in stages that resume
    video and AR checked for well-formed output, with per-call latency;
 4. the app's own pipelines in NVIDIA only mode: the combined noise+echo model in real time, and video
    denoise + background blur as one GPU pass, with the engine each effect reports;
+5. speed: what a user switches on, at 720p and 1080p, in frames a second, with the worker's account
+   of where each frame's time went; and, on an AMD GPU, which of NVIDIA's kernels a frame's GPU time
+   goes to (each launch waited for alone);
 
 with GPU load and memory sampled throughout. It writes `report.md`; **Export for sharing** makes a
 zip with your home folder, user and computer names removed, and without audio or binaries. Its only

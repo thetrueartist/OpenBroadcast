@@ -121,7 +121,9 @@ with, with numpy, opencv-python and scipy for win_amd64 unpacked into `Lib\site-
 (`pip download --platform win_amd64 --only-binary=:all:`). numpy needs Microsoft's C runtime, which
 Wine's does not fully provide: `--crt` names a folder that has it (the pinned translator's
 `_internal`). `effects` saves each call's output as a picture; `pipeline` checks that every effect
-set a user can switch on reports NVIDIA's engine.
+set a user can switch on reports NVIDIA's engine; `performance` is the hardware test's speed stage,
+with its report (under `compat/mockhip/run_zluda.py --app` that includes ZLUDA's launch profile:
+which kernels each model launches in a frame; the times mean nothing without a GPU).
 
 Needs Linux with Wine, MinGW-w64, clang 20, the patched ZLUDA's `zoc`, and NvidiaTranslator's Python
 package at the pinned commit. Compiled kernels and the Wine prefix go to `~/.cache/mockcuda-exec`
