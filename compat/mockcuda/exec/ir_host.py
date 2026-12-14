@@ -166,7 +166,7 @@ def saturate_conversions(text: str) -> str:
 
 ATOMIC_ACCESS = re.compile(r"\b(load|store) atomic (.*?)(?: syncscope\(\"[^\"]*\"\))? (?:unordered|monotonic|acquire|release|acq_rel|seq_cst)(?=,|$)")
 SHARED_ACCESS = re.compile(r"^\s+(?:%[\w.]+ = )?(?:load|store|atomicrmw|cmpxchg)\b.*\bptr addrspace\(3\) (?!@llvm)[%@][\w.$]+(?:,| to|$)")
-DIVISION = re.compile(r"^(\s*%[\w.]+ = )(udiv|sdiv|urem|srem)( exact)? (i\d+) (.+), ([^,]+)$", re.M)
+DIVISION = re.compile(r"^(\s*%[\w.]+ = )(udiv|sdiv|urem|srem)( exact)? (i\d+) (.+), ([^,\n]+)$", re.M)
 
 
 def guard_divisions(text: str) -> str:

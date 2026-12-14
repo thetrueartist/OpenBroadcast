@@ -30,6 +30,12 @@ def test_a_division_by_zero_does_not_trap():
     assert "srem i64 %c, 7" in text, "a non-zero constant divisor is left alone"
 
 
+def test_a_divisor_ends_with_its_line():
+    """The instruction after a division need not have a comma: it is not part of the divisor."""
+    text = ir_host.guard_divisions("  %q = udiv i32 %a, %b\n  %f = sitofp i32 %q to double\n  ret void\n")
+    assert "  %q = call i32 @zlh_udiv_i32(i32 %a, i32 %b)\n  %f = sitofp i32 %q to double\n  ret void\n" in text
+
+
 def test_float_to_integer_conversions_saturate():
     """AMD's conversions clamp (and send NaN to zero): LLVM's fptoui/fptosi are undefined out of range."""
     text = ir_host.saturate_conversions("  %x = fptoui float %f to i32\n  %y = fptosi double %g to i64\n")
