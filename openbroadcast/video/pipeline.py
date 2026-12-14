@@ -304,9 +304,10 @@ class VideoPipeline:
                 stats = rt.stats() if rt is not None and hasattr(rt, "stats") else None
                 if stats and stats.get("frames"):
                     worker.append(f"{name} " + ", ".join(f"{k} {v:g}" for k, v in stats.items()))
-            log.info("camera %dx%d@%.0f: %.1f fps in, %.1f fps out, %.1f ms a frame; %s%s",
-                     self.capture.width, self.capture.height, self.capture.fps, self.stats["inFps"],
-                     self.stats["outFps"], self.stats["procMs"], effects,
+            # delivered: what the camera hands over; in: what the effects kept up with
+            log.info("camera %dx%d@%.0f: %.1f fps delivered, %.1f fps in, %.1f fps out, %.1f ms a frame; %s%s",
+                     self.capture.width, self.capture.height, self.capture.fps, self.capture.measured_fps,
+                     self.stats["inFps"], self.stats["outFps"], self.stats["procMs"], effects,
                      ("; NVIDIA worker, ms a frame: " + "; ".join(worker)) if worker else "")
         except Exception:  # noqa: BLE001  (a diagnostic must not stop the camera)
             log.debug("camera timings not logged", exc_info=True)

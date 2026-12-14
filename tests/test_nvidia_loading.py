@@ -354,3 +354,33 @@ def test_while_the_combined_audio_model_loads_the_single_ones_are_not_loaded(mon
         assert np.array_equal(chain.process(x), x)         # NVIDIA only: passes unchanged meanwhile
     finally:
         nvidia.set_factories()
+
+
+def test_the_camera_loop_logs_its_timings_and_engines(monkeypatch, caplog):
+    """A line in the application's log, which a hardware test export includes: the camera's mode,
+    what it delivers and what the effects keep up with, each effect's time and engine, and the
+    worker's account of its frames."""
+    import logging
+    from openbroadcast.video.pipeline import VideoPipeline
+
+    class Maxine(_Maxine):
+        def stats(self):
+            return {"frames": 30, "upload": 0.4, "GreenScreen": 3.2, "download": 5.1}
+    p = VideoPipeline()
+    p.runner.hub.nvidia_requested = True
+    p.runner.hub.maxine = Maxine()
+    monkeypatch.setattr(p.runner.hub, "segment", lambda frame, mode: np.full((18, 32), 0.5, np.float32))
+    p.runner.update({"background_blur": {"strength": 0.7}})
+    p.runner.process(_frame())
+    p.capture.width, p.capture.height, p.capture.fps, p.capture.measured_fps = 1280, 720, 30.0, 29.7
+    p.stats.update(inFps=29.5, outFps=29.5, procMs=12.3)
+    with caplog.at_level(logging.INFO, logger="openbroadcast.video.pipeline"):
+        p._log_timings()
+    line = caplog.records[-1].getMessage()
+    assert "camera 1280x720@30: 29.7 fps delivered, 29.5 fps in, 29.5 fps out, 12.3 ms a frame" in line
+    assert "background_blur" in line and "[nvidia-maxine]" in line
+    assert "NVIDIA worker, ms a frame: video frames 30, upload 0.4, GreenScreen 3.2, download 5.1" in line
+    p.bypass = True                                        # nothing to say with the effects off
+    n = len(caplog.records)
+    p._log_timings()
+    assert len(caplog.records) == n
