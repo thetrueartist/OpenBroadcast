@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 import sys
 import threading
@@ -81,8 +82,27 @@ class _FakeVideo:
         self._loaded: set = set()
         self._frames = 0
 
+    _launches: dict = {}
+
+    def _launched(self, kernel: str) -> None:
+        """With ZLUDA_PROFILE_LAUNCHES set, a line as ZLUDA's launch profile writes it (the totals so
+        far, a millisecond a launch), so that the hardware test's reading of it is tested."""
+        log = os.environ.get("ZLUDA_SASS_TRANSLATOR_LOG")
+        if not log or not os.environ.get("ZLUDA_PROFILE_LAUNCHES"):
+            return
+        n = self._launches
+        n[kernel] = n.get(kernel, 0) + 1
+        rows = [{"kernel": k, "grid": [4, 1, 1], "block": [64, 1, 1], "launches": v, "call_ms": v * 0.01,
+                 "wait_ms": v * 1.0, "longest_ms": 1.01} for k, v in sorted(n.items(), key=lambda kv: -kv[1])]
+        total = sum(n.values())
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"status": "launch_profile", "launches": total, "call_ms": total * 0.01,
+                                "wait_ms": total * 1.0, "shapes": len(n), "captured": 0, "kernels": rows,
+                                "others": {"launches": 0, "call_ms": 0.0, "wait_ms": 0.0}}) + "\n")
+
     def _load(self, *key) -> None:
         self._frames += 1
+        self._launched(f"fake_{key[0]}")
         if key not in self._loaded:
             time.sleep(float(os.environ.get("OPENBROADCAST_WORKER_FAKE_LOAD", "0") or 0))
             if key[0] == "matte" and key[-1] == 7:
@@ -145,6 +165,7 @@ class _FakeVideo:
         return [(10.0, 20.0, 30.0, 40.0)]
 
     def eye_contact(self, frame):
+        self._launched("fake_eye_contact")
         return frame.copy()
 
     def close(self):

@@ -52,6 +52,13 @@ PERFORMANCE_FRAMES = 60
 PERFORMANCE_SIZES = ((1280, 720), (1920, 1080))
 #: settings of the diagnostic run that slow every launch down: not for stages that measure speed
 _DIAGNOSTIC_ENV = ("ZLUDA_CHECK_LAUNCHES", "ZLUDA_LOG_DIR")
+#: frames each model runs with ZLUDA's launch profile on (every launch waited for alone, to see which
+#: kernels a frame's time goes to), and how long the test waits for the profile's line, which ZLUDA
+#: writes at most once a second
+PROFILE_FRAMES = 20
+PROFILE_SETTLE = 1.2
+_PROFILE_ENV = "ZLUDA_PROFILE_LAUNCHES"
+_PROFILE_LOG = "ZLUDA_SASS_TRANSLATOR_LOG"
 
 
 #: no console window for the tools the test runs (the translator, ZLUDA): their output is captured
@@ -440,21 +447,90 @@ class Run:
     def _stage_performance(self) -> dict:
         return self._sampled("performance", self._performance)
 
-    def _quiet_worker(self):
-        """A worker as the application starts it in ordinary use: no call trace, no launch checking."""
+    def _quiet_spec(self):
+        """How the application starts its worker in ordinary use: no call trace, no launch checking."""
         from ..nvidia import runtime_env
-        from ..nvidia.worker.client import WorkerClient
-        if self.client is not None:
-            self.client.stop()
-            self.client = None
         if self._launch:
             spec = self._launch()
         else:
             spec = runtime_env.launch_spec({k: v for k, v in self.settings.items() if k != "zluda_trace"})
         spec.env = {k: v for k, v in spec.env.items() if k not in _DIAGNOSTIC_ENV}
-        self.client = WorkerClient(spec, self.root / "worker.log")
+        return spec
+
+    def _quiet_worker(self):
+        from ..nvidia.worker.client import WorkerClient
+        if self.client is not None:
+            self.client.stop()
+            self.client = None
+        self.client = WorkerClient(self._quiet_spec(), self.root / "worker.log")
         self.client.start(timeout=300)
         return self.client
+
+    def _profiles(self, rts: dict, fake: bool) -> dict:
+        """Which kernels a frame's GPU time goes to: each of NVIDIA's video and AR models a few
+        frames, in a worker of its own with ZLUDA's launch profile on (every launch made alone and
+        timed). The waiting makes the frames slow: how fast the application is, the cases before
+        this say. Without ZLUDA (an NVIDIA GPU) no profile is written and the cases are not run."""
+        from ..core import engines
+        from ..nvidia.worker.client import ARProxy, VideoProxy, WorkerClient, WorkerError
+        from ..video.pipeline import EffectRunner
+        cases = {"background_blur": ("vfx", {"background_blur": {"strength": 0.7}}),
+                 "noise_removal": ("vfx", {"video_noise_removal": {"strength": 0.8}}),
+                 "eye_contact": ("ar", {"eye_contact": {}})}
+        out: dict = {}
+        w, h = PERFORMANCE_SIZES[0]
+        frame = _test_frame(w, h)
+        for name, (rt, enabled) in cases.items():
+            if not rts[rt]:
+                continue
+            key = f"profile_{name}_{h}p"
+            log = self.root / "profile" / f"{name}.jsonl"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.unlink(missing_ok=True)
+            client = proxy = None
+
+            def mark() -> int:
+                time.sleep(PROFILE_SETTLE)        # the launch after this writes the profile's line
+                return log.stat().st_size if log.is_file() else 0
+            try:
+                spec = self._quiet_spec()
+                spec.env = {**spec.env, _PROFILE_ENV: "1", _PROFILE_LOG: str(log)}
+                client = WorkerClient(spec, self.root / "worker.log")
+                client.start(timeout=300)
+                proxy = (VideoProxy if rt == "vfx" else ARProxy)(client, str(rts[rt]))
+                runner = EffectRunner(realtime=True)
+                runner.hub.nvidia_requested = runner.hub.strict = True
+                runner.hub.maxine, runner.hub.maxine_ar = (proxy, None) if rt == "vfx" else (None, proxy)
+                runner.update(enabled)
+                for _ in range(2):                # loads the model, and a frame more
+                    runner.process(frame.copy())
+                at = mark()
+                for _ in range(PROFILE_FRAMES):
+                    runner.process(frame.copy())
+                end = mark()
+                runner.process(frame.copy())
+                info = runner.engine_info()
+                before, after = _profile_line(log, at), _profile_line(log, end)
+                if any(v["engine"] != engines.NVIDIA for v in info.values()):
+                    out[key] = {"status": "fail", "why": "; ".join(
+                        f"{k}: {v.get('error') or v.get('fallback')}" for k, v in info.items()
+                        if v["engine"] != engines.NVIDIA)}
+                elif before is None or after is None:
+                    out[key] = {"status": "skipped", "why": "no launch profile was written: it is ZLUDA's, "
+                                "on AMD GPUs"}
+                else:
+                    out[key] = {"status": "not_hardware" if fake else "pass",
+                                **_profile_per_frame(before, after, PROFILE_FRAMES)}
+            except WorkerError as e:
+                out[key] = {"status": "fail", "why": str(e)}
+            finally:
+                for closing in (getattr(proxy, "close", None), getattr(client, "stop", None)):
+                    try:
+                        if closing is not None:
+                            closing()
+                    except Exception:  # noqa: BLE001
+                        pass
+        return out
 
     def _performance(self) -> dict:
         """Frames a second of what a user switches on, through the application's own runner, and
@@ -555,9 +631,13 @@ class Run:
                         p.close()
                     except Exception:  # noqa: BLE001
                         pass
+        if self.client is not None:              # the profile's workers are its own
+            self.client.stop()
+        out.update(self._profiles(rts, fake))
         ran = [r for r in out.values() if r["status"] != "skipped"]
         status = ("not_hardware" if fake else "fail" if not ran or any(r["status"] == "fail" for r in ran) else "pass")
-        fps = ", ".join(f"{k} {v['fps']:g} fps" for k, v in out.items() if "fps" in v and k.endswith("720p"))
+        first = f"_{PERFORMANCE_SIZES[0][1]}p"
+        fps = ", ".join(f"{k} {v['fps']:g} fps" for k, v in out.items() if "fps" in v and k.endswith(first))
         return {"status": status, "summary": fps or ", ".join(f"{k}: {v['status']}" for k, v in out.items()),
                 "details": out}
 
@@ -619,6 +699,53 @@ def _frame_case(fn, frame: np.ndarray, name: str, fake: bool, save: Optional[Pat
             "timing": _timings(ms[1:]), "first_call_ms": round(ms[0], 1), **detail}
 
 
+def _profile_line(path: Path, offset: int) -> Optional[dict]:
+    """The first launch profile ZLUDA wrote to its log after `offset` bytes."""
+    try:
+        with path.open("rb") as f:
+            f.seek(offset)
+            for raw in f:
+                if b"launch_profile" not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("status") == "launch_profile":
+                    return d
+    except OSError:
+        pass
+    return None
+
+
+def _profile_per_frame(before: dict, after: dict, frames: int, most: int = 25) -> dict:
+    """What `frames` frames added between two profiles (each holds the totals since the worker
+    started), for one frame: the launches, the milliseconds in launch calls and the milliseconds
+    waited for the GPU, and the kernels that took most. A profile names its 60 longest kernels; one
+    that `before` does not name counts from zero."""
+    def shape(k: dict) -> tuple:
+        return k.get("kernel"), tuple(k.get("grid") or ()), tuple(k.get("block") or ())
+    was = {shape(k): k for k in before.get("kernels") or []}
+    rows = []
+    for k in after.get("kernels") or []:
+        b = was.get(shape(k), {})
+        n = k.get("launches", 0) - b.get("launches", 0)
+        if n <= 0:
+            continue
+        rows.append({"kernel": k.get("kernel"), "grid": k.get("grid"), "block": k.get("block"),
+                     "launches": round(n / frames, 2),
+                     "wait_ms": round((k.get("wait_ms", 0.0) - b.get("wait_ms", 0.0)) / frames, 3),
+                     "call_ms": round((k.get("call_ms", 0.0) - b.get("call_ms", 0.0)) / frames, 3)})
+    rows.sort(key=lambda r: -(r["wait_ms"] + r["call_ms"]))
+
+    def total(field: str) -> float:
+        return (after.get(field, 0) - before.get(field, 0)) / frames
+    return {"frames": frames, "launches_per_frame": round(total("launches"), 1),
+            "call_ms_per_frame": round(total("call_ms"), 3), "wait_ms_per_frame": round(total("wait_ms"), 3),
+            "shapes": after.get("shapes"), "captured_launches": after.get("captured", 0) - before.get("captured", 0),
+            "kernels": rows[:most]}
+
+
 STATUS_TEXT = {"pass": "passed", "fail": "FAILED", "error": "ERROR", "skipped": "not run",
                "not_hardware": "not hardware evidence (test stand-in)"}
 
@@ -648,7 +775,7 @@ def write_report(root: Path, state: dict) -> Path:
                   "frame; the worker's figures say where it spent them (download includes the wait for the GPU).", "",
                   "| Case | Result | Frames a second | p50 ms | p99 ms | First frame ms | In the worker |", "|---|---|---|---|---|---|---|"]
         for k, v in perf.items():
-            if k == "gpu":
+            if k == "gpu" or k.startswith("profile_"):
                 continue
             t = v.get("timing") or {}
             where = "; ".join(f"{who}: " + ", ".join(f"{a} {b:g}" for a, b in d.items() if a != "frames")
@@ -660,6 +787,23 @@ def write_report(root: Path, state: dict) -> Path:
         if g:
             lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"]
         lines.append("")
+        for k, v in perf.items():
+            if not k.startswith("profile_"):
+                continue
+            lines += [f"### {k[len('profile_'):]}: where the GPU's time goes", ""]
+            if "kernels" not in v:
+                lines += [f"{STATUS_TEXT.get(v.get('status'), v.get('status'))}: {v.get('why', '')}", ""]
+                continue
+            lines += [f"Every launch waited for alone (ZLUDA's launch profile), over {v['frames']} frames. In a frame: "
+                      f"{v['launches_per_frame']:g} launches, {v['call_ms_per_frame']:g} ms in the launch calls and "
+                      f"{v['wait_ms_per_frame']:g} ms waiting for the GPU, over {v.get('shapes')} kernels and shapes.", "",
+                      "| Kernel | Grid | Block | Launches | Waiting ms | Calls ms |", "|---|---|---|---|---|---|"]
+            for r in v["kernels"]:
+                name = str(r.get("kernel"))
+                lines.append(f"| `{name if len(name) <= 96 else name[:46] + '...' + name[-47:]}` | "
+                             f"{'x'.join(map(str, r.get('grid') or []))} | {'x'.join(map(str, r.get('block') or []))} | "
+                             f"{r['launches']:g} | {r['wait_ms']:g} | {r['call_ms']:g} |")
+            lines.append("")
     for name in ("inference", "combined"):
         d = (st.get(name) or {}).get("details") or {}
         if d:

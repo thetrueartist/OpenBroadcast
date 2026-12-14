@@ -207,6 +207,91 @@ def test_the_performance_stage_times_what_a_user_switches_on(tmp_path, setup, mo
     assert "## performance" in report and "| background_blur_180p | not hardware evidence" in report
 
 
+def test_the_profile_says_which_kernels_a_frame_goes_to(tmp_path, setup, monkeypatch):
+    """Each model a few frames in a worker of its own with ZLUDA's launch profile on. The stand-in
+    writes the profile's lines as ZLUDA does: a launch of one kernel a frame, a millisecond each."""
+    monkeypatch.setattr(runner, "PERFORMANCE_FRAMES", 2)
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((320, 180),))
+    monkeypatch.setattr(runner, "PROFILE_FRAMES", 4)
+    monkeypatch.setattr(runner, "PROFILE_SETTLE", 0.0)
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=_spec)
+    try:
+        res = r._performance()
+    finally:
+        if r.client is not None:
+            r.client.stop()
+    assert "ZLUDA_PROFILE_LAUNCHES" not in r.client.launch.env     # the worker that was timed waits for nothing
+    d = res["details"]
+    blur = d["profile_background_blur_180p"]
+    assert blur["status"] == "not_hardware" and blur["frames"] == 4
+    # two frames before the four that count, and one after: only the four are in the figures
+    assert (blur["launches_per_frame"], blur["wait_ms_per_frame"], blur["call_ms_per_frame"]) == (1.0, 1.0, 0.01)
+    assert blur["kernels"] == [{"kernel": "fake_matte", "grid": [4, 1, 1], "block": [64, 1, 1],
+                                "launches": 1.0, "wait_ms": 1.0, "call_ms": 0.01}]
+    assert [k["kernel"] for k in d["profile_noise_removal_180p"]["kernels"]] == ["fake_denoise"]
+    assert "profile_eye_contact_180p" not in d                     # no AR runtime in this set-up
+    assert res["status"] == "not_hardware" and "fps" in res["summary"]
+    lines = (tmp_path / "run" / "profile" / "background_blur.jsonl").read_text().splitlines()
+    assert len(lines) == 7 and json.loads(lines[-1])["launches"] == 7
+    state = {"app": "x", "started": "now", "stages": {"performance": res}}
+    report = runner.write_report(tmp_path / "run", state).read_text()
+    assert "### background_blur_180p: where the GPU's time goes" in report
+    assert "In a frame: 1 launches, 0.01 ms in the launch calls and 1 ms waiting for the GPU" in report
+    assert "| `fake_matte` | 4x1x1 | 64x1x1 | 1 | 1 | 0.01 |" in report
+    assert "| profile_" not in report                              # not a row of the frames-a-second table
+    with zipfile.ZipFile(runner.export(tmp_path / "run")) as zf:
+        assert "profile/background_blur.jsonl" in zf.namelist()
+
+
+def test_no_profile_without_zluda(tmp_path, setup, monkeypatch):
+    """On an NVIDIA GPU nothing writes a profile: the cases are not run, and that is not a failure."""
+    monkeypatch.setattr(runner, "PERFORMANCE_FRAMES", 2)
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((320, 180),))
+    monkeypatch.setattr(runner, "PROFILE_FRAMES", 2)
+    monkeypatch.setattr(runner, "PROFILE_SETTLE", 0.0)
+    monkeypatch.setattr(runner, "_PROFILE_ENV", "NOT_ZLUDAS")
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=_spec)
+    try:
+        res = r._performance()
+    finally:
+        if r.client is not None:
+            r.client.stop()
+    p = res["details"]["profile_background_blur_180p"]
+    assert p["status"] == "skipped" and "no launch profile" in p["why"]
+    assert res["status"] == "not_hardware"
+    report = runner.write_report(tmp_path / "run", {"app": "x", "started": "now", "stages": {"performance": res}}).read_text()
+    assert "not run: no launch profile was written" in report
+
+
+def test_a_profile_is_the_difference_of_two_lines(tmp_path):
+    k = lambda name, n, wait, call=0.0, grid=(1, 1, 1): {"kernel": name, "grid": list(grid), "block": [8, 1, 1],
+                                                         "launches": n, "wait_ms": wait, "call_ms": call}
+    before = {"launches": 12, "wait_ms": 100.0, "call_ms": 1.0, "shapes": 3, "captured": 2,
+              "kernels": [k("load_only", 10, 90.0), k("conv", 2, 10.0, 1.0)]}
+    after = {"launches": 52, "wait_ms": 500.0, "call_ms": 5.0, "shapes": 4, "captured": 2,
+             "kernels": [k("conv", 22, 310.0, 3.0), k("load_only", 10, 90.0), k("late", 10, 60.0, 1.0),
+                         k("conv", 10, 40.0, 1.0, grid=(2, 1, 1))]}
+    got = runner._profile_per_frame(before, after, 10)
+    assert (got["launches_per_frame"], got["wait_ms_per_frame"], got["call_ms_per_frame"]) == (4.0, 40.0, 0.4)
+    assert got["captured_launches"] == 0 and got["shapes"] == 4
+    # longest first; the same kernel at another grid is another row; what only ran before is left out;
+    # one the first line did not name counts from zero
+    assert got["kernels"] == [
+        {"kernel": "conv", "grid": [1, 1, 1], "block": [8, 1, 1], "launches": 2.0, "wait_ms": 30.0, "call_ms": 0.2},
+        {"kernel": "late", "grid": [1, 1, 1], "block": [8, 1, 1], "launches": 1.0, "wait_ms": 6.0, "call_ms": 0.1},
+        {"kernel": "conv", "grid": [2, 1, 1], "block": [8, 1, 1], "launches": 1.0, "wait_ms": 4.0, "call_ms": 0.1}]
+    assert len(runner._profile_per_frame(before, after, 10, most=2)["kernels"]) == 2
+
+    log = tmp_path / "log.jsonl"
+    first = json.dumps({"status": "launch_profile", "launches": 1})
+    log.write_text(first + "\n" + '{"status":"translated","note":"launch_profile"}\n' + '{"status":"launch_profile", broken\n'
+                   + json.dumps({"status": "launch_profile", "launches": 2}) + "\n")
+    assert runner._profile_line(log, 0)["launches"] == 1
+    assert runner._profile_line(log, len(first) + 1)["launches"] == 2      # other lines and a torn one are passed over
+    assert runner._profile_line(log, log.stat().st_size) is None
+    assert runner._profile_line(tmp_path / "none.jsonl", 0) is None
+
+
 def test_one_failed_video_check_does_not_hide_the_others(tmp_path, setup, monkeypatch):
     """1.1.19: blur failed, and compositing over a picture and over a colour were never tried."""
     from openbroadcast.nvidia.worker import client as wc
