@@ -132,3 +132,91 @@ def test_a_failing_stage_is_recorded_and_the_run_goes_on(tmp_path, setup):
     st = r.run(stages=("gpu", "report"))
     assert st["stages"]["gpu"]["status"] == "error" and "no worker" in st["stages"]["gpu"]["summary"]
     assert json.loads((tmp_path / "run" / "results.json").read_text())["stages"]["report"]["status"] == "pass"
+
+
+def test_the_corpus_stage_runs_without_launch_checking(tmp_path, setup):
+    """A recorded run waits for the GPU after every launch. That is for finding which launch of
+    NVIDIA's runtime faults; for the corpus it made the stage last over an hour on an RX 9070 XT
+    (170 to 210 ms a launch, 200 timed launches for each of 103 kernels)."""
+    script = tmp_path / "fake_hw_validate.py"
+    script.write_text(r"""
+import json, os, sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1]); out.mkdir(parents=True, exist_ok=True)
+(out / "env.json").write_text(json.dumps({k: os.environ.get(k) for k in
+                                         ("ZLUDA_CHECK_LAUNCHES", "ZLUDA_LOG_DIR", "ZLUDA_CC")}))
+(out / "results.json").write_text(json.dumps({"simulated": True, "kernels": [{"name": "k0", "status": "ok"}]}))
+""")
+
+    def recorded():
+        spec = _spec()
+        return LaunchSpec(spec.command, {**spec.env, "ZLUDA_CHECK_LAUNCHES": "1", "ZLUDA_LOG_DIR": str(tmp_path / "t"),
+                                         "ZLUDA_CC": "8.6"}, spec.cwd, via="zluda")
+    runner.Run(tmp_path / "run", setup, lambda m: None, launch=recorded,
+               translator_cmd=[sys.executable, str(script)])._stage_translator()
+    env = json.loads((tmp_path / "run" / "translator" / "env.json").read_text())
+    assert env == {"ZLUDA_CHECK_LAUNCHES": None, "ZLUDA_LOG_DIR": None, "ZLUDA_CC": "8.6"}
+
+
+def test_the_performance_stage_times_what_a_user_switches_on(tmp_path, setup, monkeypatch):
+    """In a worker that records nothing, through the application's runner; with the stand-in the
+    figures are not hardware evidence, and say so."""
+    monkeypatch.setattr(runner, "PERFORMANCE_FRAMES", 5)
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((320, 180),))
+    started = []
+
+    def recorded():
+        spec = _spec()
+        spec = LaunchSpec(spec.command, {**spec.env, "ZLUDA_CHECK_LAUNCHES": "1"}, spec.cwd, via="zluda")
+        started.append(spec)
+        return spec
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=recorded)
+    try:
+        res = r._performance()
+    finally:
+        if r.client is not None:
+            r.client.stop()
+    assert "ZLUDA_CHECK_LAUNCHES" not in r.client.launch.env      # the worker it timed recorded nothing
+    assert res["status"] == "not_hardware"
+    d = res["details"]
+    blur = d["background_blur_180p"]
+    assert blur["status"] == "not_hardware" and blur["fps"] > 0 and blur["timing"]["calls"] == 5
+    assert blur["engines"] == {"background_blur": "nvidia-maxine"}
+    assert blur["worker_ms_per_frame"]["video"]["frames"] == 5     # the worker's own account of those frames
+    assert d["noise_removal_and_blur_180p"]["engines"] == {"video_noise_removal": "nvidia-maxine",
+                                                          "background_blur": "nvidia-maxine"}
+    assert d["eye_contact_180p"]["status"] == "skipped"            # no AR runtime in this set-up
+    assert d["audio_noise_and_echo"]["timing"]["calls"] == 500
+    state = {"app": "x", "started": "now", "stages": {"performance": res}}
+    report = runner.write_report(tmp_path / "run", state).read_text()
+    assert "## performance" in report and "| background_blur_180p | not hardware evidence" in report
+
+
+def test_one_failed_video_check_does_not_hide_the_others(tmp_path, setup, monkeypatch):
+    """1.1.19: blur failed, and compositing over a picture and over a colour were never tried."""
+    from openbroadcast.nvidia.worker import client as wc
+
+    def blur(self, frame, matte, strength):
+        raise wc.WorkerError("NvVFXError: NvVFX_SetString(ModelDir) failed: NvCV status -2")
+    monkeypatch.setattr(wc.VideoProxy, "blur", blur)
+    monkeypatch.setattr(runner, "FRAME_CALLS", 2)
+    monkeypatch.setattr(runner, "AUDIO_SECONDS", 0.2)
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=_spec)
+    try:
+        d = r._inference()["details"]
+    finally:
+        if r.client is not None:
+            r.client.stop()
+    assert d["video_blur"]["status"] == "fail" and "ModelDir" in d["video_blur"]["why"]
+    assert {"video_matte", "video_denoise", "video_composite", "video_remove"} <= set(d)
+    assert all(d[k]["status"] == "not_hardware" for k in ("video_matte", "video_composite", "video_remove"))
+
+
+def test_the_export_has_the_applications_own_log(tmp_path, setup, monkeypatch):
+    from openbroadcast.core.paths import logs_dir
+    logs_dir().mkdir(parents=True, exist_ok=True)
+    (logs_dir() / "openbroadcast.log").write_text("camera 1280x720@30: 29.9 fps in, 29.9 fps out\n")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        assert "29.9 fps out" in zf.read("app-logs/openbroadcast.log").decode()

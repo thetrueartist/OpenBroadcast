@@ -10,6 +10,9 @@ Stages, each recorded in <run>/state.json as soon as it finishes, so a run that 
                 clean reference, video and AR checked for well-formed output; latency of each call
   combined      NVIDIA only mode through the app's own pipelines: the combined noise+echo model and a
                 chained video effect pair, with the engine each effect reports
+  performance   how fast NVIDIA's effects run as the application uses them, at 720p and 1080p, in a
+                worker that records nothing: the checks above run with every launch waited for when
+                CUDA calls are recorded, which makes them several times slower than real use
   report        report.md and results.json, and an export with personal details removed
 
 GPU utilisation and VRAM are sampled during the GPU stages (Windows performance counters). Nothing
@@ -37,8 +40,18 @@ import numpy as np
 from ..branding import APP_NAME, APP_VERSION
 from ..core.paths import data_dir, logs_dir
 
-STAGES = ("environment", "gpu", "translator", "inference", "combined", "report")
+STAGES = ("environment", "gpu", "translator", "inference", "combined", "performance", "report")
 Log = Callable[[str], None]
+#: calls of each video and AR check (the first loads the model and is timed apart), and how much of
+#: the reference recording the audio checks process (None: all of it). The offline runs of this test
+#: on a CPU (compat/mockcuda) lower both.
+FRAME_CALLS = 10
+AUDIO_SECONDS: Optional[float] = None
+#: frames timed for each case of the performance stage, and the frame sizes
+PERFORMANCE_FRAMES = 60
+PERFORMANCE_SIZES = ((1280, 720), (1920, 1080))
+#: settings of the diagnostic run that slow every launch down: not for stages that measure speed
+_DIAGNOSTIC_ENV = ("ZLUDA_CHECK_LAUNCHES", "ZLUDA_LOG_DIR")
 
 
 #: no console window for the tools the test runs (the translator, ZLUDA): their output is captured
@@ -217,7 +230,11 @@ class Run:
             corpus = exe.parent / "_internal" / "sasslift" / "corpus.zip"
             cmd = [str(exe), "hw-validate", "--corpus", str(corpus)]
         spec = self._launch() if self._launch else runtime_env.launch_spec(self.settings)
-        env = {**os.environ, **spec.env}
+        # Without the launch checking of a recorded run: it waits for the GPU after every launch,
+        # which took 170 to 210 ms a launch on an RX 9070 XT and made this stage last over an hour
+        # (200 timed launches for each of 103 kernels). Each kernel runs in a process of its own
+        # and is named in the results, so a fault is put down to its kernel without it.
+        env = {k: v for k, v in {**os.environ, **spec.env}.items() if k not in _DIAGNOSTIC_ENV}
         if spec.via == "zluda":
             # and each kernel that uses shared memory once more as the variant ZLUDA launches when
             # a kernel asks for more shared memory than the GPU has: NVIDIA's larger models depend
@@ -274,6 +291,8 @@ class Run:
                "ar": ar_runtime_dir(s.get("nvidia_ar_dir") or None)}
         results: dict = {}
         clean = q.read(q.CLEAN)
+        if AUDIO_SECONDS:
+            clean = clean[:int(48000 * AUDIO_SECONDS)]
         cases = {"noise_removal": q.mix(clean, "pink", 5.0, seed=1),
                  "room_echo_removal": _reverb(clean),
                  "noise_and_echo_removal": q.mix(_reverb(clean), "pink", 5.0, seed=2)}
@@ -313,7 +332,12 @@ class Run:
                                                            np.zeros_like(frame)),
                           "remove": lambda: v.remove(frame, np.full(frame.shape[:2], 0.5, np.float32), (0, 255, 0))}
                 for name, fn in checks.items():
-                    results[f"video_{name}"] = _frame_case(fn, frame, name, fake, self.root / "video")
+                    try:        # one check that fails says nothing about the next (1.1.19: blur failed,
+                        results[f"video_{name}"] = _frame_case(fn, frame, name, fake, self.root / "video")
+                    except WorkerError as e:      # and compositing was never tried)
+                        results[f"video_{name}"] = {"status": "fail", "why": str(e)}
+                        if not c.alive():
+                            raise
             except WorkerError as e:
                 results["video"] = {"status": "fail", "why": str(e)}
         else:
@@ -322,9 +346,16 @@ class Run:
             try:
                 c = self._fresh_worker()
                 a = ARProxy(c, str(rts["ar"]))
-                results["ar_face_boxes"] = _frame_case(lambda: a.face_boxes(frame), frame, "face_boxes", fake, None)
-                results["ar_eye_contact"] = _frame_case(lambda: a.eye_contact(frame), frame, "eye_contact", fake,
-                                                        self.root / "video")
+                for name, fn, save in (("face_boxes", lambda: a.face_boxes(frame), None),
+                                       ("eye_contact", lambda: a.eye_contact(frame), self.root / "video")):
+                    try:
+                        results[f"ar_{name}"] = _frame_case(fn, frame, name, fake, save)
+                    except WorkerError as e:
+                        results[f"ar_{name}"] = {"status": "fail", "why": str(e)}
+                        if not c.alive():
+                            raise
+                if "boxes" in results.get("ar_face_boxes", {}):
+                    results["ar_face_boxes"]["note"] = "the test frame has no face: no box is the right answer"
             except WorkerError as e:
                 results["ar"] = {"status": "fail", "why": str(e)}
         else:
@@ -360,7 +391,7 @@ class Run:
             if afx:
                 chain = AudioChain(catalog.MICROPHONE, allow_download=False, engine="nvidia", strict=True)
                 chain.update({"noise_removal": {"strength": 1.0}, "room_echo_removal": {"strength": 1.0}})
-                clean = q.read(q.CLEAN)[:48000 * 5]
+                clean = q.read(q.CLEAN)[:int(48000 * min(5.0, AUDIO_SECONDS or 5.0))]
                 noisy = q.mix(_reverb(clean), "pink", 5.0, seed=3)
                 ms = []
                 for i in range(0, len(noisy) - 480 + 1, 480):
@@ -382,7 +413,7 @@ class Run:
                 runner.update({"video_noise_removal": {"strength": 0.8}, "background_blur": {"strength": 0.8}})
                 frame = _test_frame()
                 ms = []
-                for _ in range(30):
+                for _ in range(3 * FRAME_CALLS):
                     t = time.perf_counter()
                     runner.process(frame.copy())
                     ms.append((time.perf_counter() - t) * 1000)
@@ -404,6 +435,130 @@ class Run:
         status = ("not_hardware" if fake else "fail" if not ran or any(r["status"] != "pass" for r in ran)
                   else "pass")
         return {"status": status, "summary": ", ".join(f"{k}: {v['status']}" for k, v in out.items()),
+                "details": out}
+
+    def _stage_performance(self) -> dict:
+        return self._sampled("performance", self._performance)
+
+    def _quiet_worker(self):
+        """A worker as the application starts it in ordinary use: no call trace, no launch checking."""
+        from ..nvidia import runtime_env
+        from ..nvidia.worker.client import WorkerClient
+        if self.client is not None:
+            self.client.stop()
+            self.client = None
+        if self._launch:
+            spec = self._launch()
+        else:
+            spec = runtime_env.launch_spec({k: v for k, v in self.settings.items() if k != "zluda_trace"})
+        spec.env = {k: v for k, v in spec.env.items() if k not in _DIAGNOSTIC_ENV}
+        self.client = WorkerClient(spec, self.root / "worker.log")
+        self.client.start(timeout=300)
+        return self.client
+
+    def _performance(self) -> dict:
+        """Frames a second of what a user switches on, through the application's own runner, and
+        where the worker says each frame's time went. Loading is not timed: every case runs until
+        its models are in before its frames are counted."""
+        from ..core import engines
+        from ..nvidia import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
+        from ..nvidia.worker.client import ARProxy, AudioProxy, VideoProxy, WorkerError
+        from ..video.pipeline import EffectRunner
+        s = self.settings
+        rts = {"afx": afx_runtime_dir(s.get("nvidia_afx_dir") or None),
+               "vfx": vfx_runtime_dir(s.get("nvidia_vfx_dir") or None),
+               "ar": ar_runtime_dir(s.get("nvidia_ar_dir") or None)}
+        out: dict = {}
+        try:
+            c = self._quiet_worker()
+        except WorkerError as e:
+            return {"status": "fail", "summary": str(e), "details": {}}
+        fake = bool(c.hello.get("fake"))
+        cases = {"background_blur": {"background_blur": {"strength": 0.7}},
+                 "background_remove": {"background_remove": {"fillColor": "#00ff00"}},
+                 "noise_removal": {"video_noise_removal": {"strength": 0.8}},
+                 "noise_removal_and_blur": {"video_noise_removal": {"strength": 0.8},
+                                            "background_blur": {"strength": 0.7}},
+                 "eye_contact": {"eye_contact": {}},
+                 "blur_and_eye_contact": {"background_blur": {"strength": 0.7}, "eye_contact": {}}}
+        video = ar = None
+        try:
+            video = VideoProxy(c, str(rts["vfx"])) if rts["vfx"] else None
+            ar = ARProxy(c, str(rts["ar"])) if rts["ar"] else None
+            for w, h in PERFORMANCE_SIZES:
+                frame = _test_frame(w, h)
+                for name, enabled in cases.items():
+                    needs_ar = "eye_contact" in enabled
+                    needs_vfx = any(k != "eye_contact" for k in enabled)
+                    key = f"{name}_{h}p"
+                    if (needs_ar and ar is None) or (needs_vfx and video is None):
+                        out[key] = {"status": "skipped", "why": "the runtime it needs is not set up"}
+                        continue
+                    try:
+                        runner = EffectRunner(realtime=True)
+                        runner.hub.nvidia_requested = runner.hub.strict = True
+                        runner.hub.maxine, runner.hub.maxine_ar = video, ar
+                        runner.update(enabled)
+                        t = time.perf_counter()
+                        runner.process(frame.copy())                # loads what the case needs
+                        load_ms = (time.perf_counter() - t) * 1000
+                        runner.process(frame.copy())
+                        for p in (video, ar):
+                            if p is not None:
+                                p.stats()                          # count from here
+                        ms = []
+                        for _ in range(PERFORMANCE_FRAMES):
+                            t = time.perf_counter()
+                            runner.process(frame.copy())
+                            ms.append((time.perf_counter() - t) * 1000)
+                        info = runner.engine_info()
+                        nvidia = all(v["engine"] == engines.NVIDIA for v in info.values())
+                        where = {}
+                        for label, p in (("video", video if needs_vfx else None), ("ar", ar if needs_ar else None)):
+                            if p is not None:
+                                where[label] = p.stats()
+                        med = statistics.median(ms)
+                        out[key] = {"status": "not_hardware" if fake else ("pass" if nvidia else "fail"),
+                                    "fps": round(1000.0 / med, 1) if med > 0 else 0.0, "timing": _timings(ms),
+                                    "first_frame_ms": round(load_ms, 1), "worker_ms_per_frame": where,
+                                    "engines": {k: v["engine"] for k, v in info.items()},
+                                    **({} if nvidia else {"why": "; ".join(
+                                        f"{k}: {v.get('error') or v.get('fallback')}" for k, v in info.items()
+                                        if v["engine"] != engines.NVIDIA)})}
+                    except WorkerError as e:
+                        out[key] = {"status": "fail", "why": str(e)}
+                        if not c.alive():
+                            raise
+            if rts["afx"]:
+                try:        # how long a 10 ms block of the combined model takes
+                    p = AudioProxy(c, "noise_and_echo_removal", str(rts["afx"]))
+                    x = (np.random.default_rng(3).standard_normal(480) * 0.05).astype(np.float32)
+                    for _ in range(50):
+                        p.process(x)
+                    ms = []
+                    for _ in range(500):
+                        t = time.perf_counter()
+                        p.process(x)
+                        ms.append((time.perf_counter() - t) * 1000)
+                    p.close()
+                    worst = _pct(ms, 99)
+                    out["audio_noise_and_echo"] = {"status": "not_hardware" if fake else ("pass" if worst < 10.0 else "fail"),
+                                                   "timing": _timings(ms), "realtime_budget_ms": 10.0}
+                except WorkerError as e:
+                    out["audio_noise_and_echo"] = {"status": "fail", "why": str(e)}
+        except WorkerError as e:
+            out["worker"] = {"status": "fail", "why": str(e)}
+        finally:
+            for p in (video, ar):
+                if p is not None:
+                    try:
+                        p.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        ran = [r for r in out.values() if r["status"] != "skipped"]
+        status = ("not_hardware" if fake else "fail" if not ran or any(r["status"] == "fail" for r in ran) else "pass")
+        fps = ", ".join(f"{k} {v['fps']:g} fps" for k, v in out.items() if "fps" in v and k.endswith("720p"))
+        return {"status": status, "summary": fps or ", ".join(f"{k}: {v['status']}" for k, v in out.items()),
                 "details": out}
 
     def _stage_report(self) -> dict:
@@ -439,7 +594,7 @@ def _test_frame(w: int = 1280, h: int = 720) -> np.ndarray:
 
 def _frame_case(fn, frame: np.ndarray, name: str, fake: bool, save: Optional[Path]) -> dict:
     ms, res = [], None
-    for _ in range(10):
+    for _ in range(max(2, FRAME_CALLS)):
         t = time.perf_counter()
         res = fn()
         ms.append((time.perf_counter() - t) * 1000)
@@ -487,6 +642,24 @@ def write_report(root: Path, state: dict) -> Path:
     lines += ["", "A stage that ran on this GPU through NVIDIA's runtime is hardware evidence for this "
               "GPU, driver and build only. Video and AR checks are well-formedness and timing checks; "
               "their pictures are in video/ for review. Audio is scored against the clean reference.", ""]
+    perf = (st.get("performance") or {}).get("details") or {}
+    if perf:
+        lines += ["## performance", "", "As the application runs them, with nothing recorded. Milliseconds are for one "
+                  "frame; the worker's figures say where it spent them (download includes the wait for the GPU).", "",
+                  "| Case | Result | Frames a second | p50 ms | p99 ms | First frame ms | In the worker |", "|---|---|---|---|---|---|---|"]
+        for k, v in perf.items():
+            if k == "gpu":
+                continue
+            t = v.get("timing") or {}
+            where = "; ".join(f"{who}: " + ", ".join(f"{a} {b:g}" for a, b in d.items() if a != "frames")
+                              for who, d in (v.get("worker_ms_per_frame") or {}).items() if d)
+            lines.append(f"| {k} | {STATUS_TEXT.get(v.get('status'), v.get('status'))} | {v.get('fps', '')} | "
+                         f"{t.get('p50_ms', '')} | {t.get('p99_ms', '')} | {v.get('first_frame_ms', '')} | "
+                         f"{(where or v.get('why', '')).replace('|', '/')[:300]} |")
+        g = perf.get("gpu")
+        if g:
+            lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"]
+        lines.append("")
     for name in ("inference", "combined"):
         d = (st.get(name) or {}).get("details") or {}
         if d:
@@ -514,7 +687,9 @@ def export(root: Path) -> Path:
     pats = private_patterns()
     z = root / "hardware-test-export.zip"
     text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
-    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log", logs_dir() / "nvafx.log"]
+    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log", logs_dir() / "nvafx.log",
+             # the application's own log: which engine each effect ran on, why, and the camera's timings
+             logs_dir() / "openbroadcast.log"]
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(root.rglob("*")):
             if f.is_file() and f.suffix.lower() in text and f.stat().st_size < 50 << 20 and f != z:
