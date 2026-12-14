@@ -178,7 +178,9 @@ class EffectRunner:
         names = ", ".join(p["detail"].split(",")[0] for _, _, p in plan)
         ms = (time.perf_counter() - t0) * 1000 / len(plan)
         for eid, eff, p in plan:
-            eff.last_engine = engines.info(engines.NVIDIA, f"{p['detail']}; one GPU pass: {names}")
+            # with other effects: which ones shared the pass; alone, its own steps did
+            eff.last_engine = engines.info(engines.NVIDIA, f"{p['detail']}; one GPU pass"
+                                           + (f": {names}" if len(plan) > 1 else ""))
             if p.get("want_matte") and matte is not None:
                 ctx.alpha = matte
                 eff.last_alpha = matte
