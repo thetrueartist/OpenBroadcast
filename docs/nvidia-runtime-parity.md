@@ -104,6 +104,57 @@ one rounding mode for single and double precision (`wide_int_conversions`) and t
 from a half-precision minimum or maximum (`fz900023`, `fz900027`). The translator's own check on a
 CPU (`sasslift cpu-run`) models both and gives 99 of 103.
 
+## Offline runs of 1.1.20 [X] [Z]
+
+Through the application itself this time, not a harness program: its worker process, its bindings
+to NVIDIA's libraries, its proxies, the video runner in NVIDIA only mode and the hardware test's
+stages, in a Windows Python under Wine (`compat/mockcuda/exec/run_app.py`,
+`compat/mockhip/run_zluda.py --app`). The first such run gave the error the RX 9070 XT gave for
+background blur (NvCV −2 from `NvVFX_SetString(ModelDir)`), before the correction, and not after.
+
+**X: every kernel executed on a CPU** (the translator build pinned in this release, ZLUDA's compiler
+with this release's patches; a 1280×720 portrait):
+
+| call of the application's video proxy | result |
+|---|---|
+| matte, quality and performance modes | mean 0.284 in both; the quality matte is the harness's of 1.1.19 (72.45 of 255) |
+| background blur behind that matte | blurred; a weaker strength gives a different picture and loads nothing again |
+| replacement by a picture, removal to a colour | equal to NVIDIA's formula computed on the CPU, every pixel |
+| noise removal, strengths 1 and 0 | smoother pictures: 28.0 and 34.7 dB from the input, the variance of the Laplacian from 446 to 37 and 154 |
+| one pass: matte and blur; matte and replacement; matte and removal with the matte returned | each equal, every pixel, to the separate calls above; the matte the same bytes |
+| one pass: noise removal, matte and blur | the person smoothed as noise removal smooths (variance of the Laplacian 1143 to 84), the background within 1.2 levels of the separate call's blur. Inside the person it is not the separate call's denoised picture (5.3 levels apart): NVIDIA's noise removal keeps state from frame to frame, and these are its fourth frame and its second |
+
+One thing seen and not explained: at strength 1 the denoised picture has a pattern four pixels
+wide, about two levels deep, where the input is flat (a drawn gradient behind the portrait), and
+less of it at strength 0. NVIDIA's model works in 8-bit integers and may give the same on an
+NVIDIA GPU; that has not been compared. The hardware test's export now carries its pictures, so
+the same frame can be compared between a GPU and this run.
+
+**Z: this release's ZLUDA build and the pinned translator, AMD's runtime mocked** (no kernel runs,
+so no output is judged). One run of the hardware test's stages, the performance stage, the three
+audio models, every call of the video and AR proxies and eight sets of effects in the video runner:
+13 worker processes, 1,722 code objects, 3,773 kernels looked up, 48,876 launches of 271 kernels,
+16 captures (84, 74 and 80 nodes, each on one stream), 396 graph launches. No call that AMD's
+runtime refuses or does not survive, and nothing the mock does not model. Every video and AR check
+of the hardware test passed, background blur and both compositing calls among them, and every set
+of effects reported NVIDIA's engine. The three audio scores cannot pass here: they judge the sound.
+
+* **Translations reused.** With the translator's cache from an earlier run: 1,359 modules asked
+  for, none translated again, the translator not started once. GreenScreen's first load took 245 s
+  with an empty cache and 2.8 s with it.
+* **Compiled modules and their compiler (patch 0010).** The first run with this release's build
+  compiled 322 modules although 337 were stored from the build before it; the second compiled none.
+  The hash of the compiler's sources is the same from the Windows build and from a Linux one.
+* **The launch profile (patch 0009).** Launches in a frame at 1280×720: background blur 116 (106
+  kernels and shapes), noise removal 35 (34), eye contact 93 (90). Most are convolutions on 8-bit
+  integers written for NVIDIA's tensor cores (`sm80_xmma_*_i8i8_*_tensor16x8x32`). ZLUDA has AMD's
+  matrix instructions for them on RX 7000 GPUs only; on an RX 9070 XT each is worked out with
+  ordinary instructions and exchanges between lanes. What that costs is for the GPU to say.
+* **The application's own time for a frame**, with no kernel run, so without the GPU's part, and
+  under Wine: 9 to 13 ms at 720p and 19 to 25 ms at 1080p for one or two video effects, of which
+  the worker accounts for 4 to 7 and 8 to 14. The transport between the application and its worker,
+  measured natively, takes 1.2 ms a 720p frame and 2.7 ms a 1080p one.
+
 ## Hardware run of 1.1.19 [H]
 
 RX 9070 XT, driver 32.0.32015.7029, Windows 11, 14 December 2026: the application's own hardware
