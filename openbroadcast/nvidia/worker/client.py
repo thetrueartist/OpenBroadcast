@@ -387,20 +387,29 @@ class _FrameProxy:
 
     def _load(self, needs: tuple, what: str, method: str, arrays, args, out_bytes: int, all_arrays: bool) -> None:
         t0 = time.monotonic()
+        error: Optional[str] = "the load was interrupted"
         try:
             self.ch.call(self.id, method, arrays, args, self.open_timeout, out_bytes, all_arrays)
-            self._seen.update(needs)
-            self._failed.pop(needs, None)
-            log.info("NVIDIA's %s loaded in %.1f s", what, time.monotonic() - t0)
+            error = None
         except WorkerError as e:
-            self._failed[needs] = (str(e), time.monotonic())
-            log.warning("NVIDIA's %s did not load after %.1f s: %s", what, time.monotonic() - t0, e)
+            error = str(e)
         except Exception as e:  # noqa: BLE001  (never let the thread die silently)
-            self._failed[needs] = (f"{type(e).__name__}: {e}", time.monotonic())
+            error = f"{type(e).__name__}: {e}"
             log.exception("loading NVIDIA's %s", what)
         finally:
+            # the outcome and the end of the load change together: a caller is told "loading" or the
+            # outcome, never an outcome while loading() still names the model
             with self._state:
+                if error is None:
+                    self._seen.update(needs)
+                    self._failed.pop(needs, None)
+                else:
+                    self._failed[needs] = (error, time.monotonic())
                 self._loading = None
+        if error is None:
+            log.info("NVIDIA's %s loaded in %.1f s", what, time.monotonic() - t0)
+        else:
+            log.warning("NVIDIA's %s did not load after %.1f s: %s", what, time.monotonic() - t0, error)
 
     def loading(self) -> Optional[str]:
         """What is being loaded in the background, if anything."""
