@@ -1,0 +1,312 @@
+diff --git a/zluda/src/impl/sass_translator.rs b/zluda/src/impl/sass_translator.rs
+index a290a39..f4b3fb1 100644
+--- a/zluda/src/impl/sass_translator.rs
++++ b/zluda/src/impl/sass_translator.rs
+@@ -25,6 +25,9 @@
+ //!                              (function::launch_kernel); slow, for finding a faulting kernel
+ //!                              and an access violation or stack overflow anywhere in the
+ //!                              process is logged with the module it happened in (crash.rs)
++//!   SASSLIFT_CACHE_DIR         the translator's cache folder. When the translator is an
++//!                              executable (not a script), what it returned is also kept there
++//!                              (`zluda-hook`) and reused without starting it: see `reuse`
+ use std::{
+     ffi::c_void,
+     io::Write,
+@@ -142,6 +145,187 @@ fn run_translator(input: &[u8]) -> Option<String> {
+ }
+ 
+ fn run_translator_with(input: &[u8], extra: &[&str]) -> Option<String> {
++    let kept = reuse::place(input, extra);
++    if let Some(ptx) = kept.as_deref().and_then(reuse::load) {
++        report(format!("{{\"status\":\"reused\",\"bytes\":{}}}", ptx.len()).as_bytes());
++        return Some(ptx);
++    }
++    let ptx = start_translator(input, extra)?;
++    if let Some(path) = kept {
++        reuse::store(&path, &ptx);
++    }
++    Some(ptx)
++}
++
++/// What the translator returned for an input, kept and reused without starting it.
++///
++/// The translator has a cache of its own, but it is a program: on Windows starting it takes about
++/// half a second whatever it then finds cached, and NVIDIA's runtimes load a module for nearly
++/// every layer of a model. On an RX 9070 XT one hardware test started it 433 times, and loading a
++/// model whose every module was cached took 20 to 68 s.
++///
++/// A translation is reused only for the same input and arguments by the same translator: the key
++/// covers the translator's executable and nvdisasm (their contents, read once a process) and every
++/// `SASSLIFT_` setting. A translator that is a script on disk is a development set-up, where the
++/// modules it imports change without the script changing: nothing is kept for it. Each file
++/// carries the hash of its contents, and one that does not match is deleted and translated again.
++mod reuse {
++    use std::path::{Path, PathBuf};
++    use std::sync::OnceLock;
++
++    const MAGIC: &[u8; 16] = b"zluda-sass-hook1";
++    /// PTX larger than this is not kept (a module that large is translated kernel by kernel).
++    const LIMIT: usize = 1 << 30;
++
++    fn hash_file(h: &mut blake3::Hasher, path: &Path) -> Option<()> {
++        let data = std::fs::read(path).ok()?;
++        h.update(&(data.len() as u64).to_le_bytes());
++        h.update(&data);
++        Some(())
++    }
++
++    /// The folder to keep translations in and what identifies the translator, or `None` when
++    /// nothing is to be kept.
++    pub(super) fn identity(
++        cache_dir: Option<&std::ffi::OsStr>,
++        script: Option<&std::ffi::OsStr>,
++        program: Option<&std::ffi::OsStr>,
++        settings: &mut dyn Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
++    ) -> Option<(PathBuf, [u8; 32])> {
++        let dir = PathBuf::from(cache_dir?);
++        let script = script?;
++        let program = Path::new(program?);
++        if Path::new(script).is_file() {
++            return None;
++        }
++        let mut h = blake3::Hasher::new();
++        h.update(MAGIC);
++        h.update(script.as_encoded_bytes());
++        h.update(b"\0");
++        hash_file(&mut h, program)?;
++        // the build the executable belongs to, when it says (its code is in the executable, its
++        // data files beside it)
++        if let Some(build) = program.parent().map(|d| d.join("BUILD.json")) {
++            let _ = hash_file(&mut h, &build);
++        }
++        let mut vars: Vec<_> = settings
++            .filter(|(k, _)| k.to_string_lossy().starts_with("SASSLIFT_"))
++            .collect();
++        vars.sort();
++        for (k, v) in &vars {
++            h.update(k.as_encoded_bytes());
++            h.update(b"=");
++            if k.to_string_lossy() == "SASSLIFT_NVDISASM" {
++                hash_file(&mut h, Path::new(v))?;
++            } else {
++                h.update(v.as_encoded_bytes());
++            }
++            h.update(b"\0");
++        }
++        Some((dir.join("zluda-hook"), *h.finalize().as_bytes()))
++    }
++
++    fn process_identity() -> Option<&'static (PathBuf, [u8; 32])> {
++        static ID: OnceLock<Option<(PathBuf, [u8; 32])>> = OnceLock::new();
++        ID.get_or_init(|| {
++            identity(
++                std::env::var_os("SASSLIFT_CACHE_DIR").as_deref(),
++                std::env::var_os("ZLUDA_SASS_TRANSLATOR").as_deref(),
++                std::env::var_os("ZLUDA_SASS_PYTHON").as_deref(),
++                &mut std::env::vars_os(),
++            )
++        })
++        .as_ref()
++    }
++
++    pub(super) fn place_in(id: &(PathBuf, [u8; 32]), input: &[u8], extra: &[&str]) -> PathBuf {
++        let mut h = blake3::Hasher::new();
++        h.update(&id.1);
++        for a in extra {
++            h.update(a.as_bytes());
++            h.update(b"\0");
++        }
++        h.update(&(input.len() as u64).to_le_bytes());
++        h.update(input);
++        let name = h.finalize().to_hex();
++        id.0.join(&name[..2]).join(format!("{}.ptx", &name[..]))
++    }
++
++    /// Where the translation of `input` with `extra` is kept, if translations are kept.
++    pub(super) fn place(input: &[u8], extra: &[&str]) -> Option<PathBuf> {
++        Some(place_in(process_identity()?, input, extra))
++    }
++
++    pub(super) fn load(path: &Path) -> Option<String> {
++        let data = std::fs::read(path).ok()?;
++        let ptx = (|| {
++            let (head, body) = data.split_at_checked(MAGIC.len() + 32 + 8)?;
++            let (magic, rest) = head.split_at(MAGIC.len());
++            let (hash, len) = rest.split_at(32);
++            let len = u64::from_le_bytes(len.try_into().ok()?) as usize;
++            if magic != MAGIC || len > LIMIT {
++                return None;
++            }
++            let mut out = vec![0u8; len];
++            let n = unsafe {
++                lz4_sys::LZ4_decompress_safe(
++                    body.as_ptr().cast(),
++                    out.as_mut_ptr().cast(),
++                    body.len().try_into().ok()?,
++                    len.try_into().ok()?,
++                )
++            };
++            (n >= 0 && n as usize == len && blake3::hash(&out).as_bytes()[..] == *hash)
++                .then(|| String::from_utf8(out).ok())?
++        })();
++        if ptx.is_none() {
++            let _ = std::fs::remove_file(path);
++        }
++        ptx
++    }
++
++    pub(super) fn store(path: &Path, ptx: &str) {
++        let _ = (|| {
++            let src = ptx.as_bytes();
++            if src.len() > LIMIT || src.len() > i32::MAX as usize {
++                return None;
++            }
++            let bound = unsafe { lz4_sys::LZ4_compressBound(src.len() as i32) };
++            let mut body = vec![0u8; bound.try_into().ok()?];
++            let n = unsafe {
++                lz4_sys::LZ4_compress_default(
++                    src.as_ptr().cast(),
++                    body.as_mut_ptr().cast(),
++                    src.len() as i32,
++                    bound,
++                )
++            };
++            if n <= 0 {
++                return None;
++            }
++            let mut data = Vec::with_capacity(MAGIC.len() + 40 + n as usize);
++            data.extend_from_slice(MAGIC);
++            data.extend_from_slice(blake3::hash(src).as_bytes());
++            data.extend_from_slice(&(src.len() as u64).to_le_bytes());
++            data.extend_from_slice(&body[..n as usize]);
++            let dir = path.parent()?;
++            std::fs::create_dir_all(dir).ok()?;
++            // written beside its place and moved there: a reader sees a whole file or none
++            let tmp = dir.join(format!(
++                ".{}.{:?}.tmp",
++                std::process::id(),
++                std::thread::current().id()
++            ));
++            std::fs::write(&tmp, data).ok()?;
++            if std::fs::rename(&tmp, path).is_err() {
++                let _ = std::fs::remove_file(&tmp);
++            }
++            Some(())
++        })();
++    }
++}
++
++fn start_translator(input: &[u8], extra: &[&str]) -> Option<String> {
+     let script = std::env::var_os("ZLUDA_SASS_TRANSLATOR")?;
+     let python = std::env::var_os("ZLUDA_SASS_PYTHON").unwrap_or_else(|| "python".into());
+     let mut cmd = Command::new(python);
+@@ -237,6 +421,109 @@ mod tests {
+         assert_eq!(unsafe { cuda_elf_len(b.as_ptr().cast()) }, None);
+     }
+ 
++    fn translator_in(dir: &std::path::Path, contents: &[u8]) -> std::ffi::OsString {
++        let exe = dir.join("sasslift.exe");
++        std::fs::write(&exe, contents).unwrap();
++        exe.into_os_string()
++    }
++
++    fn id_of(
++        dir: &std::path::Path,
++        script: &std::ffi::OsStr,
++        program: &std::ffi::OsStr,
++        vars: &[(&str, &std::ffi::OsStr)],
++    ) -> Option<(std::path::PathBuf, [u8; 32])> {
++        let cache = dir.join("cache").into_os_string();
++        let mut it = vars.iter().map(|(k, v)| ((*k).into(), (*v).to_os_string()));
++        reuse::identity(Some(&cache), Some(script), Some(program), &mut it)
++    }
++
++    #[test]
++    fn a_translation_is_kept_and_read_back() {
++        let dir = tempfile::tempdir().unwrap();
++        let exe = translator_in(dir.path(), b"translator build 1");
++        let id = id_of(dir.path(), "translate".as_ref(), &exe, &[]).unwrap();
++        let path = reuse::place_in(&id, b"\x7fELF image", &[]);
++        assert!(path.starts_with(dir.path().join("cache").join("zluda-hook")));
++        assert_eq!(reuse::load(&path), None);
++        let ptx = ".version 8.5\n.target sm_86\n".repeat(500);
++        reuse::store(&path, &ptx);
++        assert_eq!(reuse::load(&path).as_deref(), Some(ptx.as_str()));
++        // kept compressed
++        assert!(std::fs::metadata(&path).unwrap().len() < ptx.len() as u64 / 4);
++    }
++
++    #[test]
++    fn a_kept_translation_belongs_to_its_input_arguments_and_translator() {
++        let dir = tempfile::tempdir().unwrap();
++        let exe = translator_in(dir.path(), b"translator build 1");
++        let id = id_of(dir.path(), "translate".as_ref(), &exe, &[]).unwrap();
++        let base = reuse::place_in(&id, b"image", &[]);
++        assert_eq!(reuse::place_in(&id, b"image", &[]), base);
++        assert_ne!(reuse::place_in(&id, b"imagf", &[]), base);
++        assert_ne!(reuse::place_in(&id, b"image", &["--only", "k"]), base);
++        assert_ne!(
++            reuse::place_in(&id, b"image", &["--only", "k"]),
++            reuse::place_in(&id, b"image", &["--only", "l"])
++        );
++        // another build of the translator, of nvdisasm, or another setting: another place
++        let nvd = dir.path().join("nvdisasm.exe");
++        std::fs::write(&nvd, b"nvdisasm 12.8").unwrap();
++        let with_nvd = id_of(dir.path(), "translate".as_ref(), &exe, &[("SASSLIFT_NVDISASM", nvd.as_os_str())]).unwrap();
++        assert_ne!(reuse::place_in(&with_nvd, b"image", &[]), base);
++        std::fs::write(&nvd, b"nvdisasm 12.9").unwrap();
++        let newer_nvd = id_of(dir.path(), "translate".as_ref(), &exe, &[("SASSLIFT_NVDISASM", nvd.as_os_str())]).unwrap();
++        assert_ne!(newer_nvd.1, with_nvd.1);
++        let setting = id_of(dir.path(), "translate".as_ref(), &exe, &[("SASSLIFT_POISON", "1".as_ref())]).unwrap();
++        assert_ne!(setting.1, id.1);
++        let other = id_of(dir.path(), "translate".as_ref(), &exe, &[("ZLUDA_CC", "8.6".as_ref())]).unwrap();
++        assert_eq!(other.1, id.1);
++        let exe = translator_in(dir.path(), b"translator build 2");
++        let rebuilt = id_of(dir.path(), "translate".as_ref(), &exe, &[]).unwrap();
++        assert_ne!(rebuilt.1, id.1);
++        std::fs::write(dir.path().join("BUILD.json"), b"{\"commit\": \"abc\"}").unwrap();
++        let stamped = id_of(dir.path(), "translate".as_ref(), &exe, &[]).unwrap();
++        assert_ne!(stamped.1, rebuilt.1);
++    }
++
++    #[test]
++    fn nothing_is_kept_for_a_script_or_without_a_cache_folder() {
++        let dir = tempfile::tempdir().unwrap();
++        let exe = translator_in(dir.path(), b"python");
++        let script = dir.path().join("translate_module.py");
++        std::fs::write(&script, b"# imports modules that change without this file changing").unwrap();
++        assert!(id_of(dir.path(), script.as_os_str(), &exe, &[]).is_none());
++        let mut none = std::iter::empty();
++        assert!(reuse::identity(None, Some("translate".as_ref()), Some(&exe), &mut none).is_none());
++        // a translator or an nvdisasm that cannot be read identifies nothing
++        let missing = dir.path().join("missing.exe").into_os_string();
++        assert!(id_of(dir.path(), "translate".as_ref(), &missing, &[]).is_none());
++        assert!(id_of(dir.path(), "translate".as_ref(), &exe, &[("SASSLIFT_NVDISASM", missing.as_os_str())]).is_none());
++    }
++
++    #[test]
++    fn a_damaged_file_is_not_used_and_is_removed() {
++        let dir = tempfile::tempdir().unwrap();
++        let exe = translator_in(dir.path(), b"translator build 1");
++        let id = id_of(dir.path(), "translate".as_ref(), &exe, &[]).unwrap();
++        let path = reuse::place_in(&id, b"image", &[]);
++        let ptx = ".version 8.5\n".repeat(100);
++        for damage in [0usize, 20, 50, 60] {
++            reuse::store(&path, &ptx);
++            let mut data = std::fs::read(&path).unwrap();
++            data[damage] ^= 0x40;
++            std::fs::write(&path, &data).unwrap();
++            assert_eq!(reuse::load(&path), None, "byte {damage} changed");
++            assert!(!path.exists());
++        }
++        reuse::store(&path, &ptx);
++        let data = std::fs::read(&path).unwrap();
++        std::fs::write(&path, &data[..data.len() - 3]).unwrap();          // cut short
++        assert_eq!(reuse::load(&path), None);
++        std::fs::write(&path, b"short").unwrap();
++        assert_eq!(reuse::load(&path), None);
++    }
++
+     #[test]
+     fn translator_off_without_environment() {
+         if std::env::var_os("ZLUDA_SASS_TRANSLATOR").is_none() {

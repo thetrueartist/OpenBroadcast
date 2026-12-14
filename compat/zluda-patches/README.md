@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Seven patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Eight patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -12,9 +12,29 @@ git -C ZLUDA apply ../compat/zluda-patches/0004-cross-stream-event-waits.patch
 git -C ZLUDA apply ../compat/zluda-patches/0005-large-modules-kernel-by-kernel.patch
 git -C ZLUDA apply ../compat/zluda-patches/0006-crash-report-names-the-call.patch
 git -C ZLUDA apply ../compat/zluda-patches/0007-captures-on-one-stream.patch
+git -C ZLUDA apply ../compat/zluda-patches/0008-translations-are-reused.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0008: a translation is reused without starting the translator
+
+The translator keeps what it has translated, but it is a program, and ZLUDA started it for every
+module it had to look at: about half a second each on Windows, whatever the translator then found
+in its own cache. NVIDIA's runtimes load a module for nearly every layer of a model. On an RX 9070
+XT one hardware test started the translator 433 times, and a model whose every module was already
+translated and compiled took 20 to 68 s to load.
+
+With this patch the hook keeps what the translator returned (in `zluda-hook` under
+`SASSLIFT_CACHE_DIR`, compressed) and reads it back the next time. A kept translation is used
+only for the same input and arguments by the same translator: the key covers the contents of the
+translator's executable and of nvdisasm and every `SASSLIFT_` setting. Each file carries the hash
+of its contents; one that does not match is deleted and translated again. Nothing is kept when
+the translator is a script on disk (a development set-up, where the modules it imports change
+without the script changing) or when no cache folder is named. A refusal is not kept.
+
+`sass_hook_test` runs the hook's tests without HIP (the `zluda` crate itself links AMD's runtime):
+`cargo test` there, with ZLUDA checked out and patched in `vosen_ZLUDA` beside it.
 
 ## 0007: a capture that spreads over several streams
 
