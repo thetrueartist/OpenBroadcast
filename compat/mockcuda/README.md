@@ -127,5 +127,8 @@ itself are not in the path, the timing is the CPU's, and floating-point results 
 last bits from a GPU's. It is not GPU validation and does not count as it in the parity matrix.
 
 Known limits: one rounding and denormal mode for all float widths of a thread (ZLUDA keeps f32
-apart from f16 and f64; three corpus kernels that depend on the split fail here for that reason);
-atomics are plain operations, since threads run one at a time.
+apart from f16 and f64; the corpus kernel `wide_int_conversions` depends on the split and fails
+here for that reason); the minimum or maximum of -0 and +0 has the sign the host compiler gives it
+(`fz900023`, `fz900027`); atomics are plain operations, since threads run one at a time. The corpus
+gives 96 of 103 here; the other four differences are ZLUDA's and are listed in
+`docs/nvidia-runtime-parity.md`.

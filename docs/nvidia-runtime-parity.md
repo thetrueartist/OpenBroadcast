@@ -93,10 +93,16 @@ recordings (the first second), 480×270 for SuperRes. X judges the output; Z has
 Three translator defects were found this way and corrected before the release (CHANGELOG, 1.1.19).
 
 What neither covers: AMD's runtime itself beyond the rules its source states, the amdgcn code
-generator, real timing and the hardware. X also runs the translator's kernel corpus: 100 of its 103
-runs give the expected output; the other three need separate rounding and denormal modes for single
-and double precision, which the CPU model does not keep apart. Two corpus kernels that fail on the
-RX 9070 XT (`directed_conversions`, `f64_min_max`) fail in X in the same elements.
+generator, real timing and the hardware. X also runs the translator's kernel corpus: 96 of its 103
+runs give the expected output. Of the other seven, four also differ on the RX 9070 XT, through
+ZLUDA and not through the translation: `directed_conversions` (6 of 3072 in both: NaN to a 64-bit
+integer), `f64_min_max` (4 of 1024 in both: ZLUDA leaves double precision flushing denormals, so the
+smallest subnormal compares equal to zero), `nan_minmax` (ZLUDA's optimiser makes one instruction
+of a flushing and a plain minimum; not the same elements here as on the GPU) and
+`sin_after_division` (an approximate sine). The other three are limits of this driver's CPU model:
+one rounding mode for single and double precision (`wide_int_conversions`) and the sign of a zero
+from a half-precision minimum or maximum (`fz900023`, `fz900027`). The translator's own check on a
+CPU (`sasslift cpu-run`) models both and gives 99 of 103.
 
 ## The original Broadcast application
 
