@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Nine patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Ten patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -14,9 +14,22 @@ git -C ZLUDA apply ../compat/zluda-patches/0006-crash-report-names-the-call.patc
 git -C ZLUDA apply ../compat/zluda-patches/0007-captures-on-one-stream.patch
 git -C ZLUDA apply ../compat/zluda-patches/0008-translations-are-reused.patch
 git -C ZLUDA apply ../compat/zluda-patches/0009-launch-profile.patch
+git -C ZLUDA apply ../compat/zluda-patches/0010-compiled-modules-are-kept-for-their-compiler.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0010: a compiled module is kept for the compiler that made it
+
+ZLUDA keeps every module it compiles (`zluda2.db` in the user's cache folder) and looks one up by
+the module's text, the GPU and ZLUDA's commit. Every build made from these patches has the same
+commit, the one they apply to, whatever the patches change in the compiler. A module compiled by
+one build was therefore used by every later one: a correction to how PTX is compiled would not
+reach a computer that had run an earlier build, and what ran there was not what the build under
+test compiles. The key now also holds a hash of the compiler's sources, taken when ZLUDA is built
+(`zluda/build.rs`: the `ptx`, `ptx_parser`, `llvm_zluda` and `kernel_metadata` crates, the GPU
+library's bitcode and `module.rs`; tests and line endings left out). A build whose compiler differs
+compiles each module again, once; a build that changes only the driver keeps what was compiled.
 
 ## 0009: where the GPU's time goes
 

@@ -1,0 +1,95 @@
+diff --git a/zluda/build.rs b/zluda/build.rs
+index 340e7c3..129f46d 100644
+--- a/zluda/build.rs
++++ b/zluda/build.rs
+@@ -8,6 +8,7 @@ fn main() {
+         println!("cargo:rerun-if-changed={}", dll_path);
+         check_lfs_file(dll_path);
+     }
++    println!("cargo:rustc-env=ZLUDA_COMPILER_STAMP={:016x}", compiler_stamp());
+     let git = Gix::builder().sha(false).build();
+     Emitter::default()
+         .add_instructions(&git)
+@@ -16,6 +17,67 @@ fn main() {
+         .unwrap();
+ }
+ 
++/// What turns PTX into GPU code, as one number: a hash of the sources of the crates that do it,
++/// the GPU library's bitcode included. The compiled modules ZLUDA keeps are kept for this number
++/// (`module::get_cache_key`): the commit alone does not tell apart two builds that carry different
++/// changes to the compiler, and a module one of them compiled would be used by the other.
++/// Tests are left out, and line endings, which a checkout on Windows may change.
++fn compiler_stamp() -> u64 {
++    use std::path::{Path, PathBuf};
++
++    fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
++        let entries = std::fs::read_dir(dir)
++            .unwrap_or_else(|e| panic!("Failed to list {}: {}", dir.display(), e));
++        for entry in entries {
++            let path = entry.unwrap().path();
++            let name = path.file_name().unwrap().to_string_lossy().into_owned();
++            if path.is_dir() {
++                if !matches!(name.as_str(), "test" | "tests" | "target" | ".git") {
++                    collect(&path, files);
++                }
++            } else {
++                files.push(path);
++            }
++        }
++    }
++
++    let mut files = vec![PathBuf::from("src/impl/module.rs")];
++    for dir in [
++        "../ptx",
++        "../ptx_parser",
++        "../ptx_parser_macros",
++        "../ptx_parser_macros_impl",
++        "../llvm_zluda",
++        "../kernel_metadata",
++    ] {
++        println!("cargo:rerun-if-changed={}", dir);
++        collect(Path::new(dir), &mut files);
++    }
++    println!("cargo:rerun-if-changed=src/impl/module.rs");
++    let mut files: Vec<(String, PathBuf)> = files
++        .into_iter()
++        .map(|path| (path.to_string_lossy().replace('\\', "/"), path))
++        .collect();
++    files.sort();
++    // FNV-1a, written out so that the number does not depend on the toolchain
++    let mut hash = 0xcbf29ce484222325u64;
++    let mut add = |bytes: &[u8]| {
++        for &byte in bytes {
++            if byte != b'\r' {
++                hash ^= byte as u64;
++                hash = hash.wrapping_mul(0x100000001b3);
++            }
++        }
++    };
++    for (name, path) in &files {
++        add(name.as_bytes());
++        add(&[0]);
++        add(&std::fs::read(path).unwrap_or_else(|e| panic!("Failed to read {}: {}", name, e)));
++        add(&[0]);
++    }
++    hash
++}
++
+ fn check_lfs_file(bc_path: &str) {
+     use std::fs::File;
+     use std::io::Read;
+diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
+index ad1bb1e..05ea327 100644
+--- a/zluda/src/impl/module.rs
++++ b/zluda/src/impl/module.rs
+@@ -428,7 +428,9 @@ fn get_cache_key<'a, 'b>(
+     let serialized_attributes = serde_json::to_string(attributes).ok()?;
+     Some(zluda_cache::ModuleKey {
+         hash: blake3::hash(text.as_bytes()).to_hex(),
+-        compiler_version: "builtin",
++        // not only the commit: what this build's compiler is made of (build.rs), so that a module
++        // compiled by a build with other changes to the compiler is not used by this one
++        compiler_version: env!("ZLUDA_COMPILER_STAMP"),
+         zluda_version: env!("VERGEN_GIT_SHA"),
+         device: isa,
+         backend_key: serialized_attributes,
