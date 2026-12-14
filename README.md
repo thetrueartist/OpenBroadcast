@@ -143,7 +143,8 @@ Settings › Effects engine › **Test on this GPU** runs, in stages that resume
    denoise + background blur as one GPU pass, with the engine each effect reports;
 
 with GPU load and memory sampled throughout. It writes `report.md`; **Export for sharing** makes a
-zip without pictures, audio or binaries and with your home folder, user and computer names removed.
+zip with your home folder, user and computer names removed, and without audio or binaries. Its only
+pictures are the ones NVIDIA's models made of the test's own drawn frame; nothing comes from a camera.
 
 The developer version of the hardware test (from a checkout, with NVIDIA's reference harnesses) is
 described in [docs/compat-research.md](docs/compat-research.md) section 7.

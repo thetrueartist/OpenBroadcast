@@ -682,7 +682,8 @@ def write_report(root: Path, state: dict) -> Path:
 
 def export(root: Path) -> Path:
     """A zip to share: the report, results, logs and the translator's results, with the home
-    folder, user name and computer name removed; no pictures, audio or binaries."""
+    folder, user name and computer name removed, and the pictures NVIDIA's models made of the test's
+    own drawn frame (video/: nothing in them comes from a camera). No audio and no binaries."""
     from .privacy import private_patterns, redact
     pats = private_patterns()
     z = root / "hardware-test-export.zip"
@@ -697,6 +698,9 @@ def export(root: Path) -> Path:
         for f in extra:
             if f.is_file() and f.stat().st_size < 50 << 20:
                 zf.writestr(f"app-logs/{f.name}", redact(f.read_text(encoding="utf-8", errors="replace"), pats))
+        for f in sorted((root / "video").glob("*.png")):      # what the models answered, to compare
+            if f.is_file() and f.stat().st_size < 8 << 20:    # with the same frame run elsewhere
+                zf.write(f, f"video/{f.name}")
         src = trace_source(root)
         if src is not None:
             from .zluda_trace import summarize

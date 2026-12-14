@@ -125,6 +125,21 @@ def test_export_removes_personal_details(tmp_path, setup, monkeypatch):
     assert home not in log and "zelda " not in log and "zeldas" in log
 
 
+def test_the_export_has_the_tests_own_pictures_and_no_others(tmp_path, setup):
+    """What NVIDIA's models made of the drawn test frame, to compare with the same frame run offline."""
+    run_dir = tmp_path / "run"
+    (run_dir / "video").mkdir(parents=True)
+    (run_dir / "video" / "denoise.png").write_bytes(b"\x89PNG picture")
+    (run_dir / "video" / "notes.bin").write_bytes(b"x")
+    (run_dir / "camera").mkdir()
+    (run_dir / "camera" / "frame.png").write_bytes(b"\x89PNG of a room")
+    (run_dir / "frame.png").write_bytes(b"\x89PNG elsewhere")
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        names = zf.namelist()
+        assert zf.read("video/denoise.png") == b"\x89PNG picture"
+    assert [n for n in names if not n.endswith((".md", ".json", ".jsonl", ".txt", ".log", ".csv"))] == ["video/denoise.png"]
+
+
 def test_a_failing_stage_is_recorded_and_the_run_goes_on(tmp_path, setup):
     def broken():
         raise RuntimeError("no worker")
