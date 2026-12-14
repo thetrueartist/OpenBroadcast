@@ -77,15 +77,15 @@ flowchart LR
 
 | Broadcast feature | NVIDIA's original model | in the app | open model (alternative) | on AMD hardware |
 |---|---|---|---|---|
-| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | ran on RX 9070 XT (1.1.10): noise floor in pauses −32 to −70 dBFS |
-| Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | ran on RX 9070 XT, output consistent with dereverberation |
-| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | crashes inside AMD's runtime when TensorRT's seven-stream graph capture ends (RX 9070 XT, 1.1.17); 1.1.18 puts such a capture on one stream (passes against a model of AMD's runtime), not yet run on hardware |
-| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen fails after a convolution kernel (RX 9070 XT, 1.1.17): a translator defect, corrected in 1.1.18, not yet run on hardware |
-| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | as background blur |
-| Video noise removal | VFX Denoising | yes | temporal + spatial filter | not reached (RX 9070 XT, 1.1.10); two translator defects found without a GPU and corrected in 1.1.19, not yet run on hardware |
+| Microphone / speaker noise removal | AFX `denoiser_48k` | yes | DeepFilterNet3 | ran on RX 9070 XT (1.1.19): noise in the pauses −32 to −68 dBFS, SI-SDR 5.0 to 13.8 dB |
+| Room echo removal | AFX `dereverb_48k` | yes | WPE + late-reverb suppression | ran on RX 9070 XT (1.1.19), output consistent with dereverberation |
+| Noise and echo removal together | AFX `dereverb_denoiser_48k` | yes, one combined pass | both of the above | ran on RX 9070 XT (1.1.19), alone and through the app's audio chain: noise in the pauses −31 to −59 dBFS |
+| Background blur | VFX GreenScreen + BackgroundBlur | yes | RVM (optional) / MODNet + blur | GreenScreen ran on RX 9070 XT (1.1.19); the blur failed in the app itself (a model folder set on an effect that has none), corrected in 1.1.20, not yet run on hardware |
+| Background removal / replacement | GreenScreen + NvCVImage compositing | yes | MODNet matte + compositing | GreenScreen ran on RX 9070 XT (1.1.19); NVIDIA's compositing not yet run on hardware |
+| Video noise removal | VFX Denoising | yes | temporal + spatial filter | ran on RX 9070 XT (1.1.19); output well-formed, not yet compared numerically |
 | Video super resolution | VFX SuperRes (x1.33-x4) | yes | Real-ESRGAN + Lanczos/CAS | not yet tested |
-| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | FaceBoxDetection ran on RX 9070 XT (1.1.17) |
-| Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | fails after the same convolution kernel as GreenScreen (RX 9070 XT, 1.1.17); corrected in 1.1.18, and two more defects found without a GPU in 1.1.19; not yet run on hardware |
+| Auto frame | AR FaceBoxDetection (framing is OpenBroadcast's) | yes | YuNet + framing | FaceBoxDetection ran on RX 9070 XT (1.1.17, 1.1.19) |
+| Eye contact | AR GazeRedirection | yes | MediaPipe mesh + iris rendering | GazeRedirection ran on RX 9070 XT (1.1.19); output well-formed, not yet compared numerically |
 | Studio voice | no public model | open model only | DeepFilterNet3 + DSP | - |
 | Virtual key light, vignette, frame generation | no public runtime | open model only | yes | - |
 

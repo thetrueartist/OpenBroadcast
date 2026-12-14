@@ -5,6 +5,14 @@ AMD's HIP runtime replaced by mockhip (no GPU), under Wine.
         --nvdisasm <nvdisasm.exe> --runtime <dir> --harness <exe> --out <dir outside the repository> \\
         [--timeout S] [--env K=V] -- <the program's arguments>
 
+    run_zluda.py --zluda ... --translator ... --nvdisasm ... --app <Windows Python folder> \\
+        [--vfx <dir>] [--ar <dir>] [--afx <dir>] [--cache <dir>] --out <dir> -- <app_probe.py's arguments>
+
+The second form runs OpenBroadcast's own worker, proxies and video runner instead of a harness
+(../mockcuda/exec/app_probe.py; the Windows Python is the one run_app.py describes). --cache keeps
+the translator's cache folder between runs: a second run then shows what is translated again and
+what ZLUDA's hook reuses (the translator's log counts "reused").
+
 What runs for real: NVIDIA's runtime, ZLUDA's nvcuda.dll as it ships (its module loader, its
 compiler, the shared-memory variants, stream capture), and the translator executable ZLUDA starts
 for NVIDIA's machine code. What does not: AMD's runtime and the GPU. mockhip answers each HIP call
@@ -81,26 +89,40 @@ def main() -> int:
     ap.add_argument("--zluda", required=True, help="the unpacked ZLUDA build (nvcuda.dll, nvapi64.dll, ...)")
     ap.add_argument("--translator", required=True, help="the unpacked translator build (sasslift.exe)")
     ap.add_argument("--nvdisasm", required=True, help="NVIDIA's nvdisasm.exe, which the translator runs")
-    ap.add_argument("--runtime", required=True)
-    ap.add_argument("--harness", required=True)
+    ap.add_argument("--runtime", default="")
+    ap.add_argument("--harness", default="")
+    ap.add_argument("--app", default="", help="a Windows Python folder: run the application's own path (app_probe.py)")
+    ap.add_argument("--vfx", default="")
+    ap.add_argument("--ar", default="")
+    ap.add_argument("--afx", default="")
+    ap.add_argument("--cache", default="", help="the translator's cache folder, kept between runs (default: a new one)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--no-runtime-arg", action="store_true", help="the program takes no runtime folder first")
     ap.add_argument("--cwd", default="", help="run the program from this folder (default: the run folder)")
     ap.add_argument("--env", action="append", default=[])
     a = ap.parse_args(argv)
+    if bool(a.app) == bool(a.harness):
+        ap.error("one of --harness (with --runtime) and --app")
     out = Path(a.out).resolve()
     run = out / "run"
     if run.exists():
         shutil.rmtree(run)
     (run / "hip_dump").mkdir(parents=True)
-    (run / "translator_cache").mkdir()
+    cache = Path(a.cache).resolve() if a.cache else run / "translator_cache"
+    cache.mkdir(parents=True, exist_ok=True)
     zluda = Path(a.zluda)
     build_mock(run)
     for name in ("nvcuda.dll", "nvml.dll"):
         shutil.copy2(zluda / name, run / name)
-    exe = run / Path(a.harness).name
-    shutil.copy2(a.harness, exe)
+    if a.app:
+        import run_app
+        exe = run_app.prepare_python(Path(a.app).resolve(), str(Path(a.translator) / "_internal"))
+        for name in ("nvcuda.dll", "nvml.dll", "amdhip64_7.dll"):     # the worker finds them beside python.exe
+            shutil.copy2(run / name, exe.parent / name)
+    else:
+        exe = run / Path(a.harness).name
+        shutil.copy2(a.harness, exe)
     # Wine's own C runtime lacks functions the translator's NumPy calls (crealf), which ends the
     # translator for some kernels. The translator carries Microsoft's, as PyInstaller packs it: a
     # copy of the translator with that runtime next to the executable, and Wine told to prefer it.
@@ -114,12 +136,15 @@ def main() -> int:
         "ZLUDA_SASS_PYTHON": winpath(translator / "sasslift.exe"),
         "ZLUDA_SASS_TRANSLATOR": "translate",
         "ZLUDA_SASS_TRANSLATOR_LOG": winpath(run / "translator.jsonl"),
-        "SASSLIFT_CACHE_DIR": winpath(run / "translator_cache"),
+        "SASSLIFT_CACHE_DIR": winpath(cache),
         "SASSLIFT_NVDISASM": winpath(Path(a.nvdisasm)),
         "MOCKHIP_LOG": winpath(run / "mockhip.log"),
         "MOCKHIP_DUMP": winpath(run / "hip_dump"),
     })
     env.pop("MOCKCUDA_EXEC", None)
+    for kind, folder in (("AFX", a.afx), ("VFX", a.vfx), ("AR", a.ar)):
+        if folder:
+            env[f"OPENBROADCAST_NVIDIA_{kind}"] = winpath(Path(folder))
     for kv in a.env:
         k, v = kv.split("=", 1)
         env[k] = v
@@ -129,15 +154,37 @@ def main() -> int:
     if a.cwd:                                      # ZLUDA and the mock must be found before any other copy
         for name in ("nvcuda.dll", "nvml.dll", "amdhip64_7.dll"):
             shutil.copy2(run / name, cwd / name)
-    args = ([] if a.no_runtime_arg else [winpath(Path(a.runtime))]) + extra
     t0 = time.time()
-    with open(out / "harness_stdout.txt", "w") as so, open(out / "harness_stderr.txt", "w") as se:
-        p = subprocess.Popen([WINE, str(exe)] + args, cwd=cwd, env=env, stdout=so, stderr=se)
+    if a.app:
+        # through pipes: a Windows Python under Wine does not start with its output in a file (run_app.py)
+        import threading
+        args = [str(HERE.parent / "mockcuda" / "exec" / "app_probe.py"), "--out", winpath(out)]
+        args += [winpath(Path(x)) if i and extra[i - 1] == "--input" else x for i, x in enumerate(extra)]
+        env["PYTHONUNBUFFERED"] = "1"
+        p = subprocess.Popen([WINE, str(exe)] + args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        copies = [threading.Thread(target=run_app._copy, args=(src, out / name), daemon=True)
+                  for src, name in ((p.stdout, "harness_stdout.txt"), (p.stderr, "harness_stderr.txt"))]
+        for t in copies:
+            t.start()
         try:
             rc = p.wait(timeout=a.timeout)
         except subprocess.TimeoutExpired:
             rc = "timeout"
             p.kill()
+            subprocess.run([str(Path(WINE).with_name("wineserver")), "-k"], env=env, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for t in copies:
+            t.join(timeout=5)
+    else:
+        args = ([] if a.no_runtime_arg else [winpath(Path(a.runtime))]) + extra
+        with open(out / "harness_stdout.txt", "w") as so, open(out / "harness_stderr.txt", "w") as se:
+            p = subprocess.Popen([WINE, str(exe)] + args, cwd=cwd, env=env, stdout=so, stderr=se)
+            try:
+                rc = p.wait(timeout=a.timeout)
+            except subprocess.TimeoutExpired:
+                rc = "timeout"
+                p.kill()
     s = summarise(run / "mockhip.log")
     stderr = (out / "harness_stderr.txt").read_text(errors="replace")
     crash = next((l.strip() for l in stderr.splitlines() if "Unhandled exception" in l or "Unhandled page fault" in l), "")
@@ -173,7 +220,7 @@ def main() -> int:
             except ValueError:
                 continue
             steps_failed += st.get("ok") is False
-            if st.get("ok") is False or st.get("step") == "result":
+            if st.get("ok") is False or st.get("step") == "result" or a.app:
                 print("  ", line[:400])
     return 0 if rc == 0 and not steps_failed and not s["fatal"] and not s["refused"] else 1
 

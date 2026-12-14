@@ -11,6 +11,7 @@ OPENBROADCAST_NVIDIA_AFX, _VFX and _AR; the CUDA driver is whatever nvcuda.dll t
 
 Cases:
     hwtest     the hardware test's gpu, inference and combined stages (openbroadcast.validation.runner)
+    audio      each audio model through its proxy: loaded, a second of noise processed, closed
     effects    every method of the video and AR proxies on a photo, each output saved as a PNG
     pipeline   the video runner in NVIDIA only mode with the effect sets a user can switch on, and
                the engine each effect reports
@@ -164,6 +165,46 @@ def case_effects(out: Path, a) -> dict:
     return res
 
 
+def case_audio(out: Path, a) -> dict:
+    from openbroadcast.nvidia.worker.client import AudioProxy, WorkerClient
+    rts = runtimes()
+    if not rts["afx"]:
+        return {"ok": False, "error": "no Audio Effects runtime (OPENBROADCAST_NVIDIA_AFX)"}
+    res: dict = {}
+    client = WorkerClient(launch_spec(), out / "audio-worker.log")
+    client.start(timeout=600)
+    rng = np.random.default_rng(4)
+    blocks = max(8, int(a.audio_seconds * 100))
+    try:
+        for eid in ("noise_removal", "room_echo_removal", "noise_and_echo_removal"):
+            if a.only and eid not in a.only:
+                continue
+            try:
+                t0 = time.perf_counter()
+                p = AudioProxy(client, eid, str(rts["afx"]))
+                load = round(time.perf_counter() - t0, 1)
+                p.configure({"strength": 1.0})
+                ms, y = [], []
+                for _ in range(blocks):
+                    x = (rng.standard_normal(480) * 0.05).astype(np.float32)
+                    t = time.perf_counter()
+                    y.append(p.process(x))
+                    ms.append((time.perf_counter() - t) * 1000)
+                p.close()
+                y = np.concatenate(y)
+                r = {"ok": bool(np.isfinite(y).all()) and y.shape == (blocks * 480,), "model": p.model_name,
+                     "load_s": load, "p50_ms": round(float(np.median(ms)), 2), "max_ms": round(float(max(ms)), 1),
+                     "rms_out": round(float(np.sqrt((y ** 2).mean())), 5)}
+            except Exception as e:  # noqa: BLE001
+                r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            res[eid] = r
+            print(json.dumps({"case": "audio", "step": eid, **r}), flush=True)
+    finally:
+        client.stop()
+    res["ok"] = all(v.get("ok") for v in res.values() if isinstance(v, dict))
+    return res
+
+
 #: what a user can switch on together, in NVIDIA only mode: every one must report NVIDIA's engine
 PIPELINES = {
     "blur": {"background_blur": {"strength": 0.7}},
@@ -222,7 +263,7 @@ def case_pipeline(out: Path, a) -> dict:
     return res
 
 
-CASES = {"hwtest": case_hwtest, "effects": case_effects, "pipeline": case_pipeline}
+CASES = {"hwtest": case_hwtest, "audio": case_audio, "effects": case_effects, "pipeline": case_pipeline}
 
 
 def main() -> int:

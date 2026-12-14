@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.1.20 (experimental)
+
+1.1.19 on the RX 9070 XT: NVIDIA's models ran on an AMD GPU. All three audio models, GreenScreen,
+Denoising, FaceBoxDetection and GazeRedirection passed their checks (7 of 8; "Hardware run of
+1.1.19" in `docs/nvidia-runtime-parity.md`). What was wrong then was in the application, and is
+what this release changes.
+
+* **Background blur failed** on every GPU: the application set a model folder on NVIDIA's
+  BackgroundBlur, which is a filter with no model, and NVIDIA's runtime refuses that (NvCV −2). The
+  offline runs had used a harness program, which does not set one. The application itself now runs
+  offline against NVIDIA's runtimes (`compat/mockcuda/exec/run_app.py`, and `compat/mockhip/
+  run_zluda.py --app`): its worker process, bindings, proxies, video runner and hardware test. That
+  reproduces the failure, and the fix.
+* **The camera stood still** for 37 to 52 s the first time each NVIDIA video effect was used, and
+  again whenever a setting needed another model: the camera's thread made the call that loaded the
+  model. Models now load in the background. Meanwhile the frame is processed as the mode says
+  (OpenBroadcast's model in NVIDIA preferred, unchanged in NVIDIA only) and the effect shows
+  LOADING; NVIDIA's model takes over when it is in. A model stays loaded: going back to a setting
+  used before loads nothing, and background blur's strength changes on the loaded effect.
+* **Effects stayed on OpenBroadcast's models.** One failed call to NVIDIA's engine put the matte on
+  OpenBroadcast's segmentation for the rest of the session; NVIDIA's engine is now asked again
+  after 20 s. And at every start three audio models were loaded before anything of NVIDIA's was
+  available, two and a half minutes during which every effect ran on OpenBroadcast's: the worker
+  is now ready as soon as it answers, and an audio model is loaded when an effect first asks for
+  it and kept afterwards.
+* **Loading a model took 20 to 68 s even with everything cached.** ZLUDA started the translator
+  program for each GPU module, about half a second each on Windows, 433 times in one test. ZLUDA
+  now keeps what the translator returned and reads it back (patch 0008). Here, under Wine, with
+  the ZLUDA build and the translator of this release: GreenScreen loads in 245 s the first time and
+  in 2.8 s after that, with no start of the translator.
+* **Less work for each frame.** An effect, the transfers into and out of it and NVIDIA's
+  compositing are queued on one CUDA stream and waited for once a frame (each had a stream of its
+  own, waited for after every step). Background blur, replacement or removal on its own is one
+  call to the worker instead of two with the frame uploaded twice. A still background picture is
+  sent and uploaded once, not with every frame.
+* **The hardware test measures real use.** A recorded run waits for the GPU after every kernel
+  launch: the 75 ms a frame of the 1.1.19 report is that, not the speed of the effect, and it made
+  the translator's kernel stage last over an hour (170 to 210 ms a launch; 2 µs without). The
+  kernel stage now runs without it, and a new performance stage times what a user switches on, at
+  720p and 1080p, in a worker that records nothing, with the worker's own account of where each
+  frame's time went. One failed check no longer hides the ones after it (blur's failure hid
+  compositing). The export includes the application's log, which now has a line every 15 s with the
+  camera's mode, the frames a second in and out, each effect's time and engine.
+
+Not changed, and known: file processing does not use NVIDIA's video models; one corpus kernel
+(`atomic_return`) has an expectation that depends on the order threads run in.
+
 ## 1.1.19 (experimental)
 
 No hardware result came back for 1.1.18. Instead of another round on a card, NVIDIA's runtimes were

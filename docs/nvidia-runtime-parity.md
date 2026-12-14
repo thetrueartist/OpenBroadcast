@@ -19,7 +19,7 @@ similar.
 | **V** validated | an instruction or construct gives bit-identical results to NVIDIA's own PTX and to an independent NumPy model on this project's own CUDA kernels (in an interpreter, not on a GPU) |
 | **X** executed on a CPU | NVIDIA's unmodified runtime ran against the mock driver in its executing mode (`compat/mockcuda`, "Executing mode"): every kernel it launched was built as the patched ZLUDA builds it (the translator, ZLUDA's compiler and GPU library) and then run on a CPU from ZLUDA's LLVM IR, and the output was right. AMD's runtime, the amdgcn code and the GPU are not in the path |
 | **Z** ZLUDA, HIP mocked | the ZLUDA build and the translator build that ship, unchanged, ran under NVIDIA's unmodified runtime against a model of AMD's HIP runtime written from its source (`compat/mockhip`): every code object ZLUDA built held every kernel NVIDIA's runtime asked for, and no call was one hipamd 7.1 refuses or does not survive. No kernel runs, so there is no output to judge |
-| **H** hardware | ran on an AMD GPU with correct output. First hardware run: RX 9070 XT (gfx1201), OpenBroadcast 1.1.6, 2 December 2026; see the rows below. Correct output is judged against the clean reference, not yet against NVIDIA's own output on an NVIDIA GPU. |
+| **H** hardware | ran on an AMD GPU. First hardware run: RX 9070 XT (gfx1201), OpenBroadcast 1.1.6, 2 December 2026; the first with NVIDIA's video and AR models: 1.1.19, 14 December 2026 ("Hardware run of 1.1.19"). Each row says what was judged: audio against the clean reference, video and AR so far for running without error with well-formed output. Nothing has yet been compared with NVIDIA's own output on an NVIDIA GPU. |
 
 Offline compilation, mock runs, CPU execution and interpreter validation are not evidence that
 anything runs on AMD hardware. **X** and **Z** exist to find defects before a build reaches a GPU:
@@ -51,20 +51,20 @@ and SASS-only kernels translated out of those the run used.
 
 | Broadcast feature | NVIDIA component (public) | mock run [M] | GPU code [C] | hardware [H] | open issues |
 |---|---|---|---|---|---|
-| Microphone noise removal | AFX denoiser_48k | whole file processed | 50/50 modules; 37/37 kernels | RX 9070 XT (1.1.8): `NvAFX_Load` reported FAILED: `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES, 71680)` was refused | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only |
+| Microphone noise removal | AFX denoiser_48k | whole file processed | 50/50 modules; 37/37 kernels | **RX 9070 XT (1.1.19): ran.** SI-SDR against the clean speech 5.0 → 13.8 dB; the noise in the pauses −32.4 → −68.1 dBFS. Earlier: RX 9070 XT (1.1.8): `NvAFX_Load` reported FAILED: `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES, 71680)` was refused | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only |
 | Speaker noise removal | AFX denoiser_48k on the speaker route | as above | as above | not tested | routing is the application's job (see below) |
-| Room echo removal | AFX dereverb_48k | whole file processed | 48/48; 38/38 | **RX 9070 XT: ran.** Against the same reverberant input (both aligned with the clean speech): SI-SDR −10.3 dB vs −11.3 dB, pause floor −59.7 vs −42.2 dBFS (17.5 dB less reverberation); output finite; 76 ms output delay | not yet compared with NVIDIA's output on an NVIDIA GPU |
-| Noise and echo removal | AFX dereverb_denoiser_48k | whole file processed | 44/44; 31/31 | RX 9070 XT (1.1.8): the worker crashed (access violation) at the launch of a kernel that asks for 81,920 bytes of shared memory | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only |
+| Room echo removal | AFX dereverb_48k | whole file processed | 48/48; 38/38 | **RX 9070 XT (1.1.19): ran.** SI-SDR −11.3 → −10.3 dB; the pauses −42.1 → −59.7 dBFS. Earlier: **RX 9070 XT: ran.** Against the same reverberant input (both aligned with the clean speech): SI-SDR −10.3 dB vs −11.3 dB, pause floor −59.7 vs −42.2 dBFS (17.5 dB less reverberation); output finite; 76 ms output delay | not yet compared with NVIDIA's output on an NVIDIA GPU |
+| Noise and echo removal | AFX dereverb_denoiser_48k | whole file processed | 44/44; 31/31 | **RX 9070 XT (1.1.19): ran**, alone and through the app's audio chain (one model for both effects; 4.3 ms at the 99th percentile for a 10 ms block). SI-SDR −12.6 → −10.9 dB; the pauses −30.6 → −59.4 dBFS. Earlier: RX 9070 XT (1.1.8): the worker crashed (access violation) at the launch of a kernel that asks for 81,920 bytes of shared memory | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only |
 | Studio Voice | none public | - | - | - | **not available**: no Studio Voice model in any public AFX package |
 | Audio super resolution (not a Broadcast feature) | AFX superres_16kto48k | stops in initialisation (NULL call after the driver's integrity check) | 34/34 of what loaded; 18/18 kernels | not tested | the crash needs a backtrace; the 10 kernels refused before were `__sinf` misread as a MUFU refinement and the `-ftz` division slow path, both handled now |
-| Background removal | VFX GreenScreen, modes 0-3, + NvCVImage_CompositeOverConstant | runs, compositing included | mode 0 52/52, 14/14; mode 1 67/67, 22/22; mode 2 53/53, 14/14; mode 3 65/65, 20/20; with compositing 53/53, 14/14 | RX 9070 XT (1.1.8): GreenScreen's matte ran; compositing not tested | the matte has not been compared with NVIDIA's output on an NVIDIA GPU |
+| Background removal | VFX GreenScreen, modes 0-3, + NvCVImage_CompositeOverConstant | runs, compositing included | mode 0 52/52, 14/14; mode 1 67/67, 22/22; mode 2 53/53, 14/14; mode 3 65/65, 20/20; with compositing 53/53, 14/14 | RX 9070 XT (1.1.19): GreenScreen mode 0 **ran** (a well-formed matte at 1280×720; not compared numerically). The compositing was not reached: the check before it failed in the application (next row). Earlier: RX 9070 XT (1.1.8): GreenScreen's matte ran; compositing not tested | the matte has not been compared with NVIDIA's output on an NVIDIA GPU |
 | Background replacement | GreenScreen + NvCVImage_Composite | runs, compositing included | 53/53, 14/14 (the compositing kernel, `CompositeRGBu8Gpu`, ships as PTX in its own module) | not tested | NVIDIA's CPU compositing computes exactly round((frame·m + background·(255 − m)) / 255): 0 difference from the harness's formula over 70,622 soft-edge pixels under the mock. On hardware the GPU kernel is checked against that formula and against NVIDIA's CPU result |
-| Background blur | VFX BackgroundBlur (+ GreenScreen mask) | runs | 4/4 (PTX only) | not tested | |
-| Video noise removal | VFX Denoising | runs | strength 0: 23/23, 9/9; strength 1: 24/24, 10/10 | RX 9070 XT (1.1.8): `NvVFX_Run` failed (NvCV −26) after a shared-memory size of 81,920 bytes was refused | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only |
+| Background blur | VFX BackgroundBlur (+ GreenScreen mask) | runs | 4/4 (PTX only) | RX 9070 XT (1.1.19): failed in the application, not in NVIDIA's runtime or the translation: the app set a model folder on BackgroundBlur, which has no model (NvCV −2). Corrected in 1.1.20; found here by running the application itself offline (`compat/mockcuda/exec/run_app.py`). | |
+| Video noise removal | VFX Denoising | runs | strength 0: 23/23, 9/9; strength 1: 24/24, 10/10 | **RX 9070 XT (1.1.19): ran** (a well-formed 1280×720 picture; not compared numerically). Earlier: RX 9070 XT (1.1.8): `NvVFX_Run` failed (NvCV −26) after a shared-memory size of 81,920 bytes was refused | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only |
 | Video super resolution | VFX SuperRes / Upscale | runs | SuperRes mode 0: 18/18, 10/10; mode 1: 18/18, 10/10; Upscale: 2/2 (PTX only; its `wmma` and `tld4`, see below) | not tested | Broadcast 2.3's "RTX Video Super Resolution" may use a different (NGX) model; Upscale's texture gather is not checked numerically offline |
 | Video artifact reduction | VFX ArtifactReduction | runs | mode 0: 12/12; mode 1: 11/11 (PTX only) | not tested | not a separate Broadcast toggle |
-| Auto frame | AR FaceBoxDetection (+ BodyDetection) | runs | FaceBox: 25/25, 2/2; BodyDetection: 31/31, 7/7 (its `red` rewritten) | RX 9070 XT (1.1.8): FaceBoxDetection failed (NvCV −26) after a shared-memory size of 73,728 bytes was refused | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only; the framing logic is the application's |
-| Eye contact | AR GazeRedirection (with LandmarkDetection) | runs | LandmarkDetection: 60/60, 33/33; GazeRedirection: 110/110, 43/43 | not tested | |
+| Auto frame | AR FaceBoxDetection (+ BodyDetection) | runs | FaceBox: 25/25, 2/2; BodyDetection: 31/31, 7/7 (its `red` rewritten) | **RX 9070 XT (1.1.19): FaceBoxDetection ran** (no box, on a test frame that has no face). Earlier: RX 9070 XT (1.1.8): FaceBoxDetection failed (NvCV −26) after a shared-memory size of 73,728 bytes was refused | its kernels ask for more shared memory in a block than an AMD GPU's 64 KiB; 1.1.10 launches such kernels with that memory in global memory (ZLUDA patch 0003), checked without a GPU only; the framing logic is the application's |
+| Eye contact | AR GazeRedirection (with LandmarkDetection) | runs | LandmarkDetection: 60/60, 33/33; GazeRedirection: 110/110, 43/43 | **RX 9070 XT (1.1.19): GazeRedirection ran** (a well-formed picture, on a test frame that has no face). | |
 | Face expressions / body pose (AR features, not Broadcast toggles) | AR FaceExpressions, BodyPoseEstimation | runs | FaceExpressions: 68/68, 32/32; BodyPoseEstimation: 74/74, 30/30 | not tested | |
 | Virtual key light | none public | - | - | - | **not available**: no relighting effect in the public VFX/AR runtimes |
 | Low-light enhancement | none public | - | - | - | **not available** |
@@ -103,6 +103,41 @@ of a flushing and a plain minimum; not the same elements here as on the GPU) and
 one rounding mode for single and double precision (`wide_int_conversions`) and the sign of a zero
 from a half-precision minimum or maximum (`fz900023`, `fz900027`). The translator's own check on a
 CPU (`sasslift cpu-run`) models both and gives 99 of 103.
+
+## Hardware run of 1.1.19 [H]
+
+RX 9070 XT, driver 32.0.32015.7029, Windows 11, 14 December 2026: the application's own hardware
+test (Settings › Effects engine › Test on this GPU…), with every CUDA call recorded. It is the first
+run in which NVIDIA's video and AR models, and the combined audio model, ran on an AMD GPU.
+
+| check | result |
+|---|---|
+| AFX denoiser_48k | passed: SI-SDR 5.0 → 13.8 dB, pauses −32.4 → −68.1 dBFS |
+| AFX dereverb_48k | passed: SI-SDR −11.3 → −10.3 dB, pauses −42.1 → −59.7 dBFS |
+| AFX dereverb_denoiser_48k | passed: SI-SDR −12.6 → −10.9 dB, pauses −30.6 → −59.4 dBFS |
+| the app's audio chain, noise and echo removal on, NVIDIA only | passed: both effects on NVIDIA's combined model |
+| VFX GreenScreen (matte) | ran: a well-formed matte, 1280×720 |
+| VFX Denoising | ran: a well-formed picture |
+| VFX BackgroundBlur | failed in the application (a model folder set on an effect that has none) |
+| NvCVImage compositing (replacement, removal) | not reached: the check stopped at the failure before it |
+| AR FaceBoxDetection | ran: no box, on a frame with no face |
+| AR GazeRedirection | ran: a well-formed picture, on a frame with no face |
+| translator corpus | 97 of 103 runs as expected, 9 of 9 with shared memory in global memory |
+
+What this is evidence of, and what it is not. The audio results are scored against the clean
+recording. The video and AR results are that NVIDIA's runtime loaded each model and ran it on the
+GPU without an error and returned a picture of the right form; none has been compared with
+NVIDIA's own output on an NVIDIA GPU, and the test frame is synthetic. The timings of this run
+(75 ms for a matte, 63 ms for Denoising, 57 ms for GazeRedirection) were taken with every launch
+waited for, which a recorded run does: they are not the speed of ordinary use. 1.1.20's test
+measures that apart.
+
+The six corpus runs that differ: `float_to_int` (1 of 2560), `nan_minmax` (19 of 768),
+`sin_after_division` (2.4e-5 relative), `directed_conversions` (6 of 3072), `f64_min_max` (4 of
+1024), as before, and `atomic_return` (1 of 64). The last is the test's: 64 threads exchange a
+value into one cell, and the corpus expects the value of the thread an interpreter runs last.
+Four of the others have their cause in ZLUDA's handling of float modes (the translator's notes,
+"A run on a CPU").
 
 ## The original Broadcast application
 
