@@ -54,6 +54,23 @@ def test_summary_tells_zludas_probes_from_refusals(tmp_path):
     assert len(s["fatal"]) == 1 and s["captures"] == ["stream=3\tnodes=80\tjoined_streams=0"]
 
 
+def test_the_summary_covers_every_process_and_keeps_them_apart(tmp_path):
+    """The application runs NVIDIA's runtimes in worker processes, one after another. Each one's
+    calls are in the log (it is appended to), and a kernel found in one process does not explain a
+    refused look-up in another."""
+    log = tmp_path / "mockhip.log"
+    first = ["process\t100", "function\tmod=1\tk1\tlds=0\tkernarg=8", "launch\tstream=1\tk1 grid=1,1,1 block=1,1,1 smem=0",
+             "fatal\tshared memory over the block's limit\tk1 grid=1,1,1 block=1,1,1 smem=70000\town=0"]
+    second = ["process\t200", "refused\thipModuleGetFunction\t500\tmod=1\tk1\tno such kernel in the code object",
+              "launch\tstream=1\tk2 grid=1,1,1 block=1,1,1 smem=0"]
+    log.write_text("".join(f"{n}\t1\t{row}\n" for n, row in enumerate(first + second)))
+    s = run_zluda.summarise(log)
+    assert s["processes"] == 2 and s["launches"] == 2 and s["kernels_launched"] == 2
+    assert len(s["fatal"]) == 1                                   # the first process's, not lost with the second's start
+    assert len(s["refused"]) == 1 and s["probes"] == 0            # k1 was found in the other process only
+    assert "fopen(path, \"a\")" in (MOCK / "mockhip.c").read_text()
+
+
 def wine() -> str | None:
     sys.path.insert(0, str(ROOT / "compat" / "mockcuda" / "exec"))
     import common

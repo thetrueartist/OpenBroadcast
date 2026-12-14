@@ -16,7 +16,10 @@ a model of it and runs the kernels, so it shows whether the translated code comp
 thing. mockhip keeps ZLUDA and replaces what is under it, so it shows whether ZLUDA's own code (its
 module loader, the kernel-by-kernel translation of large modules, the shared-memory variants,
 stream capture) asks AMD's runtime for things that runtime accepts. No kernel is executed: the
-program's output is meaningless, and the result is the log.
+program's output is meaningless, and the result is the log. The log is appended to, and each
+process that uses the runtime begins its part with a `process` line: the application runs NVIDIA's
+runtimes in worker processes, one after another, and every one of them is judged (until 1.1.20 the
+log was started again by each process, so only the last worker's calls were).
 
 ## What it checks
 

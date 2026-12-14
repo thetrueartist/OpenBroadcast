@@ -56,10 +56,17 @@ def summarise(log: Path) -> dict:
     c: collections.Counter = collections.Counter()
     refused, fatal, captures, launches = [], [], [], collections.Counter()
     lines = [line.split("\t") for line in (log.read_text(errors="replace").splitlines() if log.exists() else [])]
-    found = {f[4] for f in lines if len(f) > 4 and f[2] == "function"}
-    for f in lines:
+    # each process that used the runtime begins with a `process` line; a kernel found in one process
+    # says nothing about a look-up in another
+    starts = [i for i, f in enumerate(lines) if len(f) > 2 and f[2] == "process"]
+    found_in = {}
+    for begin, end in zip([0] + starts, starts + [len(lines)]):
+        names = {f[4] for f in lines[begin:end] if len(f) > 4 and f[2] == "function"}
+        found_in.update(dict.fromkeys(range(begin, end), names))
+    for at, f in enumerate(lines):
         if len(f) < 3:
             continue
+        found = found_in[at]
         c[f[2]] += 1
         if f[2] == "refused":
             name = f[6] if f[3] == "hipModuleGetFunction" and len(f) > 6 else f[5] if f[3] == "hipFuncSetAttribute" and len(f) > 5 else ""
@@ -76,7 +83,8 @@ def summarise(log: Path) -> dict:
             launches[f[4].split(" ")[0]] += 1
     return {"modules": c["module"], "functions": c["function"], "launches": c["launch"], "kernels_launched": len(launches),
             "captures": captures, "graph_launches": c["graph_launch"], "capture_joins": c["capture_join"],
-            "refused": refused, "fatal": fatal, "probes": c["probe"], "not_modelled": c["not_modelled"]}
+            "refused": refused, "fatal": fatal, "probes": c["probe"], "not_modelled": c["not_modelled"],
+            "processes": c["process"]}
 
 
 def main() -> int:
@@ -202,7 +210,7 @@ def main() -> int:
             translator["text"] += 1
     s["translator"] = dict(translator)
     (out / "summary.json").write_text(json.dumps(s, indent=1))
-    print(f"exit {rc} in {s['seconds']} s; code objects {s['modules']}; kernels looked up {s['functions']}; launches {s['launches']} "
+    print(f"exit {rc} in {s['seconds']} s; {s['processes']} processes; code objects {s['modules']}; kernels looked up {s['functions']}; launches {s['launches']} "
           f"({s['kernels_launched']} kernels); captures {len(s['captures'])}, {s['capture_joins']} joins; graph launches {s['graph_launches']}; "
           f"translator {s['translator']}")
     for kind in ("fatal", "refused"):

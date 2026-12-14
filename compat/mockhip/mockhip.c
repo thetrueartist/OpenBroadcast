@@ -16,7 +16,7 @@
  * an error HIP returns. Neither is evidence about a GPU: this is a model of the runtime's rules,
  * written from its source.
  *
- * Environment: MOCKHIP_LOG (log file), MOCKHIP_DUMP (folder for the code objects ZLUDA built),
+ * Environment: MOCKHIP_LOG (log file, appended to), MOCKHIP_DUMP (folder for the code objects ZLUDA built),
  * MOCKHIP_LDS (bytes of shared memory in a block, default 65536).
  */
 #include <windows.h>
@@ -54,7 +54,10 @@ static void init_once(void) {
     g_ready = 1;
     InitializeCriticalSection(&g_lock);
     char path[1024];
-    if (GetEnvironmentVariableA("MOCKHIP_LOG", path, sizeof path)) g_log = fopen(path, "w");
+    /* appended to: a program that runs its GPU work in several processes, one after another (the
+     * application's worker), logs all of them; each starts with a `process` line */
+    if (GetEnvironmentVariableA("MOCKHIP_LOG", path, sizeof path)) g_log = fopen(path, "a");
+    if (g_log) { fprintf(g_log, "0\t%lu\tprocess\t%lu\n", GetCurrentThreadId(), GetCurrentProcessId()); fflush(g_log); }
     if (!GetEnvironmentVariableA("MOCKHIP_DUMP", g_dump, sizeof g_dump)) g_dump[0] = 0;
     if (GetEnvironmentVariableA("MOCKHIP_LDS", path, sizeof path)) g_lds = (size_t)strtoull(path, NULL, 0);
 }
