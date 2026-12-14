@@ -234,7 +234,13 @@ def main() -> int:
     ap.add_argument("--input", default="")
     ap.add_argument("--only", default="", help="steps of effects and sets of pipeline to run (default: all)")
     ap.add_argument("--superres", action="store_true", help="also SuperRes (slow on a CPU)")
+    ap.add_argument("--load-timeout", type=float, default=6 * 3600.0,
+                    help="seconds a call that loads a model may take: on a CPU its kernels are compiled for the "
+                         "host first, and a frame's launches then take minutes")
     a = ap.parse_args()
+    from openbroadcast.nvidia.worker import client as worker_client
+    # nothing here is as fast as a GPU: no call is taken for a stuck worker
+    worker_client.OPEN_TIMEOUT = worker_client.FRAME_TIMEOUT = worker_client.BLOCK_TIMEOUT = a.load_timeout
     a.only = set(filter(None, a.only.split(",")))
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

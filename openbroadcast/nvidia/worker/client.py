@@ -46,6 +46,13 @@ class Loading(WorkerError, engines.NotReady):
 
 #: after a load failed, how long until it is tried again (a frame asks many times a second)
 RETRY_LOAD_AFTER = 30.0
+#: how long a call that loads a model may take: the first load on a GPU translates and compiles the
+#: model's GPU code. (The offline runs on a CPU, compat/mockcuda, raise it.)
+OPEN_TIMEOUT = 900.0
+#: how long a frame of video and a block of audio may take once their models are loaded; a worker
+#: that takes longer is taken to be stuck in a GPU call and is ended
+FRAME_TIMEOUT = 3.0
+BLOCK_TIMEOUT = 0.5
 
 
 @dataclass
@@ -286,11 +293,12 @@ class AudioProxy:
     backend = engines.NVIDIA
     FRAME = 480
 
-    def __init__(self, client: WorkerClient, effect_id: str, runtime: str, open_timeout: float = 900.0,
-                 call_timeout: float = 0.5):
+    def __init__(self, client: WorkerClient, effect_id: str, runtime: str, open_timeout: Optional[float] = None,
+                 call_timeout: Optional[float] = None):
+        open_timeout = open_timeout or OPEN_TIMEOUT
         self.effect_id = effect_id
         self.ch = client.channel()
-        self.call_timeout = call_timeout
+        self.call_timeout = call_timeout or BLOCK_TIMEOUT
         self.id, info = self.ch.open("afx", {"effect_id": effect_id, "runtime": runtime}, open_timeout)
         self.model_name = info.get("model_name", "")
         self.latency = int(info.get("latency", 0))
@@ -337,10 +345,10 @@ class _FrameProxy:
     kind = ""
     backend = engines.NVIDIA
 
-    def __init__(self, client: WorkerClient, runtime: str, open_timeout: float = 900.0,
-                 frame_timeout: float = 3.0, wait_for_loads: bool = True):
+    def __init__(self, client: WorkerClient, runtime: str, open_timeout: Optional[float] = None,
+                 frame_timeout: Optional[float] = None, wait_for_loads: bool = True):
         self.ch = client.channel()
-        self.open_timeout, self.frame_timeout = open_timeout, frame_timeout
+        self.open_timeout, self.frame_timeout = open_timeout or OPEN_TIMEOUT, frame_timeout or FRAME_TIMEOUT
         self.wait_for_loads = wait_for_loads
         self.id, info = self.ch.open(self.kind, {"runtime": runtime}, open_timeout)
         self.model_name = info.get("model_name", "")
