@@ -88,6 +88,7 @@ an allocation faults, and the log names the kernel, block and thread.
 | `exec/builder.py` | module image to a DLL of its kernels; `serve` answers the driver's requests during a run |
 | `exec/ir_host.py` | ZLUDA's LLVM IR (amdgcn) to host IR |
 | `exec/run_exec.py` | one command: run a program against NVIDIA's runtime with the executing driver |
+| `exec/run_app.py`, `exec/app_probe.py` | the application itself against NVIDIA's runtimes: its worker process, bindings, proxies and video runner, and the hardware test's stages |
 | `exec/corpus.py` | the translator's kernel corpus through the driver, against its expected outputs |
 | `exec/mma_check.py` | tensor-core multiplies against A*B+C computed from the PTX ISA's fragment layouts |
 | `exec/replay.py`, `exec/sweep.py` | replay a launch from a snapshot in the translator's independent PTX interpreter and compare |
@@ -100,6 +101,27 @@ python compat/mockcuda/exec/corpus.py <work dir>
 python compat/mockcuda/exec/run_exec.py --runtime <VFX runtime> --harness vfx_harness.exe --nvapi <nvapi64.dll> \
     --out <work dir> -- GreenScreen --input 'Z:\path\frame.ppm' --save 'Z:\path\out'
 ```
+
+`run_exec.py` runs a harness program (`compat/maxine_harness`). `run_app.py` runs OpenBroadcast's
+own code in a Windows Python under Wine: the worker process the installed application starts, the
+bindings it loads NVIDIA's libraries with, the proxies, the video runner in NVIDIA only mode, and
+the inference and combined stages of the hardware test, all against NVIDIA's runtimes and the
+executing driver. What the application gets wrong in its use of NVIDIA's runtimes shows there as it
+would on a GPU: 1.1.19 set a model folder on BackgroundBlur, which has none (NvCV status -2), and
+that was found on an RX 9070 XT because the harness, which does not set one, was all that ran here.
+
+```
+python compat/mockcuda/exec/run_app.py --python <Windows Python folder> --crt <folder with ucrtbase.dll> \
+    --vfx <VFX runtime> --ar <AR runtime> --afx <AFX runtime> --out <work dir> -- \
+    --cases hwtest,effects,pipeline --input <a photo with a face>
+```
+
+The Windows Python is python.org's embeddable package for the version the application is built
+with, with numpy, opencv-python and scipy for win_amd64 unpacked into `Lib\site-packages`
+(`pip download --platform win_amd64 --only-binary=:all:`). numpy needs Microsoft's C runtime, which
+Wine's does not fully provide: `--crt` names a folder that has it (the pinned translator's
+`_internal`). `effects` saves each call's output as a picture; `pipeline` checks that every effect
+set a user can switch on reports NVIDIA's engine.
 
 Needs Linux with Wine, MinGW-w64, clang 20, the patched ZLUDA's `zoc`, and NvidiaTranslator's Python
 package at the pinned commit. Compiled kernels and the Wine prefix go to `~/.cache/mockcuda-exec`

@@ -1,0 +1,262 @@
+"""OpenBroadcast's own NVIDIA path, run by run_app.py inside Windows Python under Wine.
+
+    python.exe app_probe.py --out <dir> [--cases hwtest,effects,pipeline] [--frames N]
+                            [--audio-seconds S] [--input <image>]
+
+What runs is the application's code, not a harness: the worker process (openbroadcast.nvidia.worker),
+its client and proxies, the bindings (openbroadcast/nvidia/afx.py, vfx.py, ar.py), the video
+runner, and the hardware test's own stages. NVIDIA's runtimes are the folders named by
+OPENBROADCAST_NVIDIA_AFX, _VFX and _AR; the CUDA driver is whatever nvcuda.dll the worker finds
+(run_app.py puts the executing mock driver beside python.exe).
+
+Cases:
+    hwtest     the hardware test's gpu, inference and combined stages (openbroadcast.validation.runner)
+    effects    every method of the video and AR proxies on a photo, each output saved as a PNG
+    pipeline   the video runner in NVIDIA only mode with the effect sets a user can switch on, and
+               the engine each effect reports
+
+Writes <out>/probe.json and prints one JSON line a case. The exit code is 0 when every case did
+what it should; a case that NVIDIA's runtime or the application failed is in the JSON with the
+error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+
+def launch_spec():
+    from openbroadcast.nvidia.worker.client import LaunchSpec
+    return LaunchSpec([sys.executable, "-m", "openbroadcast.nvidia.worker"], {}, None, via="offline")
+
+
+def runtimes() -> dict:
+    from openbroadcast.nvidia import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
+    return {"afx": afx_runtime_dir(None), "vfx": vfx_runtime_dir(None), "ar": ar_runtime_dir(None)}
+
+
+def photo(path: str) -> np.ndarray:
+    import cv2
+    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    if img is None:
+        raise SystemExit(f"cannot read {path}")
+    return np.ascontiguousarray(img)
+
+
+def save(folder: Path, name: str, a) -> None:
+    import cv2
+    folder.mkdir(parents=True, exist_ok=True)
+    a = np.asarray(a)
+    if a.dtype != np.uint8:
+        a = (np.clip(a, 0, 1) * 255).astype(np.uint8)
+    cv2.imwrite(str(folder / f"{name}.png"), a)
+
+
+def timed(fn, n: int) -> tuple:
+    ms, res = [], None
+    for _ in range(n):
+        t = time.perf_counter()
+        res = fn()
+        ms.append(round((time.perf_counter() - t) * 1000, 1))
+    return res, ms
+
+
+def case_hwtest(out: Path, a) -> dict:
+    from openbroadcast.validation import runner
+    runner.FRAME_CALLS = max(2, a.frames)
+    runner.AUDIO_SECONDS = a.audio_seconds
+    run = runner.Run(out / "hwtest", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)
+    res = {}
+    try:
+        res["gpu"] = run._stage_gpu()
+        res["inference"] = run._inference()
+        res["combined"] = run._combined()
+    finally:
+        if run.client is not None:
+            run.client.stop()
+    (out / "hwtest" / "results.json").write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+    bad = {k: v.get("summary") for k, v in res.items() if v.get("status") != "pass"}
+    return {"ok": not bad, "summaries": {k: v.get("summary") for k, v in res.items()},
+            "inference": {k: {x: v.get(x) for x in ("status", "why", "timing", "first_call_ms", "boxes", "mean")
+                              if v.get(x) is not None}
+                          for k, v in (res.get("inference", {}).get("details") or {}).items()},
+            "combined": {k: {"status": v.get("status"), "engines": v.get("engines"), "timing": v.get("timing")}
+                         for k, v in (res.get("combined", {}).get("details") or {}).items()}}
+
+
+def case_effects(out: Path, a) -> dict:
+    """Each proxy method once and again (the second call is the steady state), on a photo."""
+    from openbroadcast.nvidia.worker.client import ARProxy, VideoProxy, WorkerClient
+    rts, frame, n = runtimes(), photo(a.input), max(2, a.frames)
+    h, w = frame.shape[:2]
+    res: dict = {}
+    client = WorkerClient(launch_spec(), out / "effects-worker.log")
+    client.start(timeout=600)
+    pics = out / "effects"
+
+    def one(name: str, fn, keep=None):
+        if a.only and name not in a.only:
+            return
+        try:
+            r, ms = timed(fn, n)
+            info = {"ok": True, "ms": ms}
+            if isinstance(r, list):
+                info["value"] = [[round(float(x), 1) for x in b] for b in r]
+            elif isinstance(r, tuple):
+                info["shapes"] = [list(np.asarray(x).shape) for x in r if x is not None]
+                save(pics, name, r[0])
+                if r[1] is not None:
+                    save(pics, name + "_matte", r[1])
+            else:
+                r = np.asarray(r)
+                info.update(shape=list(r.shape), dtype=r.dtype.name, mean=round(float(r.mean()), 3))
+                save(pics, name, r)
+            if keep is not None:
+                keep[name] = r
+        except Exception as e:  # noqa: BLE001
+            info = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        res[name] = info
+        print(json.dumps({"case": "effects", "step": name, **info}), flush=True)
+
+    try:
+        if rts["vfx"]:
+            v, kept = VideoProxy(client, str(rts["vfx"])), {}
+            bg = np.zeros_like(frame)
+            bg[..., 1] = np.linspace(40, 220, w, dtype=np.uint8)[None, :]
+            one("matte", lambda: v.matte(frame), kept)
+            m = kept.get("matte")
+            if m is None:
+                m = np.full((h, w), 0.5, np.float32)
+            one("matte_performance", lambda: v.matte(frame, 1))
+            one("blur", lambda: v.blur(frame, m, 0.8))
+            one("blur_weaker", lambda: v.blur(frame, m, 0.3))
+            one("composite", lambda: v.composite(frame, m, bg))
+            one("remove", lambda: v.remove(frame, m, (0, 255, 0)))
+            one("denoise", lambda: v.denoise(frame, 1.0))
+            one("denoise_weak", lambda: v.denoise(frame, 0.0))
+            one("chain_blur", lambda: v.chain(frame, [("matte", {"mode": 0}), ("blur", {"strength": 0.8})]))
+            one("chain_replace", lambda: v.chain(frame, [("matte", {"mode": 0}), ("composite", {})], background=bg))
+            one("chain_remove", lambda: v.chain(frame, [("matte", {"mode": 0}), ("remove", {"color": [0, 255, 0]})],
+                                               want_matte=True))
+            one("chain_denoise_blur", lambda: v.chain(frame, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}),
+                                                               ("blur", {"strength": 0.8})]))
+            if a.superres:
+                small = np.ascontiguousarray(frame[::2, ::2])
+                one("superres", lambda: v.superres(small, 2.0, 1))
+                one("chain_blur_superres", lambda: v.chain(small, [("matte", {"mode": 0}), ("blur", {"strength": 0.8}),
+                                                                   ("superres", {"scale": 2.0, "mode": 1})]))
+            v.close()
+        if rts["ar"]:
+            r = ARProxy(client, str(rts["ar"]))
+            one("face_boxes", lambda: r.face_boxes(frame))
+            one("eye_contact", lambda: r.eye_contact(frame))
+            r.close()
+    finally:
+        client.stop()
+    res["ok"] = all(v.get("ok") for v in res.values() if isinstance(v, dict))
+    return res
+
+
+#: what a user can switch on together, in NVIDIA only mode: every one must report NVIDIA's engine
+PIPELINES = {
+    "blur": {"background_blur": {"strength": 0.7}},
+    "replace_no_image": {"background_replace": {}},
+    "remove": {"background_remove": {"fillColor": "#00ff00"}},
+    "denoise": {"video_noise_removal": {"strength": 0.8}},
+    "denoise_blur": {"video_noise_removal": {"strength": 0.8}, "background_blur": {"strength": 0.7}},
+    "eye_contact": {"eye_contact": {}},
+    "auto_frame": {"auto_frame": {}},
+    "blur_eye_contact": {"background_blur": {"strength": 0.7}, "eye_contact": {}},
+}
+
+
+def case_pipeline(out: Path, a) -> dict:
+    from openbroadcast.core import engines
+    from openbroadcast.nvidia.worker.client import ARProxy, VideoProxy, WorkerClient
+    from openbroadcast.video.pipeline import EffectRunner
+    rts, frame, n = runtimes(), photo(a.input), max(2, a.frames)
+    res: dict = {}
+    client = WorkerClient(launch_spec(), out / "pipeline-worker.log")
+    client.start(timeout=600)
+    try:
+        video = VideoProxy(client, str(rts["vfx"])) if rts["vfx"] else None
+        ar = ARProxy(client, str(rts["ar"])) if rts["ar"] else None
+        for name, enabled in PIPELINES.items():
+            if a.only and name not in a.only:
+                continue
+            needs_ar = any(k in ("eye_contact", "auto_frame") for k in enabled)
+            needs_vfx = any(k not in ("eye_contact", "auto_frame") for k in enabled)
+            if (needs_ar and ar is None) or (needs_vfx and video is None):
+                continue
+            runner = EffectRunner(realtime=True)
+            hub = runner.hub
+            hub.nvidia_requested = hub.strict = True
+            hub.maxine, hub.maxine_ar = video, ar
+            try:
+                runner.update(enabled)
+                (frame_out, _alpha), ms = timed(lambda: runner.process(frame.copy()), n)
+                info = runner.engine_info()
+                save(out / "pipeline", name, frame_out)
+                changed = float(np.abs(frame_out.astype(np.int16) - frame.astype(np.int16)).mean()) \
+                    if frame_out.shape == frame.shape else -1.0
+                r = {"ok": all(v["engine"] == engines.NVIDIA for v in info.values()), "ms": ms,
+                     "engines": {k: {x: v.get(x) for x in ("engine", "detail", "error") if v.get(x)}
+                                 for k, v in info.items()},
+                     "mean_change": round(changed, 2), "errors": list(runner.errors)}
+            except Exception as e:  # noqa: BLE001
+                r = {"ok": False, "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-600:]}
+            res[name] = r
+            print(json.dumps({"case": "pipeline", "step": name, **r}), flush=True)
+            # the hub drops an engine that failed: give the next set the proxies again
+            hub.maxine, hub.maxine_ar = None, None
+    finally:
+        client.stop()
+    res["ok"] = all(v.get("ok") for v in res.values() if isinstance(v, dict))
+    return res
+
+
+CASES = {"hwtest": case_hwtest, "effects": case_effects, "pipeline": case_pipeline}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--cases", default="hwtest,effects,pipeline")
+    ap.add_argument("--frames", type=int, default=2)
+    ap.add_argument("--audio-seconds", type=float, default=1.5)
+    ap.add_argument("--input", default="")
+    ap.add_argument("--only", default="", help="steps of effects and sets of pipeline to run (default: all)")
+    ap.add_argument("--superres", action="store_true", help="also SuperRes (slow on a CPU)")
+    a = ap.parse_args()
+    a.only = set(filter(None, a.only.split(",")))
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    results: dict = {"python": sys.version.split()[0], "runtimes": {k: str(v) if v else None for k, v in runtimes().items()}}
+    ok = True
+    for name in filter(None, a.cases.split(",")):
+        if name in ("effects", "pipeline") and not a.input:
+            raise SystemExit(f"{name} needs --input")
+        t0 = time.time()
+        try:
+            r = CASES[name](out, a)
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-1500:]}
+        r["seconds"] = round(time.time() - t0, 1)
+        results[name] = r
+        ok = ok and bool(r.get("ok"))
+        print(json.dumps({"case": name, "ok": r.get("ok"), "seconds": r["seconds"],
+                          **({"error": r["error"]} if r.get("error") else {})}), flush=True)
+        (out / "probe.json").write_text(json.dumps(results, indent=1, default=str), encoding="utf-8")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    sys.exit(main())
