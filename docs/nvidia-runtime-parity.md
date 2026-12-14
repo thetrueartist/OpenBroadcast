@@ -120,15 +120,16 @@ with this release's patches; a 1280×720 portrait):
 | matte, quality and performance modes | mean 0.284 in both; the quality matte is the harness's of 1.1.19 (72.45 of 255) |
 | background blur behind that matte | blurred; a weaker strength gives a different picture and loads nothing again |
 | replacement by a picture, removal to a colour | equal to NVIDIA's formula computed on the CPU, every pixel |
-| noise removal, strengths 1 and 0 | smoother pictures: 28.0 and 34.7 dB from the input, the variance of the Laplacian from 446 to 37 and 154 |
+| noise removal, strengths 1 and 0 | smoother pictures: 28.0 and 34.7 dB from the input at the effect's second frame, the variance of the Laplacian from 446 to 37 and 154. The effect keeps state from frame to frame: at strength 1 its second frame is 6.9 levels from the input and its fourth 3.4 |
 | one pass: matte and blur; matte and replacement; matte and removal with the matte returned | each equal, every pixel, to the separate calls above; the matte the same bytes |
-| one pass: noise removal, matte and blur | the person smoothed as noise removal smooths (variance of the Laplacian 1143 to 84), the background within 1.2 levels of the separate call's blur. Inside the person it is not the separate call's denoised picture (5.3 levels apart): NVIDIA's noise removal keeps state from frame to frame, and these are its fourth frame and its second |
+| one pass: noise removal, matte and blur | inside the person equal, to one level, to the same frame of noise removal run alone (the effect's fourth); the background within 1.2 levels of the separate call's blur |
 
-One thing seen and not explained: at strength 1 the denoised picture has a pattern four pixels
-wide, about two levels deep, where the input is flat (a drawn gradient behind the portrait), and
-less of it at strength 0. NVIDIA's model works in 8-bit integers and may give the same on an
-NVIDIA GPU; that has not been compared. The hardware test's export now carries its pictures, so
-the same frame can be compared between a GPU and this run.
+At strength 1 the second frame of noise removal has a pattern four pixels wide, about two levels
+deep, where the input is flat (a drawn gradient behind the portrait). It belongs to the start of
+the effect's state: by the fourth frame it is a sixth as strong and close to the level of the rest
+of the spectrum. Whether an NVIDIA GPU gives the same first frames has not been compared. The
+hardware test's export now carries its pictures, so the same frame can be compared between a GPU
+and this run.
 
 **Z: this release's ZLUDA build and the pinned translator, AMD's runtime mocked** (no kernel runs,
 so no output is judged). One run of the hardware test's stages, the performance stage, the three
