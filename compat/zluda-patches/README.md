@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Eight patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Nine patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -13,9 +13,22 @@ git -C ZLUDA apply ../compat/zluda-patches/0005-large-modules-kernel-by-kernel.p
 git -C ZLUDA apply ../compat/zluda-patches/0006-crash-report-names-the-call.patch
 git -C ZLUDA apply ../compat/zluda-patches/0007-captures-on-one-stream.patch
 git -C ZLUDA apply ../compat/zluda-patches/0008-translations-are-reused.patch
+git -C ZLUDA apply ../compat/zluda-patches/0009-launch-profile.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0009: where the GPU's time goes
+
+A program queues a model's kernels and waits once, so from outside a frame's time cannot be told
+apart by kernel. With `ZLUDA_PROFILE_LAUNCHES=1` every launch is made alone: the stream is waited
+for before it and after it, and two times are kept for each kernel and launch shape, the launch
+call itself (the driver's work on the processor) and the wait that follows (the kernel on the GPU).
+A graph launch is timed as one; launches into a stream that is being captured are only counted.
+The totals are written to the translator's log as a `launch_profile` line, at most once a second;
+a reader takes the last. The hardware test's performance stage runs each of NVIDIA's video and AR
+models a few frames this way and reports the kernels a frame's time goes to. It is a measuring
+mode: the program waits where it would not, so its own speed means nothing while it is on.
 
 ## 0008: a translation is reused without starting the translator
 
@@ -33,7 +46,7 @@ of its contents; one that does not match is deleted and translated again. Nothin
 the translator is a script on disk (a development set-up, where the modules it imports change
 without the script changing) or when no cache folder is named. A refusal is not kept.
 
-`sass_hook_test` runs the hook's tests without HIP (the `zluda` crate itself links AMD's runtime):
+`sass_hook_test` runs the hook's tests, and the profile's, without HIP (the `zluda` crate itself links AMD's runtime):
 `cargo test` there, with ZLUDA checked out and patched in `vosen_ZLUDA` beside it.
 
 ## 0007: a capture that spreads over several streams

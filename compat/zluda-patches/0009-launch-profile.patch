@@ -1,0 +1,332 @@
+diff --git a/zluda/src/impl/function.rs b/zluda/src/impl/function.rs
+index 6c6c96e..92c8a00 100644
+--- a/zluda/src/impl/function.rs
++++ b/zluda/src/impl/function.rs
+@@ -1,4 +1,4 @@
+-use crate::r#impl::{crash, driver, sass_translator};
++use crate::r#impl::{crash, driver, profile, sass_translator};
+ use cuda_types::cuda::{CUerror, CUfunction, CUfunction_attribute, CUkernel};
+ use dark_api::FunctionArgInfo;
+ use hip_runtime_sys::*;
+@@ -427,6 +427,30 @@ pub(crate) unsafe fn launch_kernel(
+     crate::r#impl::crash::note("function::launch_kernel");
+     // a stream that joined a capture: its work goes into that capture (stream::CAPTURES)
+     let stream = super::stream::effective(stream);
++    if profile::on() {
++        // each launch alone and timed (profile.rs)
++        if capturing(stream) {
++            profile::record_captured();
++        } else {
++            let _ = hipStreamSynchronize(stream);
++            let start = std::time::Instant::now();
++            let result = launch_kernel_unchecked(
++                f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
++                shared_mem_bytes, stream, kernel_params, extra,
++            );
++            let call = start.elapsed();
++            let result = result.and_then(|()| hipStreamSynchronize(stream));
++            profile::record(
++                &format!(
++                    r#""kernel":"{}","grid":[{grid_dim_x},{grid_dim_y},{grid_dim_z}],"block":[{block_dim_x},{block_dim_y},{block_dim_z}]"#,
++                    f.name
++                ),
++                call,
++                start.elapsed().saturating_sub(call),
++            );
++            return result;
++        }
++    }
+     if !check_launches() {
+         return launch_kernel_unchecked(
+             f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
+@@ -451,13 +475,11 @@ pub(crate) unsafe fn launch_kernel(
+         f, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x, block_dim_y, block_dim_z,
+         shared_mem_bytes, stream, kernel_params, extra,
+     );
+-    let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
+-    let capturing = !stream.0.is_null()
+-        && hipStreamIsCapturing(stream, &mut status).is_ok()
+-        && status == hipStreamCaptureStatus::hipStreamCaptureStatusActive;
+     let result = match result {
+         // the stream, then everything: an error has been seen to arrive after the stream's wait
+-        Ok(()) if !capturing => hipStreamSynchronize(stream).and_then(|()| hipDeviceSynchronize()),
++        Ok(()) if !capturing(stream) => {
++            hipStreamSynchronize(stream).and_then(|()| hipDeviceSynchronize())
++        }
+         other => other,
+     };
+     if let Err(error) = result {
+@@ -468,6 +490,14 @@ pub(crate) unsafe fn launch_kernel(
+     result
+ }
+ 
++/// Whether what is launched into this stream is being recorded into a graph, not run.
++pub(crate) unsafe fn capturing(stream: hipStream_t) -> bool {
++    let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
++    !stream.0.is_null()
++        && hipStreamIsCapturing(stream, &mut status).is_ok()
++        && status == hipStreamCaptureStatus::hipStreamCaptureStatusActive
++}
++
+ unsafe fn launch_kernel_unchecked(
+     f: &Function,
+     grid_dim_x: ::core::ffi::c_uint,
+diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
+index e437a80..09c8098 100644
+--- a/zluda/src/impl/graph.rs
++++ b/zluda/src/impl/graph.rs
+@@ -85,5 +85,15 @@ pub(crate) unsafe fn instantiate_with_flags(
+ 
+ pub(crate) unsafe fn launch(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
+     crate::r#impl::crash::note("graph::launch");
++    if super::profile::on() && !super::function::capturing(stream) {
++        // a graph is timed as one launch (profile.rs)
++        let _ = hipStreamSynchronize(stream);
++        let start = std::time::Instant::now();
++        let result = hipGraphLaunch(graph_exec, stream);
++        let call = start.elapsed();
++        let result = result.and_then(|()| hipStreamSynchronize(stream));
++        super::profile::record(r#""kernel":"(graph)""#, call, start.elapsed().saturating_sub(call));
++        return result;
++    }
+     hipGraphLaunch(graph_exec, stream)
+ }
+diff --git a/zluda/src/impl/mod.rs b/zluda/src/impl/mod.rs
+index 5dcdeb4..12c5831 100644
+--- a/zluda/src/impl/mod.rs
++++ b/zluda/src/impl/mod.rs
+@@ -18,6 +18,7 @@ pub(super) mod library;
+ pub(super) mod memory;
+ pub(super) mod module;
+ pub(super) mod crash;
++pub(super) mod profile;
+ pub(super) mod sass_translator;
+ pub(super) mod pointer;
+ pub(super) mod stream;
+diff --git a/zluda/src/impl/profile.rs b/zluda/src/impl/profile.rs
+new file mode 100644
+index 0000000..b5122a8
+--- /dev/null
++++ b/zluda/src/impl/profile.rs
+@@ -0,0 +1,207 @@
++//! Where the GPU's time goes (`ZLUDA_PROFILE_LAUNCHES=1`).
++//!
++//! A launch is asynchronous: a program queues a model's kernels and waits once, so from outside a
++//! frame's time cannot be told apart by kernel. With the variable set, every launch is made alone:
++//! the stream is waited for before it, so nothing queued earlier is counted, and after it
++//! (`function::launch_kernel`). Two times are kept for each kernel and launch shape: the launch
++//! call itself (the driver's work on the processor) and the wait that follows (the kernel on the
++//! GPU, and whatever the driver adds to it). A graph launch is timed as one. Launches into a stream
++//! that is being captured cannot be waited for and are only counted.
++//!
++//! The totals so far are written to the translator's log as one `launch_profile` line, at most once
++//! a second, by the launch that finds a second has passed; a reader takes the last line. The mode
++//! makes the program wait where it would not, so its own speed means nothing while it is on.
++use std::{
++    collections::HashMap,
++    sync::Mutex,
++    time::{Duration, Instant},
++};
++
++/// How many kernels a line names; the rest are summed.
++const NAMED: usize = 60;
++const EVERY: Duration = Duration::from_secs(1);
++
++pub(crate) fn on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("ZLUDA_PROFILE_LAUNCHES").is_ok_and(|v| !v.is_empty() && v != "0")
++    })
++}
++
++#[derive(Default, Clone, Copy, PartialEq, Debug)]
++pub(crate) struct Entry {
++    pub launches: u64,
++    pub call: Duration,
++    pub wait: Duration,
++    pub longest: Duration,
++}
++
++#[derive(Default)]
++pub(crate) struct Profile {
++    /// By what was launched: the JSON members that name it (`"kernel":"k","grid":[..],"block":[..]`).
++    entries: HashMap<String, Entry>,
++    captured: u64,
++    written: Option<Instant>,
++}
++
++impl Profile {
++    pub(crate) fn add(&mut self, what: &str, call: Duration, wait: Duration) {
++        let entry = self.entries.entry(what.to_owned()).or_default();
++        entry.launches += 1;
++        entry.call += call;
++        entry.wait += wait;
++        entry.longest = entry.longest.max(call + wait);
++    }
++
++    pub(crate) fn add_captured(&mut self) {
++        self.captured += 1;
++    }
++
++    /// Whether a line is due at `now`; if so, `now` is when the last one was written.
++    pub(crate) fn due(&mut self, now: Instant) -> bool {
++        match self.written {
++            Some(then) if now.saturating_duration_since(then) < EVERY => false,
++            _ => {
++                self.written = Some(now);
++                true
++            }
++        }
++    }
++
++    /// One line of JSON: the totals, and the kernels that took longest, longest first.
++    pub(crate) fn line(&self) -> String {
++        let mut all: Vec<(&String, &Entry)> = self.entries.iter().collect();
++        all.sort_by(|a, b| {
++            (b.1.call + b.1.wait)
++                .cmp(&(a.1.call + a.1.wait))
++                .then_with(|| a.0.cmp(b.0))
++        });
++        let sum = |part: fn(&Entry) -> Duration, of: &[(&String, &Entry)]| -> Duration {
++            of.iter().map(|(_, e)| part(e)).sum()
++        };
++        let named = &all[..all.len().min(NAMED)];
++        let rest = &all[named.len()..];
++        let kernels: Vec<String> = named
++            .iter()
++            .map(|(what, e)| {
++                format!(
++                    r#"{{{what},"launches":{},"call_ms":{},"wait_ms":{},"longest_ms":{}}}"#,
++                    e.launches,
++                    ms(e.call),
++                    ms(e.wait),
++                    ms(e.longest)
++                )
++            })
++            .collect();
++        format!(
++            r#"{{"status":"launch_profile","launches":{},"call_ms":{},"wait_ms":{},"shapes":{},"captured":{},"kernels":[{}],"others":{{"launches":{},"call_ms":{},"wait_ms":{}}}}}"#,
++            all.iter().map(|(_, e)| e.launches).sum::<u64>(),
++            ms(sum(|e| e.call, &all)),
++            ms(sum(|e| e.wait, &all)),
++            all.len(),
++            self.captured,
++            kernels.join(","),
++            rest.iter().map(|(_, e)| e.launches).sum::<u64>(),
++            ms(sum(|e| e.call, rest)),
++            ms(sum(|e| e.wait, rest)),
++        )
++    }
++}
++
++/// Milliseconds to the microsecond, as JSON.
++fn ms(d: Duration) -> String {
++    format!("{:.3}", d.as_secs_f64() * 1000.0)
++}
++
++static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
++
++/// A launch that was waited for; writes the line when one is due.
++pub(crate) fn record(what: &str, call: Duration, wait: Duration) {
++    let line = match PROFILE.lock() {
++        Ok(mut profile) => {
++            let profile = profile.get_or_insert_with(Default::default);
++            profile.add(what, call, wait);
++            profile.due(Instant::now()).then(|| profile.line())
++        }
++        Err(_) => None,
++    };
++    if let Some(line) = line {
++        super::sass_translator::report(line.as_bytes());
++    }
++}
++
++/// A launch into a stream that is being captured.
++pub(crate) fn record_captured() {
++    if let Ok(mut profile) = PROFILE.lock() {
++        profile.get_or_insert_with(Default::default).add_captured();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const A: &str = r#""kernel":"a","grid":[1,1,1],"block":[8,1,1]"#;
++    const B: &str = r#""kernel":"b","grid":[2,1,1],"block":[8,1,1]"#;
++
++    fn us(n: u64) -> Duration {
++        Duration::from_micros(n)
++    }
++
++    #[test]
++    fn launches_add_up_by_kernel_and_shape() {
++        let mut p = Profile::default();
++        p.add(A, us(10), us(1000));
++        p.add(A, us(30), us(3000));
++        p.add(B, us(5), us(100));
++        assert_eq!(
++            p.entries[A],
++            Entry { launches: 2, call: us(40), wait: us(4000), longest: us(3030) }
++        );
++        assert_eq!(p.entries[B].launches, 1);
++    }
++
++    #[test]
++    fn the_line_puts_the_longest_first_and_sums_everything() {
++        let mut p = Profile::default();
++        p.add(B, us(5), us(100));
++        p.add(A, us(10), us(1000));
++        p.add(A, us(30), us(3000));
++        p.add_captured();
++        assert_eq!(
++            p.line(),
++            concat!(
++                r#"{"status":"launch_profile","launches":3,"call_ms":0.045,"wait_ms":4.100,"shapes":2,"captured":1,"#,
++                r#""kernels":[{"kernel":"a","grid":[1,1,1],"block":[8,1,1],"launches":2,"call_ms":0.040,"wait_ms":4.000,"longest_ms":3.030},"#,
++                r#"{"kernel":"b","grid":[2,1,1],"block":[8,1,1],"launches":1,"call_ms":0.005,"wait_ms":0.100,"longest_ms":0.105}],"#,
++                r#""others":{"launches":0,"call_ms":0.000,"wait_ms":0.000}}"#
++            )
++        );
++    }
++
++    #[test]
++    fn kernels_past_the_named_ones_are_summed() {
++        let mut p = Profile::default();
++        for i in 0..NAMED + 3 {
++            // the first is the slowest: the last three are the ones left out
++            p.add(&format!(r#""kernel":"k{i:03}""#), us(1), us(1000 - i as u64));
++        }
++        let line = p.line();
++        assert_eq!(line.matches(r#""kernel":"#).count(), NAMED);
++        assert!(line.contains(r#""kernel":"k000""#) && !line.contains(r#""kernel":"k060""#));
++        assert!(line.contains(&format!(r#""launches":{},"#, NAMED + 3)));
++        // 3 launches, 3 µs of calls, (1000-60)+(1000-61)+(1000-62) µs of waiting
++        assert!(line.ends_with(r#""others":{"launches":3,"call_ms":0.003,"wait_ms":2.817}}"#), "{line}");
++    }
++
++    #[test]
++    fn a_line_is_due_at_first_and_then_once_a_second() {
++        let mut p = Profile::default();
++        let start = Instant::now();
++        assert!(p.due(start));
++        assert!(!p.due(start + Duration::from_millis(999)));
++        assert!(p.due(start + Duration::from_millis(1000)));
++        assert!(!p.due(start + Duration::from_millis(1500)));
++        assert!(p.due(start + Duration::from_millis(2001)));
++    }
++}
+diff --git a/zluda/src/impl/sass_translator.rs b/zluda/src/impl/sass_translator.rs
+index f4b3fb1..24d20bc 100644
+--- a/zluda/src/impl/sass_translator.rs
++++ b/zluda/src/impl/sass_translator.rs
+@@ -25,6 +25,9 @@
+ //!                              (function::launch_kernel); slow, for finding a faulting kernel
+ //!                              and an access violation or stack overflow anywhere in the
+ //!                              process is logged with the module it happened in (crash.rs)
++//!   ZLUDA_PROFILE_LAUNCHES     1: every kernel launch is made alone and timed, and the totals
++//!                              for each kernel are written to the log (profile.rs); a measuring
++//!                              mode, in which the program's own speed means nothing
+ //!   SASSLIFT_CACHE_DIR         the translator's cache folder. When the translator is an
+ //!                              executable (not a script), what it returned is also kept there
+ //!                              (`zluda-hook`) and reused without starting it: see `reuse`
