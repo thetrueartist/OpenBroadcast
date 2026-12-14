@@ -301,10 +301,37 @@ def test_a_failure_of_nvidias_engine_is_tried_again(monkeypatch):
     m.broken = False
     monkeypatch.setattr(EffectRunner, "RETRY_AFTER", 0.0)
     monkeypatch.setattr(vfx.VideoEffect, "RETRY_AFTER", 0.0)
-    r.hub.matte_retry_at = 0.0
     out, _ = r.process(f.copy())
     assert r.engine_info()["background_blur"]["engine"] == engines.NVIDIA
     assert np.all(out == 7)
+
+
+def test_the_matte_goes_back_to_nvidias_after_a_failure(monkeypatch):
+    """The matte other effects share: after a failed GreenScreen call OpenBroadcast's segmentation
+    stands in, NVIDIA's is left alone for a while, and is then asked again. 1.1.19 never asked
+    again."""
+    monkeypatch.setattr(vision.VisionHub, "RETRY_AFTER", 0.2)
+    m = _Maxine()
+    hub = vision.VisionHub()
+    hub.nvidia_requested = True
+    hub.maxine = m
+    monkeypatch.setattr(hub, "segment", lambda frame, mode: np.full((18, 32), 0.5, np.float32))
+    f = _frame()
+    ctx = hub.context(f)
+    assert np.all(ctx.mask() == 1.0) and ctx.mask_from_nvidia
+    m.broken = True
+    ctx = hub.context(f)
+    assert not np.all(ctx.mask() == 1.0) and not ctx.mask_from_nvidia        # OpenBroadcast's, for now
+    assert hub.maxine is m and "CUDA_ERROR_LAUNCH_FAILED" in hub.matte_failed
+    m.broken = False
+    n = len(m.calls)
+    ctx = hub.context(f)
+    ctx.mask()
+    assert len(m.calls) == n and not ctx.mask_from_nvidia                    # not asked with every frame
+    time.sleep(0.25)
+    ctx = hub.context(f)
+    assert np.all(ctx.mask() == 1.0) and ctx.mask_from_nvidia                # asked again, and back
+    assert hub.matte_failed is None
 
 
 def test_a_background_effect_alone_is_one_call(monkeypatch):
@@ -384,3 +411,17 @@ def test_the_camera_loop_logs_its_timings_and_engines(monkeypatch, caplog):
     n = len(caplog.records)
     p._log_timings()
     assert len(caplog.records) == n
+
+
+def test_closing_does_not_wait_for_a_model_that_is_loading(client):
+    """Leaving the application, or changing engine, while a model loads: the proxy is closed at
+    once, and the worker is still there for the next one."""
+    v = VideoProxy(client, "unused", wait_for_loads=False)
+    with pytest.raises(Loading):
+        v.matte(_frame())
+    t0 = time.perf_counter()
+    v.close()
+    assert time.perf_counter() - t0 < LOAD / 3
+    w = VideoProxy(client, "unused")
+    assert w.denoise(_frame(), 1.0).shape == (72, 128, 3)
+    w.close()

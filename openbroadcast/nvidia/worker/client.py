@@ -417,8 +417,10 @@ class _FrameProxy:
         return r if isinstance(r, dict) else {}
 
     def close(self) -> None:
+        """Without waiting for a model that is being loaded: closing the connection ends the
+        worker's side of it, object included, when its current call returns."""
         try:
-            self.ch.request({"op": "close", "id": self.id}, 5.0)
+            self.ch.request({"op": "close", "id": self.id}, 5.0, wait=False)
         except WorkerError:
             pass
         self.ch.close()
