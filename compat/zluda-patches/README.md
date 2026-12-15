@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Eleven patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Twelve patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -16,9 +16,43 @@ git -C ZLUDA apply ../compat/zluda-patches/0008-translations-are-reused.patch
 git -C ZLUDA apply ../compat/zluda-patches/0009-launch-profile.patch
 git -C ZLUDA apply ../compat/zluda-patches/0010-compiled-modules-are-kept-for-their-compiler.patch
 git -C ZLUDA apply ../compat/zluda-patches/0011-the-kept-translation-and-the-shared-memory-limit.patch
+git -C ZLUDA apply ../compat/zluda-patches/0012-float-modes.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0012: the denormal modes three test kernels need
+
+The hardware test's translator stage runs a corpus of small kernels with known answers. On an
+RX 9070 XT (1.1.20) three of them gave other answers because ZLUDA left a denormal mode wrong.
+NVIDIA's models gave the right pictures and sound through all of it; these are corner cases of
+PTX, and each is now what PTX says.
+
+* **Doubles** (`f64_min_max`, 4 of 1024). PTX has no `.ftz` for double precision, and ZLUDA took an
+  instruction without one to need no mode. A kernel of doubles then started with AMD's
+  half-and-double mode at the default, flushing, and the smallest subnormal compared equal to
+  zero. Double instructions now ask for denormals kept.
+* **Rounding with `.ftz`** (`float_to_int`, 1 of 2560). `cvt.rpi.ftz.s32.f32` of the smallest
+  subnormal gave 1 where PTX gives 0: AMD's `V_CEIL_F32` takes a subnormal as it is, whatever the
+  mode says. The source of such a conversion is now flushed on its bits (an exponent field of zero
+  is a zero or a subnormal, and what is left of either is its sign), and the conversion asks for
+  no mode.
+* **`min` and `max` with `.ftz`** (`nan_minmax`, 19 of 768). `min.NaN` and `min.ftz.NaN` of the same
+  operands became one `v_minimum_f32`, placed after the switch to flushing, so the plain one lost
+  its subnormal. LLVM does not keep a min or max on its side of a mode switch. The operands of a
+  `.ftz` min or max are now flushed on their bits, and it asks for no mode either.
+
+What it does to NVIDIA's code: of the 316 modules the three runtimes load (2,481 kernels), 234
+compile to the same GPU code byte for byte and 82 change; the code is 0.4% larger and writes the
+mode register less often (22,739 writes to 22,070; 252 to 28 in one int8 convolution module),
+because a `.ftz` conversion between plain operations no longer switches the mode twice. All 316
+still compile.
+
+Still open: a plain `min` or `max` that follows `.ftz` arithmetic in one block can be done after
+the switch, where it returns a zero for a subnormal. Closing that needs the instruction kept in
+order inside ZLUDA's LLVM.
+
+The compiler changes, so every model is compiled again once after the update (0010).
 
 ## 0011: a kept translation belongs to the shared-memory limit too
 

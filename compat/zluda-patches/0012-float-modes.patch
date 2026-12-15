@@ -1,0 +1,502 @@
+diff --git a/ptx/src/pass/instruction_mode_to_global_mode/f64_denormal.ptx b/ptx/src/pass/instruction_mode_to_global_mode/f64_denormal.ptx
+new file mode 100644
+index 0000000..df90edc
+--- /dev/null
++++ b/ptx/src/pass/instruction_mode_to_global_mode/f64_denormal.ptx
+@@ -0,0 +1,36 @@
++.version 6.5
++.target sm_30
++.address_size 64
++
++.visible .entry only_f64()
++{
++	.reg .f64 	    d<3>;
++	.reg .pred 	    p;
++
++    setp.lt.f64     p, d1, d0;
++    add.f64         d2, d1, d0;
++    min.f64         d2, d1, d0;
++    div.rn.f64      d2, d1, d0;
++	ret;
++}
++
++.visible .entry f64_after_flushed_f16()
++{
++	.reg .f64 	    d<3>;
++	.reg .b16 	    h<3>;
++	.reg .pred 	    p;
++
++    add.ftz.f16     h2, h1, h0;
++    setp.eq.f64     p, d1, d0;
++	ret;
++}
++
++.visible .entry integers_ask_nothing()
++{
++	.reg .b32 	    r<3>;
++	.reg .pred 	    p;
++
++    setp.lt.s32     p, r1, r0;
++    min.s32         r2, r1, r0;
++	ret;
++}
+diff --git a/ptx/src/pass/instruction_mode_to_global_mode/ftz_on_bits.ptx b/ptx/src/pass/instruction_mode_to_global_mode/ftz_on_bits.ptx
+new file mode 100644
+index 0000000..fb22403
+--- /dev/null
++++ b/ptx/src/pass/instruction_mode_to_global_mode/ftz_on_bits.ptx
+@@ -0,0 +1,36 @@
++.version 6.5
++.target sm_30
++.address_size 64
++
++.visible .entry flushed_on_bits()
++{
++	.reg .f32 	    f<3>;
++	.reg .b32 	    r;
++
++    min.f32             f2, f1, f0;
++    min.ftz.f32         f2, f1, f0;
++    max.ftz.NaN.f32     f2, f1, f0;
++    cvt.rpi.ftz.s32.f32 r, f0;
++    cvt.rzi.ftz.u32.f32 r, f0;
++    cvt.rmi.ftz.f32.f32 f2, f0;
++    max.NaN.f32         f2, f1, f0;
++	ret;
++}
++
++.visible .entry arithmetic_still_asks()
++{
++	.reg .f32 	    f<3>;
++
++    min.f32         f2, f1, f0;
++    min.ftz.f32     f2, f1, f0;
++    add.ftz.f32     f2, f1, f0;
++	ret;
++}
++
++.visible .entry a_pair_of_halves_still_asks()
++{
++	.reg .b32 	    h<3>;
++
++    min.ftz.f16x2   h2, h1, h0;
++	ret;
++}
+diff --git a/ptx/src/pass/instruction_mode_to_global_mode/mod.rs b/ptx/src/pass/instruction_mode_to_global_mode/mod.rs
+index 598a8e1..ea97bd2 100644
+--- a/ptx/src/pass/instruction_mode_to_global_mode/mod.rs
++++ b/ptx/src/pass/instruction_mode_to_global_mode/mod.rs
+@@ -103,6 +103,15 @@ impl Into<usize> for RoundingMode {
+     }
+ }
+ 
++/// The types whose `.ftz` the emitter can do on the bits of the value (see `flush_subnormal_bits`
++/// there). An instruction it does that for needs no denormal mode: once its operands have no
++/// subnormals it gives the same result in either. That matters for the instructions LLVM does not
++/// keep on their side of a mode switch (min, max) and for those AMD's hardware does not apply
++/// the mode to (rounding to an integer).
++pub(crate) fn flushed_on_bits(type_: ast::ScalarType) -> bool {
++    matches!(type_, ast::ScalarType::F32 | ast::ScalarType::F16)
++}
++
+ struct InstructionModes {
+     denormal_f32: Option<DenormalMode>,
+     denormal_f16f64: Option<DenormalMode>,
+@@ -205,14 +214,28 @@ impl InstructionModes {
+         result
+     }
+ 
++    // What an instruction needs of its type's denormal mode. Double precision (and bf16) has no
++    // `.ftz` in PTX: it always keeps denormals. That is a mode it needs, not the absence of one:
++    // with none asked for, a kernel whose float instructions are all f64 starts in this pass's
++    // default, flushing, and the smallest subnormal compares equal to zero.
++    fn denormal_of(type_: ast::ScalarType, flush_to_zero: Option<bool>) -> Option<DenormalMode> {
++        match flush_to_zero {
++            Some(ftz) => Some(DenormalMode::from_ftz(ftz)),
++            None if type_.kind() == ast::ScalarKind::Float && type_ != ast::ScalarType::F32 => {
++                Some(DenormalMode::Preserve)
++            }
++            None => None,
++        }
++    }
++
+     fn from_arith_float(arith: &ast::ArithFloat) -> InstructionModes {
+-        let denormal = arith.flush_to_zero.map(DenormalMode::from_ftz);
++        let denormal = Self::denormal_of(arith.type_, arith.flush_to_zero);
+         let rounding = Some(RoundingMode::from_ast(arith.rounding));
+         InstructionModes::new(arith.type_, denormal, rounding)
+     }
+ 
+     fn from_ftz(type_: ast::ScalarType, ftz: Option<bool>) -> Self {
+-        Self::new(type_, ftz.map(DenormalMode::from_ftz), None)
++        Self::new(type_, Self::denormal_of(type_, ftz), None)
+     }
+ 
+     fn from_ftz_f32(ftz: bool) -> Self {
+@@ -277,6 +300,21 @@ impl InstructionModes {
+                     RoundingMode::from_ast(rounding),
+                 )
+             }
++            // Rounding to an integer with `.ftz`: the source is flushed on the bits, and what is
++            // left has no subnormal for a mode to apply to
++            ast::CvtMode::FPRound {
++                integer_rounding: Some(_),
++                flush_to_zero: Some(true),
++                ..
++            }
++            | ast::CvtMode::SignedFromFP {
++                flush_to_zero: Some(true),
++                ..
++            }
++            | ast::CvtMode::UnsignedFromFP {
++                flush_to_zero: Some(true),
++                ..
++            } if flushed_on_bits(cvt.from) => Self::none(),
+             ast::CvtMode::FPRound { flush_to_zero, .. } => Self::from_typed_denormal(
+                 cvt.from,
+                 cvt.to,
+@@ -2283,7 +2321,8 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
+                 },
+             ..
+         }
+-        | ast::Instruction::Min {
++        => InstructionModes::from_ftz(*type_, *flush_to_zero),
++        ast::Instruction::Min {
+             data:
+                 ast::MinMaxDetails::Float(ast::MinMaxFloat {
+                     type_,
+@@ -2300,7 +2339,14 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
+                     ..
+                 }),
+             ..
+-        } => InstructionModes::from_ftz(*type_, *flush_to_zero),
++        } => {
++            if *flush_to_zero == Some(true) && flushed_on_bits(*type_) {
++                // its operands are flushed on the bits
++                InstructionModes::none()
++            } else {
++                InstructionModes::from_ftz(*type_, *flush_to_zero)
++            }
++        }
+         ast::Instruction::Div {
+             data:
+                 ast::DivDetails::Float(ast::DivFloatDetails {
+@@ -2317,7 +2363,7 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
+             };
+             InstructionModes::new(
+                 *type_,
+-                flush_to_zero.map(DenormalMode::from_ftz),
++                InstructionModes::denormal_of(*type_, *flush_to_zero),
+                 Some(rounding),
+             )
+         }
+diff --git a/ptx/src/pass/instruction_mode_to_global_mode/test.rs b/ptx/src/pass/instruction_mode_to_global_mode/test.rs
+index 245f311..3ceb07f 100644
+--- a/ptx/src/pass/instruction_mode_to_global_mode/test.rs
++++ b/ptx/src/pass/instruction_mode_to_global_mode/test.rs
+@@ -234,6 +234,96 @@ fn compile_methods(ptx: &str) -> Vec<Function<ast::Instruction<SpirvWord>, Spirv
+         .collect::<Vec<_>>()
+ }
+ 
++static F64_DENORMAL_PTX: &'static str = include_str!("f64_denormal.ptx");
++
++// Double precision has no `.ftz`: its instructions need denormals kept, and say so.
++#[test]
++fn f64_keeps_denormals() {
++    let methods = compile_methods(F64_DENORMAL_PTX);
++
++    // a kernel with nothing but f64: it starts with the f16/f64 mode keeping denormals
++    let only_f64 = &methods[0];
++    let kernel_attrs = only_f64.kernel_attributes.as_ref().unwrap();
++    assert_eq!(false, kernel_attrs.flush_to_zero_f16f64);
++    assert!(only_f64
++        .body
++        .as_ref()
++        .unwrap()
++        .iter()
++        .all(|s| !matches!(s, Statement::SetMode(..))));
++
++    // after a half instruction that flushes, the mode is changed before the f64 comparison
++    let after_f16 = &methods[1];
++    let kernel_attrs = after_f16.kernel_attributes.as_ref().unwrap();
++    assert_eq!(true, kernel_attrs.flush_to_zero_f16f64);
++    assert!(matches!(
++        &**after_f16.body.as_ref().unwrap(),
++        [
++            Statement::Label(..),
++            Statement::Variable(..),
++            Statement::Variable(..),
++            Statement::Variable(..),
++            Statement::Variable(..),
++            Statement::Variable(..),
++            Statement::Variable(..),
++            Statement::Variable(..),
++            Statement::Instruction(ast::Instruction::Add { .. }),
++            Statement::SetMode(ModeRegister::Denormal { f16f64: false, .. }),
++            Statement::Instruction(ast::Instruction::Setp { .. }),
++            Statement::Instruction(ast::Instruction::Ret { .. }),
++        ]
++    ));
++
++    // integer comparisons and minima still ask for nothing
++    let integers = &methods[2];
++    let kernel_attrs = integers.kernel_attributes.as_ref().unwrap();
++    assert_eq!(true, kernel_attrs.flush_to_zero_f16f64);
++    assert!(integers
++        .body
++        .as_ref()
++        .unwrap()
++        .iter()
++        .all(|s| !matches!(s, Statement::SetMode(..))));
++}
++
++static FTZ_ON_BITS_PTX: &'static str = include_str!("ftz_on_bits.ptx");
++
++// A `.ftz` min, max or rounding to an integer has its operands flushed on the bits by the
++// emitter, so it asks for no mode: a kernel of those and of plain ones never switches.
++#[test]
++fn ftz_on_bits_asks_for_no_mode() {
++    let methods = compile_methods(FTZ_ON_BITS_PTX);
++    let switches = |method: &Function<ast::Instruction<SpirvWord>, SpirvWord>| {
++        method
++            .body
++            .as_ref()
++            .unwrap()
++            .iter()
++            .filter(|s| matches!(s, Statement::SetMode(..)))
++            .count()
++    };
++
++    let flushed_on_bits = &methods[0];
++    let kernel_attrs = flushed_on_bits.kernel_attributes.as_ref().unwrap();
++    assert_eq!(false, kernel_attrs.flush_to_zero_f32);
++    assert_eq!(0, switches(flushed_on_bits));
++
++    // arithmetic with `.ftz` is done by the hardware in its mode, as before: one switch
++    let arithmetic = &methods[1];
++    let kernel_attrs = arithmetic.kernel_attributes.as_ref().unwrap();
++    assert_eq!(false, kernel_attrs.flush_to_zero_f32);
++    assert_eq!(1, switches(arithmetic));
++    assert!(arithmetic.body.as_ref().unwrap().iter().any(|s| matches!(
++        s,
++        Statement::SetMode(ModeRegister::Denormal { f32: true, .. })
++    )));
++
++    // a pair of halves is not flushed on the bits: it still asks for the mode
++    let halves = &methods[2];
++    let kernel_attrs = halves.kernel_attributes.as_ref().unwrap();
++    assert_eq!(true, kernel_attrs.flush_to_zero_f16f64);
++}
++
+ static CALL_WITH_MODE_PTX: &'static str = include_str!("call_with_mode.ptx");
+ 
+ #[test]
+diff --git a/ptx/src/pass/llvm/emit.rs b/ptx/src/pass/llvm/emit.rs
+index 079a801..3014c01 100644
+--- a/ptx/src/pass/llvm/emit.rs
++++ b/ptx/src/pass/llvm/emit.rs
+@@ -29,6 +29,7 @@ use std::{i8, ptr, u64};
+ 
+ use super::*;
+ use crate::pass::*;
++use crate::pass::instruction_mode_to_global_mode::flushed_on_bits;
+ use llvm_zluda::utils as llvm;
+ use llvm_zluda::utils::Context;
+ use llvm_zluda::{core::*, *};
+@@ -2093,22 +2094,40 @@ impl<'a> MethodEmitContext<'a> {
+             } => return self.flush_denormals(data.to, arguments.src, arguments.dst),
+             ptx_parser::CvtMode::FPRound {
+                 integer_rounding: Some(rounding),
++                flush_to_zero,
+                 ..
+-            } => return self.emit_cvt_float_to_int(data.from, data.to, rounding, arguments, None),
+-            ptx_parser::CvtMode::SignedFromFP { rounding, .. } => {
++            } => {
++                return self.emit_cvt_float_to_int(
++                    data.from,
++                    data.to,
++                    rounding,
++                    flush_to_zero == Some(true),
++                    arguments,
++                    None,
++                )
++            }
++            ptx_parser::CvtMode::SignedFromFP {
++                rounding,
++                flush_to_zero,
++            } => {
+                 return self.emit_cvt_float_to_int(
+                     data.from,
+                     data.to,
+                     rounding,
++                    flush_to_zero == Some(true),
+                     arguments,
+                     Some(true),
+                 )
+             }
+-            ptx_parser::CvtMode::UnsignedFromFP { rounding, .. } => {
++            ptx_parser::CvtMode::UnsignedFromFP {
++                rounding,
++                flush_to_zero,
++            } => {
+                 return self.emit_cvt_float_to_int(
+                     data.from,
+                     data.to,
+                     rounding,
++                    flush_to_zero == Some(true),
+                     arguments,
+                     Some(false),
+                 )
+@@ -2418,11 +2437,22 @@ impl<'a> MethodEmitContext<'a> {
+         from: ast::ScalarType,
+         to: ast::ScalarType,
+         rounding: ast::RoundingMode,
++        flush_to_zero: bool,
+         arguments: ptx_parser::CvtArgs<SpirvWord>,
+         signed_cast: Option<bool>,
+     ) -> Result<(), TranslateError> {
++        let llvm_src = self.resolver.value(arguments.src)?;
++        // `.ftz` flushes a subnormal source before it is rounded to an integer. The mode register
++        // is not enough for that: AMD's rounding instructions (V_CEIL, V_FLOOR) take their
++        // operand as it is, so the smallest positive subnormal rounded up gave 1 where PTX gives 0
++        // (an RX 9070 XT, cvt.rpi.ftz.s32.f32). It is flushed on the bits, and the mode pass asks
++        // for no mode for it.
++        let llvm_src = match (flush_to_zero, self.flush_subnormal_bits(from, llvm_src)) {
++            (true, Some(flushed)) => flushed,
++            _ => llvm_src,
++        };
+         let dst_int_rounded =
+-            self.emit_fp_int_rounding(from, rounding, &arguments, signed_cast.is_some())?;
++            self.emit_fp_int_rounding(from, rounding, llvm_src, signed_cast.is_some())?;
+         // In PTX all the int-from-float casts are saturating casts. On the other hand, in LLVM,
+         // out-of-range fptoui and fptosi have undefined behavior.
+         // We could handle this all with llvm.fptosi.sat and llvm.fptoui.sat intrinsics, but
+@@ -2449,7 +2479,6 @@ impl<'a> MethodEmitContext<'a> {
+                 return Ok(());
+             }
+         };
+-        let llvm_src = self.resolver.value(arguments.src)?;
+         let llvm_dst = if is_saturating_cast {
+             let src = dst_int_rounded.unwrap_or(llvm_src);
+             let poisoned_dst = if signed_cast {
+@@ -2522,7 +2551,7 @@ impl<'a> MethodEmitContext<'a> {
+         &mut self,
+         from: ptx_parser::ScalarType,
+         rounding: ptx_parser::RoundingMode,
+-        arguments: &ptx_parser::CvtArgs<SpirvWord>,
++        src: LLVMValueRef,
+         will_saturate_with_cvt: bool,
+     ) -> Result<Option<LLVMValueRef>, TranslateError> {
+         let name = match rounding {
+@@ -2549,10 +2578,7 @@ impl<'a> MethodEmitContext<'a> {
+             unsafe { CStr::from_bytes_with_nul_unchecked(intrinsic.as_bytes()) },
+             None,
+             vec![&from.into()],
+-            vec![(
+-                self.resolver.value(arguments.src)?,
+-                get_scalar_type(self.context, from),
+-            )],
++            vec![(src, get_scalar_type(self.context, from))],
+             metadata,
+         )?;
+         Ok(Some(rounded_float))
+@@ -2967,6 +2993,7 @@ impl<'a> MethodEmitContext<'a> {
+ 
+         let a = self.resolver.value(arguments.src1)?;
+         let b = self.resolver.value(arguments.src2)?;
++        let (a, b) = self.min_max_operands(data, a, b);
+ 
+         let min = self.emit_intrinsic(
+             unsafe { CStr::from_bytes_with_nul_unchecked(intrinsic.as_bytes()) },
+@@ -2998,6 +3025,7 @@ impl<'a> MethodEmitContext<'a> {
+ 
+         let a = self.resolver.value(arguments.src1)?;
+         let b = self.resolver.value(arguments.src2)?;
++        let (a, b) = self.min_max_operands(data, a, b);
+ 
+         let max = self.emit_intrinsic(
+             unsafe { CStr::from_bytes_with_nul_unchecked(intrinsic.as_bytes()) },
+@@ -3323,6 +3351,83 @@ impl<'a> MethodEmitContext<'a> {
+         Ok(())
+     }
+ 
++    // A value with its subnormals flushed to a zero of the same sign, done on the bits: an exponent
++    // field of zero is a zero or a subnormal, and what is left of either is its sign. No mode
++    // changes that and no pass can move it past a mode switch. `None` for a type that
++    // `flushed_on_bits` does not name.
++    fn flush_subnormal_bits(
++        &mut self,
++        type_: ptx_parser::ScalarType,
++        value: LLVMValueRef,
++    ) -> Option<LLVMValueRef> {
++        if !flushed_on_bits(type_) {
++            return None;
++        }
++        let (bits, exponent, sign) = match type_ {
++            ast::ScalarType::F32 => (ast::ScalarType::B32, 0x7F80_0000u64, 0x8000_0000u64),
++            ast::ScalarType::F16 => (ast::ScalarType::B16, 0x7C00, 0x8000),
++            _ => return None,
++        };
++        let bits_type = get_scalar_type(self.context, bits);
++        Some(unsafe {
++            let bits = LLVMBuildBitCast(self.builder, value, bits_type, LLVM_UNNAMED.as_ptr());
++            let exponent = LLVMBuildAnd(
++                self.builder,
++                bits,
++                LLVMConstInt(bits_type, exponent, 0),
++                LLVM_UNNAMED.as_ptr(),
++            );
++            let is_small = LLVMBuildICmp(
++                self.builder,
++                LLVMIntPredicate::LLVMIntEQ,
++                exponent,
++                LLVMConstInt(bits_type, 0, 0),
++                LLVM_UNNAMED.as_ptr(),
++            );
++            let sign = LLVMBuildAnd(
++                self.builder,
++                bits,
++                LLVMConstInt(bits_type, sign, 0),
++                LLVM_UNNAMED.as_ptr(),
++            );
++            let flushed =
++                LLVMBuildSelect(self.builder, is_small, sign, bits, LLVM_UNNAMED.as_ptr());
++            LLVMBuildBitCast(
++                self.builder,
++                flushed,
++                get_scalar_type(self.context, type_),
++                LLVM_UNNAMED.as_ptr(),
++            )
++        })
++    }
++
++    // The two operands of a float `min` or `max`. With `.ftz` they are flushed on the bits where
++    // that can be done: the instruction then gives the same result in either denormal mode, and
++    // the mode pass asks for none. A min or max is not an operation LLVM keeps on its side of a
++    // mode switch (two of the same operands, one `.ftz` and one not, were one instruction after
++    // the switch on an RX 9070 XT, and the one that was not `.ftz` lost its subnormal).
++    fn min_max_operands(
++        &mut self,
++        data: ptx_parser::MinMaxDetails,
++        a: LLVMValueRef,
++        b: LLVMValueRef,
++    ) -> (LLVMValueRef, LLVMValueRef) {
++        if let ptx_parser::MinMaxDetails::Float(ptx_parser::MinMaxFloat {
++            flush_to_zero: Some(true),
++            type_,
++            ..
++        }) = data
++        {
++            if let (Some(a), Some(b)) = (
++                self.flush_subnormal_bits(type_, a),
++                self.flush_subnormal_bits(type_, b),
++            ) {
++                return (a, b);
++            }
++        }
++        (a, b)
++    }
++
+     fn flush_denormals(
+         &mut self,
+         type_: ptx_parser::ScalarType,
