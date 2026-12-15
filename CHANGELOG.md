@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.1.25 (experimental)
+
+1.1.24 on the RX 9070 XT: the test ran, the export was written with the camera on, and the
+computer stayed up. Every model check passed with the same numbers, and the GPU's six pictures
+are the same bytes as before the compiler change of 1.1.22. What the run and the evening's log
+show is in `docs/nvidia-runtime-parity.md` ("Hardware run of 1.1.24"); what this release changes
+because of it:
+
+* **Video noise removal looked worse than none.** Live, when NVIDIA's Denoising does not keep
+  up, it is given a smaller picture and the result is resized. It had gone down to 640×360 of a
+  1920×1080 camera: it measured itself against thirty frames a second where the camera sent 25,
+  counted the application's own resizing in NVIDIA's time (38 ms "for Denoising" at 540 lines
+  were NVIDIA's 22), and had 360 lines to go to. It now measures NVIDIA's call against what the
+  camera delivers, and how small the picture may get is a choice on the effect's card, **Detail**:
+  *Full* (the frame's own size always, however slow), *Balanced* (never under 720 lines; the
+  default) and *Fast* (down to 540). Never 360. On an RX 9070 XT, Balanced at 1080p is about
+  40 ms a frame for Denoising where Fast is 22 and Full 89.
+* **The hardware test said FAILED when everything had passed.** The performance stage's audio
+  timing asked for a block right after its own model had loaded and was told, as the microphone
+  would be, to come back. It waits for those first blocks now; a block that comes late among the
+  five hundred it times is counted and fails the line.
+* **The test has the GPU to itself, this time.** 1.1.23 ended NVIDIA's workers for the test; in
+  NVIDIA preferred mode the camera's effects went on, on OpenBroadcast's own models, on the same
+  GPU (13% of it in this run). Every effect is paused while the test runs: the camera and the
+  microphone pass through, each card says why, and all of it comes back afterwards. A call that
+  was under way when a worker was ended on purpose says so, where it said "stopped with exit
+  code 1".
+* The report no longer names the stage's own worker as another program on the GPU.
+* **Super resolution says what it does**: "SuperRes x2: 1920x1080 to 3840x2160". (At that size
+  it is 58 to 77 ms a frame on this GPU, and the preview, at most 1600 pixels wide, cannot show
+  the difference.)
+
+Nothing in NVIDIA's path changes, and no model is compiled again.
+
 ## 1.1.24 (experimental)
 
 The export took the computer down a second time, from the same run.

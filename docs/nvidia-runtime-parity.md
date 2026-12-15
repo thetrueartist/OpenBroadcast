@@ -413,6 +413,61 @@ and the three runs point to, and it is not proof: nobody has seen this computer'
 moment. 1.1.24 keeps one picture, the latest, and logs the application's and the computer's
 memory once a minute, so the next export says.
 
+## Hardware run of 1.1.24 [H]
+
+RX 9070 XT, driver 32.0.32015.7029, 15 December 2026, nothing recorded, and the first export since
+1.1.21 that arrived whole: the test ran, the export was written with the camera on, and the
+computer stayed up.
+
+* **What Windows recorded about the computer going down.** Three restarts that no shutdown came
+  before, at 12:52, 15:27 and 15:53 that day, none with a stop error (no blue screen, no dump): a
+  computer that stopped responding and was switched off. The two in the afternoon are the two
+  exports of 1.1.22; the application's log has the camera delivering 25 frames a second up to
+  fifteen seconds before each. In this session the application held 2.0 to 2.2 GB for three
+  quarters of an hour with 16 GB of 32 free, through the test and the export. That fits the
+  preview queue 1.1.24 removed and does not prove it.
+* **The translator's stage passes**: 100 of 103, the three others the corpus errors the stage
+  names (`atomic_return` among them this time), nine of nine forced variants.
+* **Every model check passed with the same numbers again, and the six pictures are the same bytes
+  as 1.1.21's**, which were made by the compiler before patch 0012: on the GPU, as on a CPU, the
+  82 modules whose code changed compute what they computed.
+* **The performance stage said FAILED for one line of its own making**: the audio timing asked
+  for a block in the moments after its own model had loaded, when a block not answered in 20 ms
+  is told to come back, as the microphone's is ("NVIDIA's runtime is loading a model"). Every
+  video and AR case passed. 1.1.25 waits for those first blocks.
+
+| what is switched on | 1280×720 | 1920×1080 | in the worker, ms a frame at 1080p |
+|---|---|---|---|
+| background blur | 70 fps | 70 fps | GreenScreen 10.5, BackgroundBlur 0.3 |
+| background removal | 70 fps | 67 fps | GreenScreen 10.4 |
+| eye contact | 137 fps | 105 fps | GazeRedirection 5.9 |
+| blur and eye contact, a worker process each | 49 fps | 42 fps | GreenScreen 10.7, GazeRedirection 6.0 |
+| noise removal, given 960×540 | 37 fps | 40 fps | Denoising 21.3 (89 at the frame's own size) |
+| noise removal and blur | 31 fps, Denoising given 640×360 | 21 fps, given 960×540 | |
+| super resolution to twice the size | 25 fps | 12 fps | SuperRes 77 (35 at 720p) |
+
+**Still not the GPU alone.** The application's NVIDIA workers were ended for the test, as 1.1.23
+arranged, and in NVIDIA preferred mode its camera effects went on, on OpenBroadcast's own models:
+the log has background replacement and auto frame at 25 frames a second "paused while the
+hardware test runs", and the GPU's 3D engine at 13% on average through the stage (2.7% in
+1.1.21's run). GreenScreen took 10.5 to 11.1 ms where it took 9.9 then. The process the report
+named as another program at 26% of the compute engine was the stage's own worker, which typeperf
+had started late enough to list. 1.1.25 pauses every effect for the test and knows its own
+workers.
+
+**In use** (the log of the same evening, a 1920×1080 camera delivering 25 frames a second):
+
+* *Video noise removal looked worse than no noise removal.* The effect had stepped down twice, to
+  **640×360**, and resized that to 1920×1080: "Denoising takes 94 ms a frame at 1080 lines; giving
+  it 540", then "takes 38 ms a frame at 540 lines; giving it 360". It measured itself against
+  thirty frames a second (the camera sent 25), and the 38 ms were NVIDIA's 22 and the
+  application's own two resizes. 1.1.25: against what the camera delivers, NVIDIA's call alone,
+  never under 720 lines unless the user asks for speed, never 360.
+* *Super resolution did what it was set to and nothing anyone could see.* NVIDIA's SuperRes ran
+  ×2, 1920×1080 to 3840×2160, at 58 ms a frame in the worker; the virtual camera became 4K and the
+  camera's 25 frames a second became 9. The preview is at most 1600 pixels wide and showed the 4K
+  picture smaller than the camera's own. The effect's line now gives both sizes.
+
 ## The original Broadcast application
 
 The application itself cannot be used on an AMD GPU, and this project does not try to make it:
