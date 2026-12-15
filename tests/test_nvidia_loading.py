@@ -603,3 +603,60 @@ def test_an_audio_block_behind_a_load_goes_through_a_stand_in_and_the_model_is_k
     assert np.allclose(chain.process(x), 0.5)              # answered again: NVIDIA's again
     chain._standins[id(nv)][1] -= 3.0                      # two seconds later
     assert chain.backend_info()["noise_removal"]["engine"] == engines.NVIDIA
+
+
+def test_an_evening_with_the_camera_on(tmp_path):
+    """The whole of what went wrong in 1.1.20, with a worker that behaves as NVIDIA's runtimes do
+    on a GPU (a call waits while another connection loads a model): effects are switched on while
+    others run, a model takes seconds to load, and the worker dies once. Throughout, no frame
+    waits long, the worker is never ended by the application, and every effect ends on NVIDIA's
+    engine without anything being restarted by hand."""
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    spec = lambda: LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),
+                                                  "OPENBROADCAST_WORKER_FAKE_LOAD": "1.0",
+                                                  "OPENBROADCAST_WORKER_FAKE_BUSY": "1"}, str(ROOT))
+    runner = EffectRunner(realtime=True)
+    runner.hub.nvidia_requested = runner.hub.strict = True       # NVIDIA only: nothing else may run
+
+    def rebuilt():                                               # as the engine does on a change of the service
+        for setter, get in ((runner.hub.set_maxine, svc.video), (runner.hub.set_maxine_ar, svc.ar)):
+            try:
+                setter(get())
+            except WorkerError:
+                setter(None)
+    svc = NvidiaService(spec, lambda: {"vfx": "unused", "ar": "unused"}, on_change=rebuilt,
+                        log_path=tmp_path / "worker.log")
+    f = _frame()
+    slowest = [0.0]
+
+    def frames(seconds: float, until=None) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            t = time.perf_counter()
+            runner.process(f.copy())
+            slowest[0] = max(slowest[0], time.perf_counter() - t)
+            if until is not None and until():
+                return
+            time.sleep(0.005)
+        assert until is None, f"not reached within {seconds:g} s: {runner.engine_info()}"
+
+    def on_nvidia(*ids) -> bool:
+        info = runner.engine_info()
+        return all(info.get(i, {}).get("engine") == engines.NVIDIA for i in ids)
+    try:
+        svc.ensure_started()
+        runner.update({"auto_frame": {"zoom": 0.5}})
+        frames(30, lambda: on_nvidia("auto_frame"))              # the worker starts, face detection loads
+        first = svc.client
+        runner.update({"auto_frame": {"zoom": 0.5}, "video_noise_removal": {"strength": 0.8}})
+        frames(30, lambda: on_nvidia("auto_frame", "video_noise_removal"))    # a second model, while the first runs
+        runner.update({"auto_frame": {"zoom": 0.5}, "video_noise_removal": {"strength": 0.8},
+                       "background_blur": {"strength": 0.7}})
+        frames(30, lambda: on_nvidia("auto_frame", "video_noise_removal", "background_blur"))
+        assert svc.client is first and first.alive() and not first._stopped_why    # nobody ended the worker
+        first.proc.kill()                                        # and then it dies under the camera
+        frames(60, lambda: svc.client is not first and on_nvidia("auto_frame", "video_noise_removal", "background_blur"))
+        assert svc.client.alive()
+        assert slowest[0] < 0.5, f"a frame took {slowest[0]:.2f} s"      # the camera never stood still
+    finally:
+        svc.stop()
