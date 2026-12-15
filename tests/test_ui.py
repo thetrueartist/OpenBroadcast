@@ -71,6 +71,10 @@ def test_video_noise_removal_is_a_choice_of_two_not_a_slider(app):
     assert chosen() == ["0.0"]
     card.editors["strength"](0.6)                      # a value saved by an earlier version: the nearer
     assert chosen() == ["1.0"]
+    card.editors["strength"](0.5)                      # halfway is the strong model, as NVIDIA's runtime takes it
+    assert chosen() == ["1.0"]
+    card.editors["strength"](0.49)
+    assert chosen() == ["0.0"]
     blur_spec = catalog.BY_ID["background_blur"]
     blur = EffectCard(blur_spec, {"enabled": True, **blur_spec.defaults()}, colors)
     assert blur.findChildren(SliderRow)                # a strength NVIDIA takes any value of stays a slider

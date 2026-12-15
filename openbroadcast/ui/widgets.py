@@ -391,7 +391,8 @@ class EffectCard(QFrame):
             hl = QHBoxLayout(wrap)
             hl.setContentsMargins(0, 0, 0, 0)
             hl.addWidget(label(p.label or p.name, "Muted"))
-            nearest = lambda val: min(p.levels, key=lambda lv: abs(float(lv[0]) - float(val)))[0]   # noqa: E731
+            # the nearest level; halfway goes to the higher one, as NVIDIA's model takes it (0.5 is strong)
+            nearest = lambda val: min(p.levels, key=lambda lv: (abs(float(lv[0]) - float(val)), -float(lv[0])))[0]   # noqa: E731
             seg = Segmented([(str(value), tr(name)) for value, name in p.levels], str(nearest(v)))
             seg.changed.connect(lambda k, n=p.name: self.emit_param(n, float(k)))
             self.editors[p.name] = lambda val, s=seg: s.set_current(str(nearest(val)))
