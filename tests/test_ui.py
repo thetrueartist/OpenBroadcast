@@ -188,6 +188,61 @@ def test_validation_dialog_builds(app, engine, tmp_path, monkeypatch):
     d.reject()
 
 
+def test_the_hardware_test_pauses_nvidias_effects_and_exports_in_the_background(app, engine, tmp_path, monkeypatch):
+    """The test measures the GPU alone: the application's NVIDIA workers are ended for it and
+    started again when it ends, however it ends. The export does not run in the interface's thread."""
+    import threading
+    import time
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path))
+    from openbroadcast.ui import theme, validation_dialog
+    from openbroadcast.ui.validation_dialog import ValidationDialog
+    order = []
+    monkeypatch.setattr(engine, "pause_nvidia", lambda why: order.append(("pause", why)), raising=False)
+    monkeypatch.setattr(engine, "resume_nvidia", lambda: order.append(("resume",)), raising=False)
+
+    class Run:
+        state: dict = {}
+
+        def __init__(self, root, settings, log=None, **k):
+            self.root = root
+
+        def run(self, cancelled=None):
+            order.append(("test",))
+            raise RuntimeError("the test itself went wrong")
+    monkeypatch.setattr(validation_dialog.runner, "Run", Run)
+    d = ValidationDialog(engine, theme.palette("dark"))
+    done = []
+    d.finished_run.connect(lambda: done.append(1))
+    d._run(fresh=False)
+    _wait(app, lambda: done)
+    assert order == [("pause", "paused while the hardware test runs"), ("test",), ("resume",)]
+    assert "the test itself went wrong" in d.out.toPlainText()
+
+    d.root.mkdir(parents=True, exist_ok=True)
+    (d.root / "report.md").write_text("# report")
+    opened, threads = [], []
+    release = threading.Event()
+
+    def export(root, progress=None):
+        threads.append(threading.current_thread().name)
+        progress("the report and the application's logs")
+        release.wait(10)
+        return root / "hardware-test-export.zip"
+    monkeypatch.setattr(validation_dialog.runner, "export", export)
+    monkeypatch.setattr(validation_dialog.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()))
+    d.share.setEnabled(True)
+    t0 = time.monotonic()
+    d._export()
+    assert time.monotonic() - t0 < 1.0 and not d.share.isEnabled()         # the window is not held up
+    d._export()                                                            # a second click starts nothing
+    _wait(app, lambda: "Exporting: the report" in d.out.toPlainText())
+    release.set()
+    _wait(app, lambda: opened)
+    assert threads == ["hardware-test-export"] and d.share.isEnabled()
+    assert "Exported (home folder, user and computer names removed)" in d.out.toPlainText()
+    d.reject()
+
+
 def _wait(app, cond, timeout=20.0):
     import time
     end = time.monotonic() + timeout

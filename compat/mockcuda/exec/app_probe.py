@@ -85,6 +85,18 @@ def case_hwtest(out: Path, a) -> dict:
             run.client.stop()
     (out / "hwtest" / "results.json").write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
     bad = {k: v.get("summary") for k, v in res.items() if v.get("status") != "pass"}
+    # and the export, as the application writes it (in a Windows Python: its paths, its tools)
+    try:
+        import zipfile
+        runner.write_report(out / "hwtest", {"app": "offline", "started": "", "stages": res})
+        said = []
+        with zipfile.ZipFile(runner.export(out / "hwtest", progress=said.append)) as zf:
+            names = zf.namelist()
+        step = {"ok": names[:1] == ["report.md"], "files": len(names), "first": names[:4], "said": said}
+    except Exception as e:  # noqa: BLE001
+        step = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        bad["export"] = step["error"]
+    print(json.dumps({"case": "hwtest", "step": "export", **step}), flush=True)
     return {"ok": not bad, "summaries": {k: v.get("summary") for k, v in res.items()},
             "inference": {k: {x: v.get(x) for x in ("status", "why", "timing", "first_call_ms", "boxes", "mean")
                               if v.get(x) is not None}

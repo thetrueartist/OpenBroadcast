@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -17,6 +18,7 @@ LATEST = "latest"
 class ValidationDialog(QDialog):
     line = Signal(str)
     finished_run = Signal()
+    exported = Signal(str)
 
     def __init__(self, engine, colors, parent=None):
         super().__init__(parent)
@@ -26,6 +28,7 @@ class ValidationDialog(QDialog):
         self.root = runner.runs_dir() / LATEST
         self._cancel = False
         self._thread = None
+        self._exporting = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 16)
         lay.addWidget(label("Hardware test", "H1"))
@@ -33,7 +36,8 @@ class ValidationDialog(QDialog):
                                "them, the translator's test kernels, each installed NVIDIA model, and the app's own "
                                "audio and video pipelines in NVIDIA only mode. It measures latency, GPU load and "
                                "memory, and writes a report. Close other GPU-heavy programs first. An interrupted "
-                               "run continues where it stopped."), "Muted", wrap=True))
+                               "run continues where it stopped. NVIDIA's effects are paused while it runs, so "
+                               "that it measures this GPU with nothing else on it."), "Muted", wrap=True))
         self.trace = QCheckBox(tr("Record every CUDA call NVIDIA's runtimes make (ZLUDA trace): slower, for "
                                   "finding out why something fails. The export includes a summary of it, "
                                   "without NVIDIA's code."))
@@ -51,6 +55,10 @@ class ValidationDialog(QDialog):
         self.report = QPushButton(tr("Open report"))
         self.report.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root / "report.md"))))
         self.share = QPushButton(tr("Export for sharing"))
+        self.share.setToolTip(tr("A zip of the report, the logs and the test's own pictures, and of what Windows "
+                                 "recorded in the last week about the computer stopping, the display driver being "
+                                 "reset and this application crashing. Your home folder, user name and computer "
+                                 "name are removed."))
         self.share.clicked.connect(self._export)
         for b in (self.start, self.again, self.report, self.share):
             row.addWidget(b)
@@ -58,6 +66,7 @@ class ValidationDialog(QDialog):
         lay.addLayout(row)
         self.line.connect(self.out.appendPlainText)
         self.finished_run.connect(self._done)
+        self.exported.connect(self._exported)
         self._refresh()
 
     def _refresh(self) -> None:
@@ -88,12 +97,25 @@ class ValidationDialog(QDialog):
         if self.trace.isChecked():
             settings["zluda_trace"] = str(runner.trace_dir())
 
+        # The application's own NVIDIA workers are ended for the test and started again after it:
+        # their effects took 40% of the GPU during 1.1.22's test, and their models a third of its
+        # memory. The test's workers are its own, so a crash in one leaves the application running.
+        pause = getattr(self.engine, "pause_nvidia", None)
+        if pause is not None:
+            pause(tr("paused while the hardware test runs"))
+
         def work():
-            # the app's own worker stays up; the test starts its own, so a crash here leaves the app running
             try:
                 runner.Run(self.root, settings, log=self.line.emit).run(cancelled=lambda: self._cancel)
             except Exception as e:  # noqa: BLE001
                 self.line.emit(f"error: {type(e).__name__}: {e}")
+            finally:
+                resume = getattr(self.engine, "resume_nvidia", None)
+                if resume is not None:
+                    try:
+                        resume()
+                    except Exception as e:  # noqa: BLE001
+                        self.line.emit(f"error: {type(e).__name__}: {e}")
             self.finished_run.emit()
         self._thread = threading.Thread(target=work, name="hardware-test", daemon=True)
         self._thread.start()
@@ -107,9 +129,29 @@ class ValidationDialog(QDialog):
         self.share.setEnabled(have)
 
     def _export(self) -> None:
-        z = runner.export(self.root)
-        self.out.appendPlainText(tr("Exported (home folder, user and computer names removed): {path}", path=str(z)))
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(z.parent)))
+        """Not in the interface's thread: the logs are tens of megabytes, and the window stood still
+        while they were read."""
+        if self._exporting:
+            return
+        self._exporting = True
+        self.share.setEnabled(False)
+
+        def work():
+            path = ""
+            try:
+                path = str(runner.export(self.root, progress=lambda what: self.line.emit(
+                    tr("Exporting: {what}", what=what))))
+            except Exception as e:  # noqa: BLE001
+                self.line.emit(f"error: {type(e).__name__}: {e}")
+            self.exported.emit(path)
+        threading.Thread(target=work, name="hardware-test-export", daemon=True).start()
+
+    def _exported(self, path: str) -> None:
+        self._exporting = False
+        self.share.setEnabled((self.root / "report.md").is_file())
+        if path:
+            self.out.appendPlainText(tr("Exported (home folder, user and computer names removed): {path}", path=path))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
 
     def reject(self) -> None:
         self._cancel = True                 # stops after the current stage; the run resumes next time

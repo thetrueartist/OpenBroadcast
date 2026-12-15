@@ -3,7 +3,9 @@ interpreter mode. These check the runner's bookkeeping (stages, resume, reportin
 result they produce is labelled not hardware evidence, and the tests check that it is."""
 from __future__ import annotations
 
+import csv
 import json
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -216,6 +218,225 @@ def test_the_export_has_the_tests_own_pictures_and_no_others(tmp_path, setup):
         names = zf.namelist()
         assert zf.read("video/denoise.png") == b"\x89PNG picture"
     assert [n for n in names if not n.endswith((".md", ".json", ".jsonl", ".txt", ".log", ".csv"))] == ["video/denoise.png"]
+
+
+# -- 1.1.22 on an RX 9070 XT: the computer went down while the export was being written -------------
+
+def _run_dir_with_logs(tmp_path, monkeypatch):
+    """A finished run's folder and the application's logs, as export() finds them."""
+    monkeypatch.setenv("OPENBROADCAST_HOME", str(tmp_path / "home"))
+    run_dir = tmp_path / "run"
+    (run_dir / "gpu").mkdir(parents=True)
+    (run_dir / "video").mkdir()
+    for name, text in (("report.md", "# report\n"), ("results.json", "{}"), ("state.json", "{}"),
+                       ("worker.log", "worker 1 listening\n"), ("gpu/performance.csv", "a,b\n1,2\n")):
+        (run_dir / name).write_text(text)
+    (run_dir / "video" / "matte.png").write_bytes(b"\x89PNG picture")
+    logs = runner.logs_dir()
+    (logs / "openbroadcast.log").write_text("12:00:00 engine: started\n")
+    (logs / "nvidia-worker-vfx.log").write_text("worker 2 listening\n")
+    (logs / "translator.jsonl").write_text('{"status": "reused"}\n')
+    return run_dir
+
+
+def test_the_export_writes_the_report_and_the_applications_logs_first_and_each_to_the_disk(tmp_path, setup, monkeypatch):
+    """The export of 1.1.22's run ended with the computer going down: a zip with no directory,
+    holding the test's files up to its worker log and none of the application's own logs, which
+    were to be written after them and are where the reason would have been. The report and the
+    application's logs go in first, and each file is on the disk before the next is read."""
+    run_dir = _run_dir_with_logs(tmp_path, monkeypatch)
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(runner.os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+    said = []
+    z = runner.export(run_dir, progress=said.append)
+    with zipfile.ZipFile(z) as zf:
+        names = zf.namelist()
+    assert names[:3] == ["report.md", "results.json", "state.json"]
+    assert names[3:6] == ["app-logs/openbroadcast.log", "app-logs/nvidia-worker-vfx.log", "app-logs/translator.jsonl"]
+    assert names[6:] == ["gpu/performance.csv", "worker.log", "video/matte.png"]
+    assert len(synced) == len(names)                       # one for every file
+    assert said[0] == "the report and the application's logs"
+
+
+def test_a_very_long_log_is_exported_by_its_end(tmp_path, setup, monkeypatch):
+    """The translator's log had grown to 33 MB: read whole, with every name removed from it, in
+    the interface's thread. The export has the latest lines of a log that long, and says so."""
+    run_dir = _run_dir_with_logs(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "EXPORT_TAIL", 4000)
+    lines = [f"line {i:05d} of the translator's log" for i in range(1000)]
+    (runner.logs_dir() / "translator.jsonl").write_text("\n".join(lines) + "\n")
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        got = zf.read("app-logs/translator.jsonl").decode().splitlines()
+        whole = zf.read("worker.log").decode()
+    assert got[0].startswith("[the first 0 MB of this file's 0 MB are left out]")
+    assert got[-1] == lines[-1] and got[1] in lines and lines[0] not in got      # whole lines, the last ones
+    assert 100 < len(got) < 140
+    assert whole == "worker 1 listening\n"                # a short one is all there
+
+
+def test_a_source_that_cannot_be_read_does_not_lose_the_rest(tmp_path, setup, monkeypatch):
+    run_dir = _run_dir_with_logs(tmp_path, monkeypatch)
+    real = runner._export_text
+
+    def refuse(f, pats):
+        if f.name == "openbroadcast.log":
+            raise PermissionError("in use by another process")
+        return real(f, pats)
+    monkeypatch.setattr(runner, "_export_text", refuse)
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        names = zf.namelist()
+        notes = zf.read("export-notes.txt").decode()
+    assert "app-logs/openbroadcast.log" not in names and "app-logs/translator.jsonl" in names
+    assert "worker.log" in names and "video/matte.png" in names
+    assert "app-logs/openbroadcast.log: PermissionError: in use by another process" in notes
+
+
+SYSTEM_LOG = """Event[0]:
+  Log Name: System
+  Source: Microsoft-Windows-Kernel-Power
+  Date: 2026-12-15T15:21:40.000
+  Event ID: 41
+  Level: Critical
+  Computer: STUDIO-PC
+  Description:
+The system has rebooted without cleanly shutting down first.
+
+Event[1]:
+  Log Name: System
+  Source: Display
+  Date: 2026-12-15T15:20:11.000
+  Event ID: 4101
+  Computer: STUDIO-PC
+  Description:
+Display driver amdkmdag stopped responding and has successfully recovered.
+"""
+APPLICATION_LOG = """Event[0]:
+  Log Name: Application
+  Source: Application Error
+  Event ID: 1000
+  Description:
+Faulting application name: chrome.exe, version: 1.2.3
+
+Event[1]:
+  Log Name: Application
+  Source: Application Error
+  Event ID: 1000
+  Description:
+Faulting application name: OpenBroadcastCLI.exe, faulting module name: amdhip64_7.dll
+
+Event[2]:
+  Log Name: Application
+  Source: Windows Error Reporting
+  Event ID: 1001
+  Description:
+Fault bucket LKD_0x141_Tdr:6_IMAGE_amdkmdag.sys, type 0. Event Name: LiveKernelEvent
+"""
+
+
+def test_the_export_has_what_windows_recorded_about_the_computer_going_down(tmp_path, setup, monkeypatch):
+    """When a test ends with the computer down, the reason is in Windows' own logs: a stop error, a
+    restart no shutdown came before, the display driver reset, a crash of one of this
+    application's processes. Those of the last week are in the export, and no other program's."""
+    run_dir = _run_dir_with_logs(tmp_path, monkeypatch)
+    monkeypatch.setenv("COMPUTERNAME", "STUDIO-PC")
+    asked = []
+
+    def wevtutil(log, query, count=40):
+        asked.append((log, query))
+        return SYSTEM_LOG if log == "System" else APPLICATION_LOG
+    monkeypatch.setattr(runner, "_wevtutil", wevtutil)
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        names = zf.namelist()
+        ev = zf.read("system-events.txt").decode()
+    assert names.index("system-events.txt") == names.index("app-logs/translator.jsonl") + 1
+    assert [a[0] for a in asked] == ["System", "Application"]
+    assert "EventID=41" in asked[0][1] and "EventID=4101" in asked[0][1] and "604800000" in asked[0][1]
+    assert "rebooted without cleanly shutting down" in ev and "amdkmdag stopped responding" in ev
+    assert "OpenBroadcastCLI.exe" in ev and "LiveKernelEvent" in ev
+    assert "chrome.exe" not in ev                          # another program's crash is not ours to share
+    assert "STUDIO-PC" not in ev and "<redacted>" in ev    # nor the computer's name
+    # nothing recorded, or not Windows: no empty file
+    monkeypatch.setattr(runner, "_wevtutil", lambda log, query, count=40: "")
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        assert "system-events.txt" not in zf.namelist()
+    assert runner._wevtutil.__name__ == "<lambda>" and runner.system_events() == ""
+
+
+def test_an_export_that_was_cut_short_can_still_be_read(tmp_path, setup, monkeypatch):
+    """A zip's list of contents is written last, so an export the computer went down under opens
+    in no program. Every file that was written completely is still in it, behind its own header:
+    scripts/recover_export.py reads them out. As 1.1.22's export was read."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import recover_export
+    finally:
+        sys.path.pop(0)
+    run_dir = _run_dir_with_logs(tmp_path, monkeypatch)
+    (runner.logs_dir() / "openbroadcast.log").write_text("the application's log\n" * 500)
+    whole = runner.export(run_dir).read_bytes()
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        names = zf.namelist()
+        offsets = {i.filename: i.header_offset for i in zf.infolist()}
+    cut = tmp_path / "cut.zip"
+    cut.write_bytes(whole[:offsets["worker.log"] + 40])     # down while the seventh file was being written
+    with pytest.raises(zipfile.BadZipFile):
+        zipfile.ZipFile(cut)
+    found = recover_export.recover(cut, tmp_path / "out")
+    got = {name: state for name, _size, state in found}
+    before = names[:names.index("worker.log")]
+    assert [n for n, st in got.items() if st == "ok"] == before
+    assert before[:4] == ["report.md", "results.json", "state.json", "app-logs/openbroadcast.log"]
+    assert (tmp_path / "out" / "app-logs" / "openbroadcast.log").read_text() == "the application's log\n" * 500
+    assert got.get("worker.log", "cut off") != "ok"
+    # a member that names a path outside the folder is not written there
+    evil = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil, "w") as zf:
+        zf.writestr("../outside.txt", "x")
+        zf.writestr("inside.txt", "y")
+    found = dict((n, st) for n, _s, st in recover_export.recover(evil, tmp_path / "safe"))
+    assert found["../outside.txt"].startswith("not written") and found["inside.txt"] == "ok"
+    assert not (tmp_path / "outside.txt").exists() and (tmp_path / "safe" / "inside.txt").read_text() == "y"
+
+
+def test_the_gpu_counters_say_what_else_used_the_gpu_and_the_computers_memory(tmp_path):
+    """1.1.22's test timed NVIDIA's models while the application's own effects took 40% of the GPU:
+    its figures were that much short, and nothing in the report said so. The counters name the
+    processes that were there before a stage started (not its own workers, which start after) and
+    what they took; and the computer's memory, which a GPU out of its own borrows."""
+    from openbroadcast.validation import gpu_monitor
+    host = "\\\\PC"
+    head = [f"{host}\\GPU Adapter Memory(luid_0x0_0x1AD85_phys_0)\\Dedicated Usage",
+            f"{host}\\GPU Adapter Memory(luid_0x0_0x1AD85_phys_0)\\Shared Usage",
+            f"{host}\\GPU Engine(pid_5868_luid_0x0_0x1AD85_phys_0_eng_2_engtype_Compute 0)\\Utilization Percentage",
+            f"{host}\\GPU Engine(pid_5868_luid_0x0_0x1AD85_phys_0_eng_0_engtype_3D)\\Utilization Percentage",
+            f"{host}\\GPU Engine(pid_77_luid_0x0_0x1AD85_phys_0_eng_2_engtype_Compute 0)\\Utilization Percentage",
+            f"{host}\\Memory\\Available MBytes", f"{host}\\Memory\\% Committed Bytes In Use"]
+    rows = [["t0", str(5 << 30), str(1 << 30), "20", "3", "0.2", "9000", "61.5"],
+            ["t1", str(11 << 30), str(3 << 30), "40", "1", " ", "2100", "93.25"],
+            ["t2", str(6 << 30), "0", "30", "0", "0.4", "7000", "70"]]
+    f = tmp_path / "gpu.csv"
+    with open(f, "w", newline="") as fh:
+        csv.writer(fh, quoting=csv.QUOTE_ALL).writerows([["(PDH-CSV 4.0)"] + head] + rows)
+    s = gpu_monitor.summarise(f)
+    assert s["peak_dedicated_vram_mib"] == {"0x0_0x1AD85": 11264.0}
+    assert s["peak_shared_gpu_memory_mib"] == {"0x0_0x1AD85": 3072.0}
+    assert s["system_memory"] == {"least_available_mib": 2100, "peak_committed_percent": 93.2}
+    assert s["other_processes_on_compute"] == {"mean_percent": 30.0, "processes": [
+        {"pid": 5868, "mean_percent": 30.0, "peak_percent": 40.0}]}       # pid 77 took nothing worth naming
+    assert r"\Memory\Available MBytes" in gpu_monitor.COUNTERS
+    # and the report says it in words, where the figures are read
+    state = {"app": "x", "started": "now", "stages": {"performance": {
+        "status": "pass", "summary": "", "details": {"gpu": s, "background_blur_720p": {"status": "pass", "fps": 76.1}}}}}
+    (tmp_path / "run").mkdir()
+    report = runner.write_report(tmp_path / "run", state).read_text()
+    assert ("other programs used 30% of the GPU's compute engine on average (the busiest, process 5868: 30%, "
+            "at most 40%). Its timings are short by what they took.") in report
+    assert "The computer's memory was nearly used up during this stage: 2100 MiB free at the least, 93.2%" in report
+    assert "The GPU borrowed up to 3072 MiB of the computer's memory" in report
+    quiet = {"samples": 3, "system_memory": {"least_available_mib": 20000, "peak_committed_percent": 41.0},
+             "other_processes_on_compute": {"mean_percent": 1.5, "processes": [{"pid": 1, "mean_percent": 1.5, "peak_percent": 3}]}}
+    assert runner._counter_notes(quiet) == []              # nothing worth a sentence
 
 
 def test_a_failing_stage_is_recorded_and_the_run_goes_on(tmp_path, setup):

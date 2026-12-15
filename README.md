@@ -145,9 +145,14 @@ Settings › Effects engine › **Test on this GPU** runs, in stages that resume
    of where each frame's time went; and, on an AMD GPU, which of NVIDIA's kernels a frame's GPU time
    goes to (each launch waited for alone);
 
-with GPU load and memory sampled throughout. It writes `report.md`; **Export for sharing** makes a
-zip with your home folder, user and computer names removed, and without audio or binaries. Its only
-pictures are the ones NVIDIA's models made of the test's own drawn frame; nothing comes from a camera.
+with GPU load and memory sampled throughout, the computer's own memory too. NVIDIA's effects are
+paused while it runs, so that it measures the GPU with nothing else of the application's on it, and
+start again when it ends. It writes `report.md`; **Export for sharing** makes a zip with your home
+folder, user and computer names removed, and without audio or binaries. Its only pictures are the
+ones NVIDIA's models made of the test's own drawn frame; nothing comes from a camera. It also has
+what Windows recorded in the last seven days about the computer stopping, the display driver being
+reset and this application's own processes crashing (no other program's entries): when a test ends
+with the computer down, that is where the reason is.
 
 The developer version of the hardware test (from a checkout, with NVIDIA's reference harnesses) is
 described in [docs/compat-research.md](docs/compat-research.md) section 7.

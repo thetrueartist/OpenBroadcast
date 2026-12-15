@@ -27,6 +27,7 @@ import json
 import shutil
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -716,6 +717,26 @@ class Run:
 
 # -- helpers -----------------------------------------------------------------------------------------
 
+def _counter_notes(g: dict) -> list:
+    """What the counters say that changes how a stage's figures are to be read, in words."""
+    out = []
+    other = g.get("other_processes_on_compute")
+    if other and other.get("mean_percent", 0) >= 5:
+        top = (other.get("processes") or [{}])[0]
+        out += ["", f"While this stage ran, other programs used {other['mean_percent']:g}% of the GPU's compute "
+                    f"engine on average (the busiest, process {top.get('pid', '?')}: {top.get('mean_percent', 0):g}%, "
+                    f"at most {top.get('peak_percent', 0):g}%). Its timings are short by what they took."]
+    mem = g.get("system_memory") or {}
+    if mem.get("least_available_mib", 1 << 30) < 2048 or mem.get("peak_committed_percent", 0) > 90:
+        out += ["", f"The computer's memory was nearly used up during this stage: {mem.get('least_available_mib', '?')} "
+                    f"MiB free at the least, {mem.get('peak_committed_percent', '?')}% of what it can commit at the most."]
+    shared = {k: v for k, v in (g.get("peak_shared_gpu_memory_mib") or {}).items() if v >= 512}
+    if shared:
+        out += ["", f"The GPU borrowed up to {max(shared.values()):g} MiB of the computer's memory (its own was "
+                    "full, or nearly): everything on it is slower while it does."]
+    return out
+
+
 def _settle(runner, frame) -> None:
     """Live noise removal gives NVIDIA's model a smaller picture when its frames take too long,
     after SLOW_FRAMES of them, and the model is then loaded at that size. Run frames until it has
@@ -888,7 +909,7 @@ def write_report(root: Path, state: dict) -> Path:
                          f"{(where or v.get('why', '')).replace('|', '/')[:300]} |")
         g = perf.get("gpu")
         if g:
-            lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"]
+            lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"] + _counter_notes(g)
         lines.append("")
         for k, v in perf.items():
             if not k.startswith("profile_"):
@@ -919,7 +940,7 @@ def write_report(root: Path, state: dict) -> Path:
                              f"`{json.dumps(extra, default=str)[:400]}` |")
             g = d.get("gpu")
             if g:
-                lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"]
+                lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"] + _counter_notes(g)
             lines.append("")
     path = root / "report.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -927,30 +948,121 @@ def write_report(root: Path, state: dict) -> Path:
     return path
 
 
-def export(root: Path) -> Path:
+#: of a log longer than this, the export has the end: the latest lines are the ones that matter, and
+#: the translator's log had grown to 33 MB in a few days of use
+EXPORT_TAIL = 16 << 20
+
+#: Windows' System log: a stop error (BugCheck), a restart that no shutdown came before (Kernel-Power
+#: 41, EventLog 6008), the display driver stopping and recovering (Display 4101)
+_SYSTEM_EVENTS = ("System", "*[System[(EventID=41 or EventID=1001 or EventID=6008 or EventID=4101) and "
+                            "TimeCreated[timediff(@SystemTime) <= 604800000]]]")
+#: and its Application log: a program that crashed or hung, and Windows' reports of a GPU that hung
+#: (LiveKernelEvent). Only the entries that name this application or the GPU's software are kept.
+_APPLICATION_EVENTS = ("Application", "*[System[(EventID=1000 or EventID=1001 or EventID=1002) and "
+                                      "TimeCreated[timediff(@SystemTime) <= 604800000]]]")
+_OURS = re.compile(r"openbroadcast|zluda|nvcuda|amdhip|amdkmdag|atikmdag|amdxc|LiveKernelEvent|sasslift", re.I)
+
+
+def _wevtutil(log: str, query: str, count: int = 40) -> str:
+    """Windows' own event query tool (it ships with Windows; the System and Application logs are
+    readable without administrator rights). "" off Windows or if it cannot be run."""
+    if os.name != "nt":
+        return ""
+    exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wevtutil.exe"
+    try:
+        r = subprocess.run([str(exe), "qe", log, f"/q:{query}", f"/c:{count}", "/rd:true", "/f:text"],
+                           capture_output=True, timeout=15, creationflags=0x08000000 if sys.platform == "win32" else 0)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else ""
+
+
+def system_events() -> str:
+    """What Windows recorded in the last seven days about the computer stopping, the display
+    driver being reset and this application's processes crashing: when a test ends with the
+    computer going down, this is where the reason is. Newest first."""
+    out = []
+    system = _wevtutil(*_SYSTEM_EVENTS).strip()
+    if system:
+        out += ["# Windows System log: stop errors, restarts without a shutdown, display driver resets", "", system, ""]
+    blocks = re.split(r"(?m)^(?=Event\[\d+\]:?\s*$)", _wevtutil(*_APPLICATION_EVENTS))
+    ours = [b.strip() for b in blocks if _OURS.search(b)]
+    if ours:
+        out += ["# Windows Application log: crashes and hangs of this application and of the GPU's software", "",
+                "\n\n".join(ours), ""]
+    return "\n".join(out)
+
+
+def _export_text(f: Path, pats: list) -> str:
+    """The file's text with what identifies the user removed; of a very long one, its end."""
+    from .privacy import redact
+    size = f.stat().st_size
+    with open(f, "rb") as fh:
+        note = ""
+        if size > EXPORT_TAIL:
+            fh.seek(size - EXPORT_TAIL)
+            fh.readline()                                  # from the start of a line
+            note = f"[the first {(size - EXPORT_TAIL) / (1 << 20):.0f} MB of this file's {size / (1 << 20):.0f} MB are left out]\n"
+        data = fh.read()
+    return note + redact(data.decode("utf-8", errors="replace"), pats)
+
+
+def export(root: Path, progress=None) -> Path:
     """A zip to share: the report, results, logs and the translator's results, with the home
-    folder, user name and computer name removed, and the pictures NVIDIA's models made of the test's
-    own drawn frame (video/: nothing in them comes from a camera). No audio and no binaries."""
+    folder, user name and computer name removed, the pictures NVIDIA's models made of the test's
+    own drawn frame (video/: nothing in them comes from a camera), and what Windows recorded about
+    the computer or the display driver going down. No audio and no binaries.
+
+    The report and the application's own logs go in first, and every file is on the disk before
+    the next is read: 1.1.22's export was cut short by the computer going down, and what it had not
+    reached was the log that would have said why. A source that cannot be read is named in
+    export-notes.txt and does not stop the rest."""
     from .privacy import private_patterns, redact
     pats = private_patterns()
     z = root / "hardware-test-export.zip"
     text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
-    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log",
-             *sorted(logs_dir().glob("nvidia-worker-*.log")), logs_dir() / "nvafx.log",
-             # the application's own log: which engine each effect ran on, why, and the camera's timings
-             logs_dir() / "openbroadcast.log"]
+    logs = [logs_dir() / "openbroadcast.log", *sorted(logs_dir().glob("nvidia-worker*.log")),
+            logs_dir() / "nvafx.log", logs_dir() / "translator.jsonl"]
+    first = [root / n for n in ("report.md", "results.json", "state.json")]
+    rest = [f for f in sorted(root.rglob("*"))
+            if f.is_file() and f.suffix.lower() in text and f != z and f not in first]
+    notes: list[str] = []
+    say = progress or (lambda m: None)
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in sorted(root.rglob("*")):
-            if f.is_file() and f.suffix.lower() in text and f.stat().st_size < 50 << 20 and f != z:
-                zf.writestr(str(f.relative_to(root)), redact(f.read_text(encoding="utf-8", errors="replace"), pats))
-        for f in extra:
-            if f.is_file() and f.stat().st_size < 50 << 20:
-                zf.writestr(f"app-logs/{f.name}", redact(f.read_text(encoding="utf-8", errors="replace"), pats))
+        def put(name: str, make) -> None:
+            try:
+                data = make()
+                if data is None:
+                    return
+                if isinstance(data, Path):
+                    zf.write(data, name)
+                else:
+                    zf.writestr(name, data)
+                zf.fp.flush()
+                os.fsync(zf.fp.fileno())               # on the disk, whatever happens next
+            except Exception as e:  # noqa: BLE001  (one unreadable source does not lose the rest)
+                notes.append(f"{name}: {type(e).__name__}: {e}")
+
+        say("the report and the application's logs")
+        for f in first:
+            if f.is_file():
+                put(str(f.relative_to(root)), lambda f=f: _export_text(f, pats))
+        for f in logs:
+            if f.is_file():
+                put(f"app-logs/{f.name}", lambda f=f: _export_text(f, pats))
+        say("Windows' record of crashes and display driver resets")
+        put("system-events.txt", lambda: redact(system_events(), pats) or None)
+        say("the test's logs")
+        for f in rest:
+            put(str(f.relative_to(root)), lambda f=f: _export_text(f, pats))
         for f in sorted((root / "video").glob("*.png")):      # what the models answered, to compare
             if f.is_file() and f.stat().st_size < 8 << 20:    # with the same frame run elsewhere
-                zf.write(f, f"video/{f.name}")
+                put(f"video/{f.name}", lambda f=f: f)
         src = trace_source(root)
         if src is not None:
+            say("the summary of ZLUDA's trace")
             from .zluda_trace import summarize
-            zf.writestr("zluda-trace-summary.txt", redact(summarize(src), pats))
+            put("zluda-trace-summary.txt", lambda: redact(summarize(src), pats))
+        if notes:
+            put("export-notes.txt", lambda: redact("Could not be included:\n" + "\n".join(notes) + "\n", pats))
     return z
