@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.1.21 (experimental)
+
+1.1.20 on the RX 9070 XT: every one of NVIDIA's models passed its check (10 of 10), and the first
+speed figures taken with nothing recorded ("Hardware run of 1.1.20" in
+`docs/nvidia-runtime-parity.md`). In use it was worse than 1.1.19, and the cause was in 1.1.20's
+own change: models load in the background now, and nothing had been done about the calls that
+arrive while one does.
+
+* **The worker was ended while a model was loading.** NVIDIA's runtimes under ZLUDA hold the
+  driver's locks for seconds at a time while a model loads, and a call for another effect waits
+  behind that: face detection took 250 ms a call on average while Denoising loaded, with the
+  camera at one frame a second, and three times more than the three seconds a frame may take.
+  The application took that for a stuck worker and ended it, with every model in it. A call that
+  is behind a load is now given up after 50 ms (20 ms for a block of audio); the effect shows
+  LOADING and runs as its mode says, the connection is asked again a second later, and the answer
+  that comes late is dropped. The worker is ended only if it owes an answer for longer than the
+  limit while nothing is loading.
+* **Nothing started the worker again.** A camera's effects kept the dead worker's connections,
+  asked them again every 20 s and got the same error until the application was restarted: "one
+  fails, then the others". The service is now told when the worker is lost, starts a new one (at
+  most three in five minutes) and the effects are rebuilt around it.
+* **The reason shown was not the reason.** "stack overflow in NVIDIA's code while loading afx
+  noise_and_echo_removal" was a line an earlier version's worker had written to the same log weeks
+  before. The reason is now read from the part of the log the worker itself wrote, and a worker the
+  application ended says so.
+* **A block of audio behind a load** goes through a stand-in for that block (OpenBroadcast's
+  model, or nothing in NVIDIA only mode) and the effect keeps NVIDIA's model; 1.1.20 would have
+  put the effect on OpenBroadcast's model for the rest of the session.
+* **Auto frame zooms further, and says what it is doing.** A face a quarter of the picture's
+  height gave a crop of 1.3 times at the middle of the Zoom setting; it gives 1.6 now, and 2.6 at
+  the top of the setting. The effect's card shows the zoom it holds, or that no face was found.
+  NVIDIA's face detection through the application was run here on a portrait: its box and
+  OpenBroadcast's own detector's differ by 4% in height, so both zoom alike.
+* **Super resolution while NVIDIA's SuperRes is not there.** OpenBroadcast's own sharpened upscale
+  took 147 ms a frame for 3840×2160, under five frames a second for the whole camera. Live, it
+  now gives way to a plain resize when it is over 45 ms five frames running, and says so. The
+  hardware test now times NVIDIA's SuperRes, which 1.1.20's did not.
+
+Not changed, and measured on the GPU for the first time. **Loading:** the first load of a model
+after an update compiles its GPU code, 43 to 85 s a model; after that a model loads in 5 to 20 s
+each time the worker starts (the translated and compiled code is kept on disk; what remains is
+NVIDIA's runtime building the model and AMD's loading 50 to 110 code objects into the GPU), and
+stays loaded while the application runs. **Noise removal** runs at 26 frames a second at 720p and
+12 at 1080p: one launch of one kernel, an 8-bit convolution written for NVIDIA's tensor cores at
+full picture size, is 31 of its 41 ms a frame. The other effects keep up with a 30 fps camera.
+
 ## 1.1.20 (experimental)
 
 1.1.19 on the RX 9070 XT: NVIDIA's models ran on an AMD GPU. All three audio models, GreenScreen,

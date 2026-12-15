@@ -191,6 +191,47 @@ value into one cell, and the corpus expects the value of the thread an interpret
 Four of the others have their cause in ZLUDA's handling of float modes (the translator's notes,
 "A run on a CPU").
 
+## Hardware run of 1.1.20 [H]
+
+RX 9070 XT, driver 32.0.32015.7029, 14 December 2026, nothing recorded. Every model check passed:
+the three audio models (SI-SDR 5.0 → 13.8, −11.3 → −10.3 and −12.6 → −10.9 dB), GreenScreen,
+Denoising, BackgroundBlur, both compositing calls (the three that 1.1.19 failed or did not reach),
+FaceBoxDetection and GazeRedirection; and the application's audio chain and its one-pass video
+chain in NVIDIA only mode.
+
+Speed, as the application runs each case, 60 frames, a drawn test frame:
+
+| what is switched on | 1280×720 | 1920×1080 | in the worker, ms a frame at 1080p |
+|---|---|---|---|
+| background blur | 61 fps | 56 fps | GreenScreen 14.3, BackgroundBlur 0.4, transfers 1.4 |
+| background removal | 74 fps | 54 fps | GreenScreen 13.8, transfers 2.3 |
+| eye contact | 105 fps | 88 fps | GazeRedirection 8.0, transfers 1.4 |
+| blur and eye contact | 39 fps | 42 fps | GreenScreen 11.7, GazeRedirection 6.8 |
+| noise removal | 26 fps | 12 fps | Denoising 82 |
+| noise removal and blur | 21 fps | 11 fps | Denoising 82, GreenScreen 9.9 |
+| a 10 ms block of noise and echo removal | 0.14 ms (2.3 ms at the 99th percentile) | | |
+
+Where a frame's GPU time goes (ZLUDA's launch profile, 1280×720, each launch waited for alone,
+which adds to the totals): the launch calls themselves are 0.1 to 0.3 ms a frame, so the driver's
+part on the processor is not what costs. Noise removal: 35 launches, 40.6 ms, of which one launch
+of `sm80_xmma_fprop_implicit_gemm_interleaved_i8i8_*_tensor16x8x32` over a grid of 3,600 blocks
+is 31.2 ms; all of its 8-bit tensor-core convolutions together 33.7 ms. Background blur: 116
+launches, 22.8 ms, 11.3 ms of it in 24 such convolutions. Eye contact: 93 launches, 11.9 ms.
+
+Loading, from the application's log of the same evening: a model's first load after the update
+(its GPU code compiled again, patch 0010) took 43 to 85 s; later loads 4.7 to 8 s for face
+detection, 6.6 s for Denoising, 8.7 to 12.9 s for the audio model, 11.6 s for GreenScreen with
+BackgroundBlur, about 20 s for eye contact. No module was translated again after its first load.
+
+What failed was in the application (CHANGELOG, 1.1.21): three times in an evening it ended the
+worker because a face detection call had waited more than three seconds behind another model's
+load, and it did not start the worker again.
+
+The corpus: 89 of 103. The seven wrong results are the six of 1.1.19 (`atomic_return` now also in
+its global-memory run). Seven runs that force the global-memory variant of kernels with shared
+arrays of their own gave right results without the driver's log showing the variant launched; that
+has not been explained. NVIDIA's models launched their variants 81 times in the same test.
+
 ## The original Broadcast application
 
 The application itself cannot be used on an AMD GPU, and this project does not try to make it:
