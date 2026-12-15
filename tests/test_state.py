@@ -51,7 +51,8 @@ def test_a_saved_setting_that_was_the_old_default_becomes_nvidias(tmp_path):
         "speaker": {"effects": {"speaker_echo_removal": {"enabled": False, "strength": 0.55}}},
     }))
     s = StateStore(path, autosave=False)
-    assert s.effect("video_noise_removal") == {"enabled": True, "strength": 0.0}
+    # (and the setting that came with 1.1.25, at its default)
+    assert s.effect("video_noise_removal") == {"enabled": True, "strength": 0.0, "detail": "balanced"}
     assert s.effect("room_echo_removal") == {"enabled": True, "strength": 1.0}
     assert s.effect("background_blur")["strength"] == 0.6           # 0.6 was never blur's default: the user's
     assert s.effect("noise_removal")["strength"] == 0.8             # nor 0.8 noise removal's

@@ -807,7 +807,9 @@ def test_video_super_resolution_uses_nvidia_superres(vfx_runtime):
     runner.update({"video_super_resolution": {"outputHeight": 72, "mode": "quality"}})
     out, _ = runner.process(_frame(36, 64))
     info = runner.engine_info()["video_super_resolution"]
-    assert out.shape[:2] == (72, 128) and info["engine"] == engines.NVIDIA and info["detail"] == "SuperRes x2"
+    # (the card says the sizes: on a camera's preview a picture twice the size looks like the one before)
+    assert out.shape[:2] == (72, 128) and info["engine"] == engines.NVIDIA
+    assert info["detail"] == "SuperRes x2: 64x36 to 128x72"
     runner.update({"video_super_resolution": {"outputHeight": 60, "mode": "quality"}})
     out, _ = runner.process(_frame(36, 64))
     info = runner.engine_info()["video_super_resolution"]

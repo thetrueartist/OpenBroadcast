@@ -184,7 +184,15 @@ EFFECTS: list[EffectSpec] = [
                (ParamSpec("strength", "number", 0.0,
                           "Denoise strength: 0 (low) keeps more detail, 1 (high) removes more noise. NVIDIA's "
                           "model has these two; a value in between takes the nearer.", 0.0, 1.0, label="Strength",
-                          extension=True, levels=((0.0, "Low"), (1.0, "High"))),), order=5),
+                          extension=True, levels=((0.0, "Low"), (1.0, "High"))),
+                # Live, NVIDIA's model does not keep up with a camera at the frame's own size on every
+                # GPU (89 ms a 1080p frame on an RX 9070 XT): it is then given a smaller picture and
+                # the result is resized. How small shows, so it is the user's choice.
+                ParamSpec("detail", "enum", "balanced",
+                          "The picture NVIDIA's model is given when it cannot keep up with the camera at "
+                          "the frame's own size: full (always the frame's own size, however slow), balanced "
+                          "(never under 720 lines) or fast (down to 540 lines).",
+                          enum=["full", "balanced", "fast"], label="Detail", extension=True)), order=5),
     EffectSpec("video_super_resolution", CAMERA, "Video super resolution", "Increases resolution of the video",
                (ParamSpec("outputWidth", "integer", 0, "Output width in pixels (0 = derive from height).", 0, 4096,
                           label="Output width"),

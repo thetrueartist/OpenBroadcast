@@ -1,4 +1,6 @@
 import cv2
+import time
+
 import numpy as np
 
 from openbroadcast.video import effects as fx
@@ -123,15 +125,19 @@ def test_the_open_upscaler_gives_way_when_it_cannot_keep_up_with_a_camera():
     assert sr.fast == 0
 
 
-def test_live_noise_removal_gives_nvidias_model_a_smaller_picture_when_it_cannot_keep_up():
-    """RX 9070 XT, 1.1.20: NVIDIA's Denoising took 82 ms a 1920x1080 frame, 12 frames a second for
-    the whole camera. Live, the effect steps down to the largest smaller picture that fits and says
-    so; a file is never hurried."""
-    from openbroadcast.core import engines
+def test_live_noise_removal_gives_nvidias_model_a_smaller_picture_when_it_cannot_keep_up(monkeypatch):
+    """RX 9070 XT: NVIDIA's Denoising takes 89 ms a 1920x1080 frame, 11 frames a second for the
+    whole camera. Live, the effect steps down and says so. How far is the user's choice, because it
+    shows: 1.1.22 to 1.1.24 measured against thirty frames a second whatever the camera sent,
+    counted their own resizing in NVIDIA's time, and went down to 640x360 of a 1080p camera, which
+    looked worse with the effect than without. A file is never hurried."""
+    from openbroadcast.core import catalog, engines
     from openbroadcast.video import effects as fx
+    from openbroadcast.video import pipeline
 
     class Maxine:
-        sizes: list = []
+        def __init__(self):
+            self.sizes: list = []
 
         def denoise(self, frame, strength):
             self.sizes.append(frame.shape[:2])
@@ -143,38 +149,111 @@ def test_live_noise_removal_gives_nvidias_model_a_smaller_picture_when_it_cannot
 
     class Ctx:
         hub = Hub()
-    nr = fx.create_effect("video_noise_removal")
-    nr.SLOW_FRAMES = 3
+
+    def effect(detail=None):
+        nr = fx.create_effect("video_noise_removal")
+        nr.SLOW_FRAMES = 3
+        nr.configure({"strength": 0.0, **({"detail": detail} if detail else {})})
+        return nr
     frame = np.zeros((1080, 1920, 3), np.uint8)
+
+    # Balanced, the default: 720 lines of a 1080p camera, and never less
+    nr = effect()
+    assert nr.detail == "balanced" == catalog.BY_ID["video_noise_removal"].defaults()["detail"]
     assert nr.chain_steps(1920, 1080)["steps"][0][0] == "denoise"
     for _ in range(2):
-        nr.took(82.0, 1920, 1080)
+        nr.took(89.0, 1920, 1080)
     nr.took(20.0, 1920, 1080)                              # one quick frame: the count starts again
     for _ in range(2):
-        nr.took(82.0, 1920, 1080)
+        nr.took(89.0, 1920, 1080)
     assert nr.height == 0
-    nr.took(82.0, 1920, 1080)                              # three slow frames running
-    assert nr.height == 540                                # 720 lines would still take 36 ms: 540
+    nr.took(89.0, 1920, 1080)                              # three slow frames running
+    assert nr.height == 720
     assert nr.chain_steps(1920, 1080) is None              # on its own from now on, resized here
     out = nr.process(frame, Ctx())
-    assert out.shape == frame.shape and Hub.maxine.sizes[-1] == (540, 960)
+    assert out.shape == frame.shape and Hub.maxine.sizes[-1] == (720, 1280)
     detail = nr.last_engine["detail"]
-    assert nr.last_engine["engine"] == engines.NVIDIA and "960x540" in detail and "82 ms a frame at 1920x1080" in detail
+    assert nr.last_engine["engine"] == engines.NVIDIA and "1280x720" in detail and "89 ms a frame at 1920x1080" in detail
+    for _ in range(12):
+        nr.took(60.0, 1920, 1080)                          # still slower than the camera: no smaller for that
+    assert nr.height == 720
     # Switched off and on again: the smaller picture is kept. NVIDIA's runtime keeps one size of
     # a model, so the frame's own size tried again is a model load, a second of slow frames, and
     # the smaller size loaded again.
     nr.reset()
     assert nr.chain_steps(1920, 1080) is None
     nr.process(frame, Ctx())
-    assert Hub.maxine.sizes[-1] == (540, 960)
-    # a camera of another size starts at its own: 1280x720 at 37 ms a frame, then 540 lines
+    assert Hub.maxine.sizes[-1] == (720, 1280)
+    # a 1280x720 camera has nothing between its own size and too small: its own size
     assert nr.chain_steps(1280, 720) is not None
+    for _ in range(12):
+        nr.took(44.0, 1280, 720)
+    assert nr.height == 0 and nr.chain_steps(1280, 720) is not None
+
+    # Fast: down to 540 lines, never to 360
+    nr = effect("fast")
     for _ in range(3):
-        nr.took(37.0, 1280, 720)
+        nr.took(89.0, 1920, 1080)
+    assert nr.height == 540                                # 720 lines would take 40 ms, 540 take 22
+    for _ in range(12):
+        nr.took(60.0, 1920, 1080)
+    assert nr.height == 540
+    for _ in range(3):
+        nr.took(44.0, 1280, 720)
     assert nr.height == 540 and nr.chain_steps(1280, 720) is None
+    # Full: the frame's own size, however long it takes
+    nr = effect("full")
+    for _ in range(12):
+        nr.took(500.0, 1920, 1080)
+    assert nr.height == 0 and nr.chain_steps(1920, 1080) is not None
+    # another choice starts from the frame's own size again
+    nr = effect("fast")
+    for _ in range(3):
+        nr.took(89.0, 1920, 1080)
+    assert nr.height == 540
+    nr.configure({"strength": 0.0, "detail": "balanced"})
+    assert nr.chain_steps(1920, 1080) is not None and nr.height == 0
+    nr.configure({"strength": 1.0, "detail": "balanced"})  # a strength is no reason to
+    for _ in range(3):
+        nr.took(89.0, 1920, 1080)
+    nr.configure({"strength": 0.0, "detail": "balanced"})
+    assert nr.height == 720
+
+    # Against what the camera sends, not against thirty frames a second: a webcam in low light
+    # delivers 12.5, and 44 ms a frame keeps up with that
+    assert pipeline.frame_budget_ms(12.5, 30) == 80.0 and pipeline.frame_budget_ms(25.0, 30) == 40.0
+    assert round(pipeline.frame_budget_ms(0.0, 30), 1) == 33.3 == round(pipeline.frame_budget_ms(60.0, 60), 1)
+    assert pipeline.frame_budget_ms(3.0, 30) == 100.0
+    nr = effect("fast")
+    nr.frame_budget_ms = 80.0
+    for _ in range(12):
+        nr.took(44.0, 1280, 720)
+    assert nr.height == 0
+    runner = pipeline.EffectRunner(realtime=True)
+    runner.hub.nvidia_requested, runner.hub.maxine = True, Hub.maxine
+    runner.update({"video_noise_removal": {"strength": 0.0}})
+    runner.frame_budget_ms = 80.0
+    runner.process(np.zeros((72, 128, 3), np.uint8))
+    assert runner.effect("video_noise_removal").frame_budget_ms == 80.0    # the runner hands it on
+
+    # NVIDIA's time is NVIDIA's call: the resizing here on either side of it is not counted
+    nr = effect("fast")
+    for _ in range(3):
+        nr.took(50.0, 1920, 1080)
+    assert nr.height == 720
+    real = fx.cv2.resize
+
+    def slow_resize(*a, **k):
+        time.sleep(0.06)
+        return real(*a, **k)
+    monkeypatch.setattr(fx.cv2, "resize", slow_resize)
+    for _ in range(4):
+        nr.process(frame, Ctx())                           # 120 ms of resizing a frame, no time in NVIDIA's call
+    assert nr.height == 720
+
     # a file: never
-    nf = fx.create_effect("video_noise_removal")
-    nf.SLOW_FRAMES, nf.realtime = 3, False
+    nf = effect("fast")
+    nf.realtime = False
     for _ in range(10):
         nf.took(500.0, 1920, 1080)
     assert nf.height == 0 and nf.chain_steps(1920, 1080) is not None

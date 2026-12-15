@@ -19,6 +19,13 @@ from .vision import VisionHub
 log = get_logger("video.pipeline")
 
 
+def frame_budget_ms(delivered_fps: float, nominal_fps: float) -> float:
+    """What the camera gives a frame: the rate it delivers at once that is measured, else the one
+    it was opened at; between a thirtieth and a tenth of a second."""
+    fps = delivered_fps if delivered_fps and delivered_fps > 1 else (nominal_fps or 30.0)
+    return min(100.0, max(1000.0 / 30, 1000.0 / max(fps, 1.0)))
+
+
 class EffectRunner:
     """Applies the enabled camera effects (except frame generation) to frames."""
 
@@ -35,6 +42,12 @@ class EffectRunner:
         self.timings: dict[str, float] = {}
         self.errors: deque = deque(maxlen=20)
         self.last_alpha: Optional[np.ndarray] = None
+        #: what the camera gives a frame, ms: an effect that steps down when it is too slow measures
+        #: itself against this, not against thirty frames a second the camera may not be sending
+        self.frame_budget_ms = 1000.0 / 30
+        #: why no effect runs for now ("" when they do): the hardware test has the GPU to itself.
+        #: The frame passes unchanged, and every effect says why.
+        self.paused = ""
 
     def effect(self, effect_id: str):
         """The effect's object, once it has been switched on here (None before)."""
@@ -66,6 +79,8 @@ class EffectRunner:
         """{effect id: engine info (openbroadcast.core.engines)} for the enabled effects."""
         with self._lock:
             effs = {e: self._effects[e] for e in self._enabled if e in self._effects}
+        if self.paused:
+            return {eid: engines.loading(self.paused) for eid in effs}
         return {eid: eff.engine_info(self.hub) for eid, eff in effs.items()}
 
     def output_size(self, w: int, h: int) -> tuple[int, int]:
@@ -78,9 +93,14 @@ class EffectRunner:
         return w, h
 
     def process(self, frame: np.ndarray) -> tuple[np.ndarray, Optional[np.ndarray]]:
+        if self.paused:
+            return frame, None
         with self._lock:
             order = [e for e in catalog.CAMERA_PIPELINE_ORDER if e in self._enabled]
             effs = [(e, self._effects[e]) for e in order]
+        for _eid, e in effs:
+            if hasattr(e, "frame_budget_ms"):
+                e.frame_budget_ms = self.frame_budget_ms
         ctx = self.hub.context(frame)
         out = frame
         strict = bool(getattr(self.hub, "strict", False) and getattr(self.hub, "nvidia_requested", False))
@@ -343,6 +363,7 @@ class VideoPipeline:
             if self.bypass:
                 out, alpha = frame, None
             else:
+                self.runner.frame_budget_ms = frame_budget_ms(self.capture.measured_fps, self.capture.fps)
                 out, alpha = self.runner.process(frame)
             self.stats["procMs"] = 0.85 * self.stats["procMs"] + 0.15 * (time.perf_counter() - t0) * 1000
             cam_fps = max(1.0, self.capture.fps or 30.0)

@@ -156,18 +156,26 @@ class VideoNoiseRemoval(VideoEffect):
     nvidia_none = None
 
     effect_id = "video_noise_removal"
-    #: Live: what a frame of NVIDIA's Denoising may take. Over it SLOW_FRAMES running, the effect
-    #: gives NVIDIA's model a smaller picture and resizes the result: on an RX 9070 XT (1.1.20)
-    #: the model took 37 ms a 1280x720 frame and 82 ms a 1920x1080 one, 12 frames a second for the
-    #: whole camera. The heights it steps down to, largest that fits first.
-    budget_ms = 33.0
+    #: Live, when a frame of NVIDIA's Denoising takes longer than the camera gives it, SLOW_FRAMES
+    #: running, the effect gives NVIDIA's model a smaller picture and resizes the result: on an
+    #: RX 9070 XT the model takes 40 ms a 1280x720 frame and 89 ms a 1920x1080 one, 11 frames a
+    #: second for the whole camera. How small is the user's choice (`detail`), because it shows:
+    #: 1.1.22 to 1.1.24 went down to 640x360 of a 1080p camera, three times the size back up, and
+    #: the picture looked worse with the effect than without.
     SLOW_FRAMES = 30
-    HEIGHTS = (720, 540, 360)
+    HEIGHTS = (720, 540)
+    #: the smallest picture each choice gives the model: None, always the frame's own
+    FLOOR = {"full": None, "balanced": 720, "fast": 540}
     realtime = True
+    #: what the camera gives a frame, ms: its own rate as it delivers it (the pipeline sets this; a
+    #: webcam in low light sends 12 frames a second where it was opened at 30, and Denoising at
+    #: the frame's own size keeps up with that)
+    frame_budget_ms = 1000.0 / 30
 
     def __init__(self):
         self.prev: Optional[np.ndarray] = None
         self.strength = 0.0
+        self.detail = "balanced"
         self.height = 0          # of the picture NVIDIA's model gets; 0: the frame's own
         self._sized = (0, 0)     # the frame size that height was chosen for
         self._slow = 0
@@ -175,6 +183,12 @@ class VideoNoiseRemoval(VideoEffect):
 
     def configure(self, params: dict) -> None:
         self.strength = float(params.get("strength", 0.0))
+        detail = str(params.get("detail", "balanced"))
+        if detail not in self.FLOOR:
+            detail = "balanced"
+        if detail != self.detail:
+            self.detail = detail
+            self._sized = (0, 0)             # another choice: from the frame's own size again
 
     def reset(self) -> None:
         # The smaller picture is kept. What made the model too slow at this frame size is the model
@@ -196,24 +210,26 @@ class VideoNoiseRemoval(VideoEffect):
         return {"steps": [("denoise", {"strength": self.strength})], "detail": "Denoising"}
 
     def took(self, ms: float, w: int, h: int) -> None:
-        """How long this effect's frame took on NVIDIA's engine: its own call, or the GPU pass it
+        """How long NVIDIA's engine took for this effect's frame: its own call, or the GPU pass it
         shared with other effects. The time goes with the number of pixels."""
-        if not self.realtime:
+        floor = self.FLOOR.get(self.detail, 720)
+        if not self.realtime or floor is None:
             return
         now = self._lines(w, h) or h
-        self._slow = self._slow + 1 if ms > self.budget_ms else 0
+        budget = max(self.frame_budget_ms, 1.0)
+        self._slow = self._slow + 1 if ms > budget else 0
         if self._slow < self.SLOW_FRAMES:
             return
         self._slow = 0
-        smaller = [x for x in self.HEIGHTS if x < now]
+        smaller = [x for x in self.HEIGHTS if floor <= x < now]
         if not smaller:
             return
-        fits = [x for x in smaller if ms * (x / now) ** 2 <= 0.85 * self.budget_ms]
+        fits = [x for x in smaller if ms * (x / now) ** 2 <= 0.9 * budget]
         if now == h:
             self._full = (ms, w, h)
         self.height = fits[0] if fits else smaller[-1]
-        log.info("NVIDIA's Denoising takes %.0f ms a frame at %d lines; giving it %d lines for live video",
-                 ms, now, self.height)
+        log.info("NVIDIA's Denoising takes %.0f ms a frame at %d lines, the camera gives it %.0f; giving it %d "
+                 "lines for live video (%s)", ms, now, budget, self.height, self.detail)
 
     def process(self, frame, ctx):
         maxine = self.nvidia(getattr(ctx.hub, "maxine", None))
@@ -221,18 +237,22 @@ class VideoNoiseRemoval(VideoEffect):
         if maxine is not None:
             h, w = frame.shape[:2]
             try:
-                t0 = time.perf_counter()
                 lines = self._lines(w, h)
                 if lines:
                     sw = int(round(w * lines / h / 2)) * 2
                     small = cv2.resize(frame, (sw, lines), interpolation=cv2.INTER_AREA)
-                    out = cv2.resize(maxine.denoise(small, self.strength), (w, h), interpolation=cv2.INTER_CUBIC)
+                    t0 = time.perf_counter()
+                    small = maxine.denoise(small, self.strength)
+                    ms = (time.perf_counter() - t0) * 1000       # NVIDIA's call, not the resizes here
+                    out = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
                     detail = (f"Denoising at {sw}x{lines}, resized by OpenBroadcast (it took "
                               f"{self._full[0]:.0f} ms a frame at {self._full[1]}x{self._full[2]})")
                 else:
+                    t0 = time.perf_counter()
                     out = maxine.denoise(frame, self.strength)
+                    ms = (time.perf_counter() - t0) * 1000
                     detail = "Denoising"
-                self.took((time.perf_counter() - t0) * 1000, w, h)
+                self.took(ms, w, h)
                 self.used(engines.NVIDIA, detail)
                 return out
             except Exception as e:  # noqa: BLE001
@@ -1086,7 +1106,7 @@ class SuperResolution(VideoEffect):
         scales = (4 / 3, 1.5, 2.0, 3.0, 4.0)
         s = min((x for x in scales if x >= want - 1e-3), default=max(scales))
         out = (int(round(w * s)), int(round(h * s)))
-        detail = f"SuperRes x{s:.3g}"
+        detail = f"SuperRes x{s:.3g}: {w}x{h} to {out[0]}x{out[1]}"
         res = {"steps": [("superres", {"scale": s, "mode": 1 if self.mode == "quality" else 0})], "detail": detail}
         if out != size:
             res["resize"] = size
@@ -1101,7 +1121,7 @@ class SuperResolution(VideoEffect):
         want = size[1] / h
         s = min((x for x in scales if x >= want - 1e-3), default=max(scales))
         out = maxine.superres(frame, s, 1 if self.mode == "quality" else 0)
-        detail = f"SuperRes x{s:.3g}"
+        detail = f"SuperRes x{s:.3g}: {w}x{h} to {out.shape[1]}x{out.shape[0]}"
         if (out.shape[1], out.shape[0]) != size:
             out = cv2.resize(out, size, interpolation=cv2.INTER_AREA if out.shape[0] > size[1] else cv2.INTER_LANCZOS4)
             detail += f", resized to {size[0]}x{size[1]} by OpenBroadcast"
