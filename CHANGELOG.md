@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.1.24 (experimental)
+
+The export took the computer down a second time, from the same run.
+
+* **The preview's pictures queued without limit behind a busy interface.** The camera's thread
+  sent the interface a picture for the preview as a signal with every frame, up to thirty a
+  second and 4 to 6 MB each, and each waited in the interface's queue until the interface got to
+  it. An interface that was busy for ten seconds had 1.7 GB of them (measured, a 1600-pixel
+  preview); one busy for a minute, ten gigabytes, beside three NVIDIA workers. Until 1.1.23 the
+  export ran in the interface's thread: reading and cleaning tens of megabytes of logs and going
+  through the sixteen hundred files of a recorded trace. The camera was running at this export,
+  and at neither of the two earlier ones that worked. One picture waits now, the latest (16 MB for
+  the same ten seconds), whatever holds the interface up: an export, a folder being deleted, a
+  worker being stopped.
+* **If it is something else, the next export says what.** What Windows recorded about stop
+  errors, restarts and display driver resets is the first thing written. Each step is written to
+  a trail on the disk before it is taken, and an export that finds the trail of one that did not
+  finish puts it at the front of its zip. The application's log has its own and the computer's
+  memory once a minute, with a warning when either is short.
+* **Nothing opens by itself after an export.** The folder is shown by a button, so that what
+  happens after the last file is written is only what was asked for.
+* The counters ignore a value that is no percentage (typeperf wrote 1.6e12 in one run).
+
+That the queue is what took the computer down is what the code and the three runs point to; it
+is not proven. Nothing in NVIDIA's path changes, and no model is compiled again.
+
 ## 1.1.23 (experimental)
 
 1.1.22 on the RX 9070 XT: every stage of the hardware test passed. The translator's stage, 89 of

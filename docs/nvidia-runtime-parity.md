@@ -403,7 +403,15 @@ three with their models loaded. 1.1.23 ends the application's workers for the le
 and starts them again after it, records the computer's own memory and what other programs take of
 the GPU, and writes the export so that a computer going down loses the least of it.
 
-Why the computer went down is not known. Nothing the export does touches the GPU.
+The computer went down again at the next export of the same run. Nothing the export does touches
+the GPU; what it did do, until 1.1.23, was run in the interface's thread, and while that thread is
+busy the camera's thread went on sending it a picture for the preview with every frame, each kept
+in its queue: 1.7 GB for ten seconds of a 1600-pixel preview at 30 frames a second, measured
+here. The camera was delivering frames at this export and at neither of the two that worked
+(1.1.20's and 1.1.21's logs have no camera line after their tests began). That is what the code
+and the three runs point to, and it is not proof: nobody has seen this computer's memory at the
+moment. 1.1.24 keeps one picture, the latest, and logs the application's and the computer's
+memory once a minute, so the next export says.
 
 ## The original Broadcast application
 
