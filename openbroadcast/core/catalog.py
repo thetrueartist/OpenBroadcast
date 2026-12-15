@@ -39,6 +39,9 @@ class ParamSpec:
     label: str = ""
     extension: bool = False  # not part of the upstream contract
     ui: bool = True
+    #: for a number that NVIDIA's model takes only certain values of: ((value, label), ...). The
+    #: interface offers those, by name, in place of a slider.
+    levels: Optional[tuple] = None
 
     def coerce(self, value: Any) -> Any:
         if self.type == "number":
@@ -123,6 +126,8 @@ class EffectSpec:
                     entry["enum"] = list(p.enum)
                 if p.extension:
                     entry["extension"] = True
+                if p.levels:
+                    entry["levels"] = [{"value": v, "label": name} for v, name in p.levels]
                 d["params"].append(entry)
         if self.guidance:
             d["guidance"] = self.guidance
@@ -140,6 +145,10 @@ def _mode(default: str = "quality", extension: bool = False) -> ParamSpec:
                      label="Mode", extension=extension)
 
 
+#: Defaults are NVIDIA's own where NVIDIA states one: Denoising strength 0, BackgroundBlur strength
+#: 0.5 and GreenScreen's quality mode (Video Effects SDK programming guide), and intensity_ratio 1.0
+#: for the audio effects (the configuration of the Audio Effects SDK's samples). Settings that are
+#: OpenBroadcast's own (auto frame's zoom, the key light, the vignette) have no such source.
 EFFECTS: list[EffectSpec] = [
     # ---------------------------------------------------------------- camera
     EffectSpec("background_blur", CAMERA, "Blur", "Blurs your background from soft bokeh to full blur",
@@ -169,8 +178,13 @@ EFFECTS: list[EffectSpec] = [
                                           label="Face tracking")), order=30),
     EffectSpec("video_noise_removal", CAMERA, "Video noise removal",
                "Reduces video noise typically found in low light situations",
-               (ParamSpec("strength", "number", 0.6, "Denoise strength, 0-1.", 0.0, 1.0, label="Strength",
-                          extension=True),), order=5),
+               # NVIDIA's Denoising has two strengths and no others: 0, "a weak effect, which places a
+               # higher emphasis on texture preservation", its default, and 1, "a strong effect, which
+               # places a higher emphasis on noise removal" (Video Effects SDK programming guide)
+               (ParamSpec("strength", "number", 0.0,
+                          "Denoise strength: 0 (low) keeps more detail, 1 (high) removes more noise. NVIDIA's "
+                          "model has these two; a value in between takes the nearer.", 0.0, 1.0, label="Strength",
+                          extension=True, levels=((0.0, "Low"), (1.0, "High"))),), order=5),
     EffectSpec("video_super_resolution", CAMERA, "Video super resolution", "Increases resolution of the video",
                (ParamSpec("outputWidth", "integer", 0, "Output width in pixels (0 = derive from height).", 0, 4096,
                           label="Output width"),
@@ -192,7 +206,7 @@ EFFECTS: list[EffectSpec] = [
     # ------------------------------------------------------------ microphone
     EffectSpec("noise_removal", MICROPHONE, "Noise removal", "Reduces background noise", (_strength(1.0),),
                media="audio", order=1),
-    EffectSpec("room_echo_removal", MICROPHONE, "Room echo removal", "Reduces reverb sound", (_strength(0.8),),
+    EffectSpec("room_echo_removal", MICROPHONE, "Room echo removal", "Reduces reverb sound", (_strength(1.0),),
                media="audio", order=2),
     EffectSpec("studio_voice", MICROPHONE, "Studio voice",
                "Enhances quality to simulate a high-end recording studio",
@@ -205,7 +219,7 @@ EFFECTS: list[EffectSpec] = [
                "Reduces background noise on audio played on speakers", (_strength(1.0),), media="audio",
                file_supported=False, order=1),
     EffectSpec("speaker_echo_removal", SPEAKER, "Room echo removal",
-               "Reduces reverb sound on audio played on speakers", (_strength(0.8),), media="audio",
+               "Reduces reverb sound on audio played on speakers", (_strength(1.0),), media="audio",
                file_supported=False, order=2),
 ]
 

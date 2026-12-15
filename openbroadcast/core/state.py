@@ -63,6 +63,33 @@ DEFAULT_SETTINGS = {
 }
 
 
+STATE_VERSION = 2
+#: Defaults that changed to NVIDIA's own with version 2 of the saved state: (section, effect,
+#: setting, the old default, the new). A saved value that is still the old default was never
+#: chosen, and becomes the new one; any other value is the user's and stays.
+_DEFAULTS_CHANGED = {
+    2: ((catalog.CAMERA, "video_noise_removal", "strength", 0.6, 0.0),
+        (catalog.MICROPHONE, "room_echo_removal", "strength", 0.8, 1.0),
+        (catalog.SPEAKER, "speaker_echo_removal", "strength", 0.8, 1.0)),
+}
+
+
+def _new_defaults(raw: dict) -> dict:
+    """A saved state brought to this version's defaults (see _DEFAULTS_CHANGED)."""
+    try:
+        saved = int(raw.get("version", 1))
+    except (TypeError, ValueError):
+        saved = 1
+    for version in sorted(v for v in _DEFAULTS_CHANGED if v > saved):
+        for section, effect, name, old, new in _DEFAULTS_CHANGED[version]:
+            params = ((raw.get(section) or {}).get("effects") or {}).get(effect)
+            if isinstance(params, dict) and isinstance(params.get(name), (int, float)) \
+                    and abs(float(params[name]) - old) < 1e-9:
+                params[name] = new
+    raw["version"] = STATE_VERSION
+    return raw
+
+
 def _default_section(section: str) -> dict:
     effects = {}
     for e in catalog.effects_for(section):
@@ -75,7 +102,7 @@ def _default_section(section: str) -> dict:
 
 def default_state() -> dict:
     return {
-        "version": 1,
+        "version": STATE_VERSION,
         catalog.CAMERA: _default_section(catalog.CAMERA),
         catalog.MICROPHONE: _default_section(catalog.MICROPHONE),
         catalog.SPEAKER: _default_section(catalog.SPEAKER),
@@ -122,6 +149,7 @@ class StateStore:
                 from .modes import migrate
                 if isinstance(raw.get("settings"), dict):
                     raw["settings"].update(migrate(raw["settings"]))
+                raw = _new_defaults(raw)
                 with self._lock:
                     self._data = _merge(default_state(), raw)
                     # drop effects that no longer exist

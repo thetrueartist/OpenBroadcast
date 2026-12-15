@@ -48,3 +48,24 @@ def test_validate_params():
 
 def test_speaker_effects_not_file_supported():
     assert not catalog.BY_ID["speaker_noise_removal"].file_supported
+
+
+def test_defaults_are_nvidias_where_nvidia_states_one():
+    """NVIDIA's Video Effects SDK guide: Denoising's strength is 0 or 1 "and the default is 0";
+    BackgroundBlur's is in [0, 1] "and the default is 0.5"; GreenScreen's quality mode "is the
+    default". The Audio Effects SDK's samples run every effect at intensity_ratio 1.0."""
+    d = {e.id: e.defaults() for e in catalog.EFFECTS}
+    assert d["video_noise_removal"]["strength"] == 0.0
+    assert d["background_blur"]["strength"] == 0.5 and d["background_blur"]["mode"] == "quality"
+    for audio in ("noise_removal", "room_echo_removal", "speaker_noise_removal", "speaker_echo_removal"):
+        assert d[audio]["strength"] == 1.0, audio
+
+
+def test_video_noise_removal_offers_nvidias_two_strengths():
+    p = catalog.BY_ID["video_noise_removal"].param("strength")
+    assert p.levels == ((0.0, "Low"), (1.0, "High"))
+    assert p.default == p.levels[0][0]                       # the low one is NVIDIA's default
+    assert p.coerce(0.3) == 0.3                              # a number in between is still accepted
+    described = catalog.BY_ID["video_noise_removal"].describe()["params"][0]
+    assert described["levels"] == [{"value": 0.0, "label": "Low"}, {"value": 1.0, "label": "High"}]
+    assert "levels" not in catalog.BY_ID["background_blur"].describe()["params"][0]

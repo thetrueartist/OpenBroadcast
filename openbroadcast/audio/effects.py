@@ -115,7 +115,7 @@ class RoomEchoRemoval(AudioEffect):
         self.latency = self._nn.latency if self._nn else self._wpe.latency + self._d.latency
 
     def configure(self, params: dict) -> None:
-        s = float(params.get("strength", 0.8))
+        s = float(params.get("strength", 1.0))
         self._d.set_strength(s)
         self._wpe.amount = min(1.0, 0.4 + s)
         if self._nn:

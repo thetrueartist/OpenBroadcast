@@ -32,6 +32,50 @@ def engine(tmp_path):
     e.stop()
 
 
+def test_a_slow_camera_is_not_put_down_to_the_effects():
+    """A webcam in a dark room sent 12.5 frames a second where it was opened at 30; the effects
+    took 17 ms a frame and passed on every one, and the application said every two minutes that
+    they could not keep up with the camera."""
+    from openbroadcast.ui.live_page import frame_rate_problems as problems
+    assert problems(30, 12.5, 12.4) == {"camera"}                 # the hardware reports' case
+    assert problems(30, 30.0, 29.5) == set()
+    assert problems(30, 25.0, 25.0) == set()                      # a 25 fps camera opened "at 30" is fine
+    assert problems(30, 30.0, 12.0) == {"effects"}                # frames the camera sent are dropped
+    assert problems(30, 12.5, 6.0) == {"camera", "effects"}
+    assert problems(30, 0.0, 29.0) == set()                       # the camera's rate not measured yet
+    assert problems(30, 0.0, 10.0) == {"effects"}
+    assert problems(30, 30.0, 58.0, multiplier=2) == set()        # frame generation doubles what goes out
+    assert problems(30, 30.0, 31.0, multiplier=2) == {"effects"}
+    assert problems(30, 30.0, 0.0) == set()                       # nothing has gone out yet
+
+
+def test_video_noise_removal_is_a_choice_of_two_not_a_slider(app):
+    """NVIDIA's Denoising has a weak and a strong model and nothing between: the card offers Low
+    and High, Low selected (NVIDIA's default), and a click sends the model's own value."""
+    from openbroadcast.core import catalog
+    from openbroadcast.ui import theme
+    from openbroadcast.ui.widgets import EffectCard, Segmented, SliderRow
+    colors = theme.palette("dark")
+    spec = catalog.BY_ID["video_noise_removal"]
+    card = EffectCard(spec, {"enabled": True, **spec.defaults()}, colors)
+    assert not card.findChildren(SliderRow)
+    seg = card.findChildren(Segmented)[0]
+    chosen = lambda: [k for k, b in seg.buttons.items() if b.isChecked()]   # noqa: E731
+    assert list(seg.buttons) == ["0.0", "1.0"] and [b.text() for b in seg.buttons.values()] == ["Low", "High"]
+    assert chosen() == ["0.0"]
+    sent = []
+    card.paramsChanged.connect(lambda eid, params: sent.append((eid, params)))
+    seg.buttons["1.0"].click()
+    assert sent == [("video_noise_removal", {"strength": 1.0})]
+    card.editors["strength"](0.2)
+    assert chosen() == ["0.0"]
+    card.editors["strength"](0.6)                      # a value saved by an earlier version: the nearer
+    assert chosen() == ["1.0"]
+    blur_spec = catalog.BY_ID["background_blur"]
+    blur = EffectCard(blur_spec, {"enabled": True, **blur_spec.defaults()}, colors)
+    assert blur.findChildren(SliderRow)                # a strength NVIDIA takes any value of stays a slider
+
+
 def test_main_window_builds(app, engine, monkeypatch):
     monkeypatch.setenv("OPENBROADCAST_OFFLINE", "1")
     from openbroadcast.ui.main_window import MainWindow

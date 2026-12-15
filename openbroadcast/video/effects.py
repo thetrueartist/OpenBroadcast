@@ -167,13 +167,13 @@ class VideoNoiseRemoval(VideoEffect):
 
     def __init__(self):
         self.prev: Optional[np.ndarray] = None
-        self.strength = 0.6
+        self.strength = 0.0
         self.height = 0          # of the picture NVIDIA's model gets; 0: the frame's own
         self._slow = 0
         self._full = (0.0, 0, 0)  # what it took at the frame's own size: ms, width, height
 
     def configure(self, params: dict) -> None:
-        self.strength = float(params.get("strength", 0.6))
+        self.strength = float(params.get("strength", 0.0))
 
     def reset(self) -> None:
         self.prev = None

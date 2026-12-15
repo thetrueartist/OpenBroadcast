@@ -19,6 +19,23 @@ VB_MODES = [("off", "Off"), ("background_blur", "Blur"), ("background_replace", 
             ("background_remove", "Remove")]
 
 
+def frame_rate_problems(nominal: float, delivered: float, out_fps: float, multiplier: int = 1) -> set:
+    """What holds the frame rate down: "effects" when they pass on clearly fewer frames than the
+    camera hands over, "camera" when the camera itself sends clearly fewer than the rate it was
+    opened at. `delivered` is the camera's measured rate (0 while it is not known), `multiplier`
+    frame generation's. A webcam in a dark room lengthens its exposure and sends half its frames or
+    fewer: 12.5 of 30 on the first hardware reports, with the effects taking 17 ms a frame, and the
+    application blamed the effects every two minutes."""
+    problems = set()
+    nominal = float(nominal or 30.0)
+    camera = float(delivered) if delivered and delivered > 0 else nominal
+    if camera < 0.7 * nominal:
+        problems.add("camera")
+    if out_fps > 0 and out_fps < 0.75 * min(camera, nominal) * max(1, int(multiplier)):
+        problems.add("effects")
+    return problems
+
+
 class SectionPanel(QWidget):
     """Scrollable column of a section's controls."""
 
@@ -572,9 +589,21 @@ class LivePage(QWidget):
                 self.preview.clear(tr(cap.error))
             # sustained frame drops -> suggest lighter settings (like the original's GPU load warning)
             import time as _t
-            target = (cap.fps or 30) * (int(e.video.framegen.get("multiplier", 2)) if e.video.framegen else 1)
-            slow = cap.is_open and st["outFps"] > 0 and st["outFps"] < 0.6 * target
+            problems = frame_rate_problems(
+                cap.fps or 30, cap.measured_fps, st["outFps"],
+                int(e.video.framegen.get("multiplier", 2)) if e.video.framegen else 1) if cap.is_open else set()
+            slow = "effects" in problems
             self._slow_ticks = (getattr(self, "_slow_ticks", 0) + 1) if slow else 0
+            # the camera itself sending fewer frames than it was opened at: said once a session,
+            # since nothing in the application changes it
+            self._dim_ticks = (getattr(self, "_dim_ticks", 0) + 1) if "camera" in problems else 0
+            if self._dim_ticks > 150 and not getattr(self, "_camera_rate_told", False):
+                self._camera_rate_told = True
+                e.notify(tr("The camera is sending {got:.0f} frames a second, not the {want:.0f} it was opened at. "
+                            "Webcams slow down in low light: more light, or turning off low-light compensation "
+                            "(automatic exposure) in the camera's own settings, brings the rate back. The effects "
+                            "are not what limits it.", got=cap.measured_fps, want=cap.fps or 30),
+                         "info", "CAMERA_RATE")
             if self._slow_ticks > 90 and _t.time() - getattr(self, "_last_perf_warn", 0) > 120:
                 self._last_perf_warn = _t.time()
                 self._slow_ticks = 0

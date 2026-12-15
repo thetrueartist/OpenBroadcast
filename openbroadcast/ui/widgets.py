@@ -385,6 +385,18 @@ class EffectCard(QFrame):
 
     def _build_param(self, p: catalog.ParamSpec) -> Optional[QWidget]:
         v = self.values.get(p.name, p.default)
+        if p.type == "number" and p.levels:
+            # the model takes only these values: offer them by name (a slider would promise more)
+            wrap = QWidget()
+            hl = QHBoxLayout(wrap)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.addWidget(label(p.label or p.name, "Muted"))
+            nearest = lambda val: min(p.levels, key=lambda lv: abs(float(lv[0]) - float(val)))[0]   # noqa: E731
+            seg = Segmented([(str(value), tr(name)) for value, name in p.levels], str(nearest(v)))
+            seg.changed.connect(lambda k, n=p.name: self.emit_param(n, float(k)))
+            self.editors[p.name] = lambda val, s=seg: s.set_current(str(nearest(val)))
+            hl.addWidget(seg, 1)
+            return wrap
         if p.type == "number":
             row = SliderRow(p.label or p.name, float(v))
             row.valueChanged.connect(lambda val, n=p.name: self.emit_param(n, round(val, 3)))
