@@ -1,6 +1,6 @@
 """OpenBroadcast's own NVIDIA path, run by run_app.py inside Windows Python under Wine.
 
-    python.exe app_probe.py --out <dir> [--cases hwtest,effects,pipeline] [--frames N]
+    python.exe app_probe.py --out <dir> [--cases hwtest,effects,pipeline,service] [--frames N]
                             [--audio-seconds S] [--input <image>]
 
 What runs is the application's code, not a harness: the worker process (openbroadcast.nvidia.worker),
@@ -289,8 +289,107 @@ def case_pipeline(out: Path, a) -> dict:
     return res
 
 
+def case_service(out: Path, a) -> dict:
+    """The application's own service: a worker process for each of NVIDIA's runtimes, asked for an
+    audio model, a video model and an AR model at the same time, as a session that starts with its
+    effects on asks. Three processes then use the driver, the translator's cache and ZLUDA's cache
+    of compiled code at once. Each must load and answer, in a process of its own, and none may be
+    lost; the microphone's blocks are counted while the other two load."""
+    import threading
+    from openbroadcast.nvidia.worker.client import Loading
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    rts = {k: (str(v) if v else None) for k, v in runtimes().items()}
+    frame = photo(a.input) if a.input else np.zeros((720, 1280, 3), np.uint8)
+    svc = NvidiaService(launch_spec, lambda: rts, log_path=out / "service-worker.log")
+    res: dict = {}
+    limit = 3000.0
+
+    def until(fn):
+        end = time.monotonic() + limit
+        while True:
+            try:
+                return fn()
+            except Loading:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.2)
+    try:
+        t0 = time.perf_counter()
+        svc.ensure_started()
+        while svc.state not in ("ready", "failed") and time.perf_counter() - t0 < 600:
+            time.sleep(0.1)
+        pids = {k: (w.get("pid")) for k, w in svc.status()["workers"].items()}
+        res["workers"] = {"ok": svc.state == "ready" and len(set(pids.values())) == len(pids) and all(pids.values()),
+                          "state": svc.state, "detail": svc.detail, "pids": pids,
+                          "seconds": round(time.perf_counter() - t0, 1)}
+        print(json.dumps({"case": "service", "step": "workers", **res["workers"]}), flush=True)
+        if not res["workers"]["ok"]:
+            return {**res, "ok": False}
+        done: dict = {}
+        loading = threading.Event()
+        loading.set()
+
+        def job(name, fn):
+            t = time.perf_counter()
+            try:
+                value = until(fn)
+                done[name] = {"ok": True, "seconds": round(time.perf_counter() - t, 1), "value": value}
+            except Exception as e:  # noqa: BLE001
+                done[name] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+        def microphone():
+            t = time.perf_counter()
+            try:
+                p = until(lambda: svc.audio("noise_removal"))
+                loaded = round(time.perf_counter() - t, 1)
+                x = np.zeros(480, np.float32)
+                answered = late = 0
+                slowest = 0.0
+                while loading.is_set() or answered + late < 50:      # for as long as the others load
+                    b = time.perf_counter()
+                    try:
+                        p.process(x)
+                        answered += 1
+                    except Loading:
+                        late += 1
+                    slowest = max(slowest, time.perf_counter() - b)
+                    time.sleep(0.01)
+                done["noise_removal"] = {"ok": answered > 0, "seconds": loaded, "blocks_answered": answered,
+                                         "blocks_late": late, "slowest_ms": round(slowest * 1000, 1)}
+            except Exception as e:  # noqa: BLE001
+                done["noise_removal"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        jobs = []
+        if rts["vfx"]:
+            jobs.append(threading.Thread(target=job, args=("matte", lambda: svc.video().matte(frame).shape)))
+        if rts["ar"]:
+            jobs.append(threading.Thread(target=job, args=("face_boxes", lambda: len(svc.ar().face_boxes(frame)))))
+        mic = threading.Thread(target=microphone) if rts["afx"] else None
+        for t in jobs + ([mic] if mic else []):
+            t.start()
+        for t in jobs:
+            t.join()
+        loading.clear()
+        if mic:
+            mic.join()
+        for name, r in done.items():
+            if isinstance(r.get("value"), tuple):
+                r["value"] = list(r["value"])
+            res[name] = r
+            print(json.dumps({"case": "service", "step": name, **r}), flush=True)
+        ended = {k: bool(w.client is None or not w.client.alive() or w.client._stopped_why)
+                 for k, w in svc.workers.items() if rts.get(k)}
+        same = {k: (w.status().get("pid") == pids.get(k)) for k, w in svc.workers.items() if rts.get(k)}
+        res["kept"] = {"ok": not any(ended.values()) and all(same.values()) and svc.state == "ready",
+                       "ended": ended, "state": svc.state, "detail": svc.detail}
+        print(json.dumps({"case": "service", "step": "kept", **res["kept"]}), flush=True)
+    finally:
+        svc.stop()
+    res["ok"] = all(v.get("ok") for v in res.values() if isinstance(v, dict))
+    return res
+
+
 CASES = {"hwtest": case_hwtest, "performance": case_performance, "audio": case_audio, "effects": case_effects,
-         "pipeline": case_pipeline}
+         "pipeline": case_pipeline, "service": case_service}
 
 
 def main() -> int:
