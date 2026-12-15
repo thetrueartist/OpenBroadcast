@@ -425,3 +425,181 @@ def test_closing_does_not_wait_for_a_model_that_is_loading(client):
     w = VideoProxy(client, "unused")
     assert w.denoise(_frame(), 1.0).shape == (72, 128, 3)
     w.close()
+
+
+# -- 1.1.20 on an RX 9070 XT: a call behind another effect's load ended the worker ------------------
+
+@pytest.fixture
+def busy_client(tmp_path):
+    """A worker in which, as under ZLUDA on a GPU, a call waits while another connection loads."""
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),
+                                          "OPENBROADCAST_WORKER_FAKE_LOAD": "1.5",
+                                          "OPENBROADCAST_WORKER_FAKE_BUSY": "1"}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    yield c
+    c.stop()
+
+
+def test_a_call_behind_another_effects_load_does_not_end_the_worker(busy_client, monkeypatch):
+    """Auto frame was running on NVIDIA's face detection; background blur was switched on and its
+    model began to load; a face detection call waited behind it for more than the three seconds a
+    frame may take, and the worker was ended with every model in it. A call that is behind a load
+    is given up after a moment and asked again later; the worker is left alone."""
+    monkeypatch.setattr(wc, "FRAME_TIMEOUT", 0.5)          # less than the load: 1.1.20 ended the worker here
+    a = ARProxy(busy_client, "unused", wait_for_loads=False, frame_timeout=0.5)
+    v = VideoProxy(busy_client, "unused", wait_for_loads=False, frame_timeout=0.5)
+    f = _frame()
+    assert _until(lambda: a.face_boxes(f)) == [(10.0, 20.0, 30.0, 40.0)]     # face detection is loaded
+    pid = busy_client.proc.pid
+    with pytest.raises(Loading):
+        v.matte(f)                                         # blur's model starts loading: 1.5 s
+    time.sleep(0.1)
+    t0 = time.perf_counter()
+    with pytest.raises(Loading):
+        a.face_boxes(f)                                    # behind the load
+    assert time.perf_counter() - t0 < 0.3                  # given up after a moment, not after the frame's limit
+    t0 = time.perf_counter()
+    for _ in range(5):                                     # and not asked again with every frame
+        with pytest.raises(Loading):
+            a.face_boxes(f)
+    assert time.perf_counter() - t0 < 0.05
+    assert busy_client.alive() and busy_client.loading()
+    assert _until(lambda: v.matte(f)).shape == f.shape[:2]                   # the load finishes
+    assert _until(lambda: a.face_boxes(f)) == [(10.0, 20.0, 30.0, 40.0)]     # and face detection answers again
+    assert busy_client.alive() and busy_client.proc.pid == pid               # the same worker throughout
+    a.close()
+    v.close()
+
+
+def test_a_worker_that_does_not_answer_with_nothing_loading_is_still_ended(tmp_path):
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    lost = []
+    c.on_lost = lost.append
+    try:
+        p = wc.AudioProxy(c, "noise_removal", "unused", call_timeout=0.5)
+        time.sleep(2.1)                                    # its own load is over
+        assert not c.loading()
+        with pytest.raises(WorkerError, match="did not answer configure"):
+            p.ch.call(p.id, "configure", [], {"hang": True}, 0.5, busy_timeout=0.05)
+        assert not c.alive() or c.proc.wait(5) is not None
+        assert lost == [c]                                 # whoever starts a new one is told, once
+        assert c.failure() == "the NVIDIA worker was stopped: the NVIDIA worker did not answer configure within 0.5 s"
+    finally:
+        c.stop()
+
+
+def test_a_worker_that_hangs_while_a_load_was_ending_is_ended_once_nothing_loads(tmp_path):
+    """A call given up as "behind a load" is not forgotten: when no load is in progress any more
+    and its answer still has not come within the usual time, the worker is stuck."""
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    try:
+        p = wc.AudioProxy(c, "noise_removal", "unused", call_timeout=0.5)
+        assert c.loading()                                 # its load ended a moment ago
+        with pytest.raises(Loading):
+            p.ch.call(p.id, "configure", [], {"hang": True}, 0.5, busy_timeout=0.05)
+        assert c.alive() and p.ch.owed
+        deadline = time.monotonic() + 10
+        with pytest.raises(WorkerError, match="did not answer configure within 0.5 s") as e:
+            while time.monotonic() < deadline:
+                try:
+                    p.process(np.zeros(480, np.float32))
+                except Loading:
+                    time.sleep(0.05)
+        assert not isinstance(e.value, Loading)
+        assert c.proc.wait(5) is not None
+    finally:
+        c.stop()
+
+
+def test_why_a_worker_stopped_is_read_from_its_own_part_of_the_log(tmp_path):
+    """The log is appended to by every worker. 1.1.20 gave "stack overflow in NVIDIA's code while
+    loading afx noise_and_echo_removal" as the reason for a worker it had ended itself: a line an
+    earlier version's worker had written weeks before."""
+    log_path = tmp_path / "worker.log"
+    log_path.write_text("12:00:00 loading afx noise_and_echo_removal\nWindows fatal exception: stack overflow\n")
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))
+    c = WorkerClient(spec, log_path)
+    c.start(timeout=60)
+    try:
+        p = wc.AudioProxy(c, "noise_removal", "unused")
+        with pytest.raises(WorkerError) as e:
+            p.configure({"crash": True})                   # the stand-in exits with code 3
+        assert "exit code 3" in str(e.value) and "stack overflow" not in str(e.value)
+        assert "stack overflow" not in c.failure()
+    finally:
+        c.stop()
+
+
+def test_the_service_starts_a_new_worker_when_one_is_lost(tmp_path):
+    """1.1.20: after the worker was gone the camera's effects kept its proxies, asked them again
+    every 20 s and got the same error, until the application was started again."""
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    changes = []
+    spec = lambda: LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))
+    svc = NvidiaService(spec, lambda: {"vfx": "unused", "ar": "unused", "afx": "unused"},
+                        on_change=lambda: changes.append(svc.state), log_path=tmp_path / "worker.log")
+    try:
+        svc.ensure_started()
+        deadline = time.monotonic() + 60
+        while svc.state != "ready" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        first, v = svc.client, svc.video()
+        f = _frame()
+        assert _until(lambda: v.matte(f)).shape == f.shape[:2]
+        first.proc.kill()                                  # the worker dies under the camera
+        with pytest.raises(WorkerError):
+            for _ in range(200):
+                v.matte(f)
+                time.sleep(0.01)
+        deadline = time.monotonic() + 60
+        while (svc.client is first or svc.state != "ready") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert svc.state == "ready" and svc.client is not first and svc.client.alive()
+        assert "failed" in changes and changes[-1] == "ready"                 # the pipelines were told both times
+        v2 = svc.video()
+        assert v2 is not v and _until(lambda: v2.matte(f)).shape == f.shape[:2]
+    finally:
+        svc.stop()
+
+
+def test_an_audio_block_behind_a_load_goes_through_a_stand_in_and_the_model_is_kept():
+    """A block of audio that NVIDIA's runtime does not answer in time, because it is loading a
+    model for another effect, is not a failed effect: 1.1.20 would have replaced NVIDIA's effect by
+    OpenBroadcast's for the rest of the session. The block goes through a stand-in, the effect
+    reports that, and the next block NVIDIA's runtime answers is NVIDIA's again."""
+    from openbroadcast.audio import effects as afx
+
+    class Nvidia:
+        backend, effect_id, latency, model_name = engines.NVIDIA, "noise_removal", 0, "denoiser_48k"
+        params: dict = {}
+        busy = False
+        closed = False
+
+        def process(self, x):
+            if self.busy:
+                raise Loading("NVIDIA's runtime is loading a model")
+            return x * 0.5
+
+        def close(self):
+            self.closed = True
+
+    chain = afx.AudioChain("microphone", allow_download=False, engine="nvidia", strict=True)
+    nv = Nvidia()
+    chain._effects, chain._active = {"noise_removal": nv}, [nv]
+    x = np.ones(480, np.float32)
+    assert np.allclose(chain.process(x), 0.5)
+    assert chain.backend_info()["noise_removal"]["engine"] == engines.NVIDIA
+    nv.busy = True
+    assert np.allclose(chain.process(x), 1.0)              # NVIDIA only: nothing stands in, the block passes
+    info = chain.backend_info()["noise_removal"]
+    assert info["engine"] != engines.NVIDIA and info.get("loading")           # and it does not say NVIDIA ran
+    assert chain._active == [nv] and not nv.closed         # the effect and its model are kept
+    nv.busy = False
+    assert np.allclose(chain.process(x), 0.5)              # answered again: NVIDIA's again
+    chain._standins[id(nv)][1] -= 3.0                      # two seconds later
+    assert chain.backend_info()["noise_removal"]["engine"] == engines.NVIDIA

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Optional
 
 import numpy as np
@@ -234,6 +235,10 @@ class UnavailableEffect:
         pass
 
 
+#: why an NVIDIA effect's block went through a stand-in
+BUSY_REASON = "NVIDIA's runtime is loading a model"
+
+
 class LoadingReason(str):
     """Why NVIDIA's effect is not running yet: its model is being loaded. The chain is rebuilt
     when it is in (the NVIDIA service's on_change)."""
@@ -326,6 +331,9 @@ class AudioChain:
         self._active: list = []
         self._lock = threading.Lock()
         self.bypass = False
+        #: what processes a block in an NVIDIA effect's place while NVIDIA's runtime is loading a
+        #: model for another effect and does not answer in time: by effect object, with when
+        self._standins: dict = {}
 
     def _combined(self, pair: tuple) -> Optional[object]:
         """NVIDIA's combined model for `pair`, built once; None if it cannot run (the two effects
@@ -400,6 +408,7 @@ class AudioChain:
                     close()
             self._effects = {}
             self._active = []
+            self._standins = {}
 
     @property
     def active_ids(self) -> list[str]:
@@ -417,6 +426,11 @@ class AudioChain:
         info = {}
         for eid, e in self._effects.items():
             if getattr(e, "backend", "") == engines.NVIDIA:
+                standin = self._standins.get(id(e))
+                if standin is not None and time.monotonic() - standin[1] < 2.0:
+                    # its blocks are going through the stand-in: say so, not "NVIDIA"
+                    info[eid] = engines.loading(BUSY_REASON, None if self.strict else "OpenBroadcast's model")
+                    continue
                 detail = getattr(e, "model_name", "")
                 if getattr(e, "covers", None):
                     detail += ", one model for noise and echo"
@@ -442,15 +456,46 @@ class AudioChain:
             chain = list(self._active)
         if self.bypass or not chain:
             return x
+        from ..core import engines
         y = x
         for e in chain:
             try:
                 y = e.process(y)
+            except engines.NotReady:
+                # NVIDIA's runtime is loading a model for another effect and did not answer in time
+                # for this block. Not a failure: the effect keeps its model and is asked again with
+                # the next block; this one goes through what the mode allows meanwhile.
+                y = self._stand_in(e).process(y)
             except Exception as err:  # noqa: BLE001
                 if getattr(e, "backend", "") != "nvidia-maxine":
                     raise
                 y = self._replace_failed(e, err).process(y)
         return y
+
+    def _stand_in(self, busy):
+        """What processes a block in place of an NVIDIA effect that is waiting for its runtime.
+        NVIDIA preferred: OpenBroadcast's model for each effect it covers, built the first time it
+        is needed. NVIDIA only: nothing (the block passes unchanged)."""
+        have = self._standins.get(id(busy))
+        if have is None:
+            ids = getattr(busy, "covers", None) or (busy.effect_id,)
+            params = getattr(busy, "params", None) or {}
+            effects = []
+            for eid in ids:
+                if self.strict:
+                    eff = UnavailableEffect(eid, LoadingReason(BUSY_REASON))
+                else:
+                    eff = _open_effect(eid, self.allow_download)
+                    eff.nvidia_fallback = LoadingReason(BUSY_REASON)
+                eff.configure(params)
+                eff.reset()
+                effects.append(eff)
+            log.info("%s: %s; %s meanwhile", ", ".join(ids), BUSY_REASON,
+                     "not processing" if self.strict else "OpenBroadcast's model")
+            have = [_Sequence(effects), 0.0]
+            self._standins[id(busy)] = have
+        have[1] = time.monotonic()
+        return have[0]
 
     def _replace_failed(self, failed, err: Exception):
         """NVIDIA's runtime failed mid-stream. NVIDIA preferred: OpenBroadcast's model takes over

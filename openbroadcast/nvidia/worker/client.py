@@ -14,6 +14,7 @@ of each effect, and again whenever a setting needed another model.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -44,6 +45,10 @@ class Loading(WorkerError, engines.NotReady):
     same connection. Not a failure: the same call works once the load is done."""
 
 
+class _BehindALoad(Exception):
+    """A call waited its short while and a model is being loaded in the worker."""
+
+
 #: after a load failed, how long until it is tried again (a frame asks many times a second)
 RETRY_LOAD_AFTER = 30.0
 #: how long a call that loads a model may take: the first load on a GPU translates and compiles the
@@ -53,6 +58,15 @@ OPEN_TIMEOUT = 900.0
 #: that takes longer is taken to be stuck in a GPU call and is ended
 FRAME_TIMEOUT = 3.0
 BLOCK_TIMEOUT = 0.5
+#: while a model is being loaded in the worker, how long a frame of video and a block of audio wait
+#: for their answer before going on without it. Loading takes the driver's locks for seconds at a
+#: time, and a call for another effect then waits behind it: that is not a stuck worker. On an
+#: RX 9070 XT (1.1.20) such a call took 250 ms on average and sometimes more than FRAME_TIMEOUT,
+#: after which the worker was ended, with every model in it.
+BUSY_FRAME_TIMEOUT = 0.05
+BUSY_BLOCK_TIMEOUT = 0.02
+#: after a call was given up that way, how long until that connection asks again
+BUSY_RETRY_AFTER = 1.0
 
 
 @dataclass
@@ -84,21 +98,42 @@ class Channel:
         self.lock = threading.Lock()
         self.shm: Optional[shared_memory.SharedMemory] = None
         self.broken: Optional[str] = None
+        #: an answer the worker still owes to a call that was given up while a model was loading;
+        #: it is read and dropped before the connection is used again
+        self.owed = False
+        self._quiet_until = 0.0
+        self._owed_what = ""
 
-    def request(self, msg: dict, timeout: float, wait: bool = True, before=None) -> dict:
+    def request(self, msg: dict, timeout: float, wait: bool = True, before=None, loading: bool = False,
+                busy_timeout: Optional[float] = None) -> dict:
         """`wait` False: if another request is in progress on this connection (a model being
         loaded), raise Loading instead of waiting for it. `before` runs once the connection is
-        this request's (it fills the shared block, which the request in progress was using)."""
+        this request's (it fills the shared block, which the request in progress was using).
+        `loading`: this request may load a model, and is counted as a load while it runs.
+        `busy_timeout`: how long this request waits while a load is in progress in the worker;
+        after that it raises Loading and its answer is dropped when it comes (None: `timeout`)."""
         if not self.lock.acquire(blocking=wait):
             raise Loading("NVIDIA's runtime is loading a model")
         try:
             if self.broken:
                 raise WorkerError(self.broken)
+            if self.owed:
+                self._settle(timeout)
             if before is not None:
                 msg = before() or msg
             try:
-                protocol.send(self.conn, msg)
-                reply = protocol.recv(self.conn, timeout)
+                if loading:
+                    with self.client.load():
+                        protocol.send(self.conn, msg)
+                        reply = protocol.recv(self.conn, timeout)
+                else:
+                    protocol.send(self.conn, msg)
+                    reply = self._answer(timeout, busy_timeout)
+            except _BehindALoad:
+                # not stuck: behind a load. The answer comes when the load lets it through.
+                self.owed, self._quiet_until = True, time.monotonic() + BUSY_RETRY_AFTER
+                self._owed_what = str(msg.get("method") or msg.get("op"))
+                raise Loading("NVIDIA's runtime is loading a model") from None
             except TimeoutError:
                 self.broken = (f"the NVIDIA worker did not answer {msg.get('method') or msg.get('op')} "
                                f"within {timeout:g} s")
@@ -106,12 +141,50 @@ class Channel:
                 raise WorkerError(self.broken) from None
             except (EOFError, OSError, ValueError) as e:
                 self.broken = self.client.failure(wait=2.0) or f"lost the NVIDIA worker: {type(e).__name__}"
+                self.client.lost()
                 raise WorkerError(self.broken) from None
             if not reply.get("ok"):
                 raise WorkerError(str(reply.get("error", "the worker refused the request")))
             return self._result(reply) if before is not None else reply
         finally:
             self.lock.release()
+
+    def _answer(self, timeout: float, busy_timeout: Optional[float]) -> dict:
+        """The reply, within `timeout`; or, with `busy_timeout`, _BehindALoad once that long has
+        passed and a model is being loaded in the worker (a load may begin while this waits)."""
+        if busy_timeout is None:
+            return protocol.recv(self.conn, timeout)
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if self.conn.poll(max(0.0, min(busy_timeout, left))):
+                return protocol.recv(self.conn, 0)
+            if self.client.loading():
+                raise _BehindALoad()
+            if left <= busy_timeout:
+                raise TimeoutError(f"no reply within {timeout:g} s")
+
+    def _settle(self, timeout: float) -> None:
+        """Drop the answer to a call that was given up, or raise Loading while it has not come (or
+        came a moment ago: the connection is left alone for BUSY_RETRY_AFTER after giving up).
+        Once nothing is being loaded any more, the answer is due within `timeout` like any other:
+        a worker that still owes it then is stuck, and is ended."""
+        try:
+            now = time.monotonic()
+            if now >= self._quiet_until and self.conn.poll(0):
+                protocol.recv(self.conn, 0)
+            else:
+                idle = self.client.idle_for()
+                if idle > timeout and now - self._quiet_until + BUSY_RETRY_AFTER > timeout:
+                    self.broken = f"the NVIDIA worker did not answer {self._owed_what} within {timeout:g} s"
+                    self.client.on_stall(self.broken)
+                    raise WorkerError(self.broken)
+                raise Loading("NVIDIA's runtime is loading a model")
+        except (EOFError, OSError, ValueError) as e:
+            self.broken = self.client.failure(wait=2.0) or f"lost the NVIDIA worker: {type(e).__name__}"
+            self.client.lost()
+            raise WorkerError(self.broken) from None
+        self.owed = False
 
     def _result(self, reply: dict) -> dict:
         """The arrays of a reply, copied out of the shared block while the connection is still
@@ -129,11 +202,12 @@ class Channel:
         return self.shm
 
     def open(self, kind: str, params: dict, timeout: float) -> tuple[int, dict]:
-        r = self.request({"op": "open", "kind": kind, "params": params}, timeout)
+        r = self.request({"op": "open", "kind": kind, "params": params}, timeout, loading=True)
         return int(r["id"]), r.get("info") or {}
 
     def call(self, oid: int, method: str, arrays=(), args=None, timeout: float = 5.0, out_bytes: int = 0,
-             all_arrays: bool = False, wait: bool = True):
+             all_arrays: bool = False, wait: bool = True, loading: bool = False,
+             busy_timeout: Optional[float] = None):
         arrays = [np.asarray(a) for a in arrays]
 
         def fill() -> dict:                    # with the connection held: the block is this call's
@@ -142,7 +216,8 @@ class Channel:
             return {"op": "call", "id": oid, "method": method, "shm": shm.name if shm else "",
                     "arrays": specs, "args": args or {}}
 
-        r = self.request({"op": "call", "method": method}, timeout, wait, before=fill)
+        r = self.request({"op": "call", "method": method}, timeout, wait, before=fill, loading=loading,
+                         busy_timeout=busy_timeout)
         got = r.get("_arrays")
         if got:
             return got if all_arrays else got[0]
@@ -184,6 +259,15 @@ class WorkerClient:
         self._channels: list[Channel] = []
         self._lock = threading.Lock()
         self.started_at = 0.0
+        self._loads = 0
+        self._load_ended = 0.0
+        self._count = threading.Lock()
+        self._stopped_why = ""
+        self._log_from = 0
+        #: called once, from the thread that found out, when the worker is gone without having been
+        #: asked to stop (the service starts a new one)
+        self.on_lost = None
+        self._lost_told = False
 
     # -- lifecycle ---------------------------------------------------------------------------------
     def start(self, timeout: float = 120.0) -> dict:
@@ -196,6 +280,11 @@ class WorkerClient:
             cmd = [*self.launch.command, "--address", self._address, "--family", self._family,
                    "--parent", str(os.getpid())]
             out = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
+            try:        # the log is appended to by every worker: this one's part starts here
+                self._log_from = self.log_path.stat().st_size if self.log_path else 0
+            except OSError:
+                self._log_from = 0
+            self._stopped_why, self._lost_told = "", False
             flags = 0x08000000 if sys.platform == "win32" else 0          # CREATE_NO_WINDOW
             log.info("starting the NVIDIA worker (%s): %s", self.launch.via, " ".join(cmd[:4]))
             self.proc = subprocess.Popen(cmd, env=env, cwd=self.launch.cwd, stdin=subprocess.DEVNULL,
@@ -232,6 +321,39 @@ class WorkerClient:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    # -- loads --------------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def load(self):
+        """Around a request that may load a model."""
+        with self._count:
+            self._loads += 1
+        try:
+            yield
+        finally:
+            with self._count:
+                self._loads -= 1
+                self._load_ended = time.monotonic()
+
+    def loading(self) -> bool:
+        """Whether a model is being loaded in the worker, or was until a moment ago (what was
+        queued behind the load is still being worked off then)."""
+        return self._loads > 0 or time.monotonic() - self._load_ended < 2.0
+
+    def idle_for(self) -> float:
+        """Seconds since the last load ended; 0 while one is in progress."""
+        return 0.0 if self._loads > 0 else time.monotonic() - self._load_ended
+
+    def lost(self) -> None:
+        """The worker is gone and nobody asked it to go: tell whoever starts a new one, once."""
+        with self._count:
+            if self._lost_told or self.on_lost is None:
+                return
+            self._lost_told = True
+        try:
+            self.on_lost(self)
+        except Exception:  # noqa: BLE001
+            log.exception("after the NVIDIA worker was lost")
+
     def failure(self, wait: float = 0.0) -> str:
         """Why the worker is gone, with the end of its log, or "" while it runs. `wait`: how long to
         give a process whose connection just closed to finish exiting."""
@@ -245,10 +367,14 @@ class WorkerClient:
         if self.proc.poll() is None:
             return ""
         code = self.proc.returncode
+        if self._stopped_why:               # ended here, not by a fault of its own
+            return f"the NVIDIA worker was stopped: {self._stopped_why}"
         tail = ""
         if self.log_path and self.log_path.is_file():
-            try:
-                lines = self.log_path.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            try:        # what this worker wrote: the file also holds every earlier worker's lines,
+                with open(self.log_path, "rb") as f:        # a crash of last week's among them
+                    f.seek(self._log_from)
+                    lines = f.read().decode("utf-8", errors="replace").strip().splitlines()
                 tail = crash_summary(lines) or " | ".join(lines[-3:])
             except OSError:
                 pass
@@ -260,7 +386,9 @@ class WorkerClient:
         it, and let the next request start a new one."""
         log.warning("%s; stopping the worker", why)
         if self.proc is not None and self.proc.poll() is None:
+            self._stopped_why = why
             self.proc.kill()
+        self.lost()
 
     def stop(self) -> None:
         with self._lock:
@@ -306,7 +434,7 @@ class AudioProxy:
         #: set by the service: called instead of closing, so a loaded model is kept for the next user
         self.release = None
         # the first frame may load and translate GPU code: wait for it here, not in the audio thread
-        self.ch.call(self.id, "process", [np.zeros(self.FRAME, np.float32)], {}, open_timeout)
+        self.ch.call(self.id, "process", [np.zeros(self.FRAME, np.float32)], {}, open_timeout, loading=True)
 
     def configure(self, params: dict) -> None:
         self.params = dict(params)
@@ -314,7 +442,10 @@ class AudioProxy:
                                                 if isinstance(v, (int, float, str, bool))}, 5.0)
 
     def process(self, x: np.ndarray) -> np.ndarray:
-        return self.ch.call(self.id, "process", [np.asarray(x, np.float32)], {}, self.call_timeout)
+        """Raises Loading when the worker is loading a model for another effect and does not answer
+        in time for this block; the next blocks then raise it at once until the worker has answered."""
+        return self.ch.call(self.id, "process", [np.asarray(x, np.float32)], {}, self.call_timeout,
+                            busy_timeout=BUSY_BLOCK_TIMEOUT)
 
     def reset(self) -> None:
         self.ch.call(self.id, "reset", [], {}, 5.0)
@@ -365,9 +496,10 @@ class _FrameProxy:
         args = args or {}
         if self.loaded(needs):
             return self.ch.call(self.id, method, arrays, args, self.frame_timeout, out_bytes, all_arrays,
-                                wait=self.wait_for_loads)
+                                wait=self.wait_for_loads,
+                                busy_timeout=None if self.wait_for_loads else BUSY_FRAME_TIMEOUT)
         if self.wait_for_loads:
-            r = self.ch.call(self.id, method, arrays, args, self.open_timeout, out_bytes, all_arrays)
+            r = self.ch.call(self.id, method, arrays, args, self.open_timeout, out_bytes, all_arrays, loading=True)
             self._seen.update(needs)
             return r
         missing = tuple(n for n in needs if n not in self._seen)
@@ -389,7 +521,7 @@ class _FrameProxy:
         t0 = time.monotonic()
         error: Optional[str] = "the load was interrupted"
         try:
-            self.ch.call(self.id, method, arrays, args, self.open_timeout, out_bytes, all_arrays)
+            self.ch.call(self.id, method, arrays, args, self.open_timeout, out_bytes, all_arrays, loading=True)
             error = None
         except WorkerError as e:
             error = str(e)

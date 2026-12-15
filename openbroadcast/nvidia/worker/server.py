@@ -46,6 +46,17 @@ def _fake_enabled() -> bool:
     return os.environ.get(FAKE_ENV) == "1"
 
 
+#: With OPENBROADCAST_WORKER_FAKE_BUSY=1 the stand-ins behave as NVIDIA's runtimes do under ZLUDA
+#: on a GPU: while one connection loads a "model", calls on the others wait behind it.
+_FAKE_BUSY = threading.Lock()
+
+
+def _behind_a_load() -> None:
+    if os.environ.get("OPENBROADCAST_WORKER_FAKE_BUSY") == "1":
+        with _FAKE_BUSY:
+            pass
+
+
 class _FakeAudio:
     model_name = "FAKE (transport test, not NVIDIA)"
     latency = 0
@@ -63,6 +74,7 @@ class _FakeAudio:
         self.gain = 0.5 * float(params.get("strength", 1.0))
 
     def process(self, x):
+        _behind_a_load()
         return np.asarray(x, np.float32) * self.gain
 
     def reset(self):
@@ -104,10 +116,13 @@ class _FakeVideo:
         self._frames += 1
         self._launched(f"fake_{key[0]}")
         if key not in self._loaded:
-            time.sleep(float(os.environ.get("OPENBROADCAST_WORKER_FAKE_LOAD", "0") or 0))
+            with _FAKE_BUSY:
+                time.sleep(float(os.environ.get("OPENBROADCAST_WORKER_FAKE_LOAD", "0") or 0))
             if key[0] == "matte" and key[-1] == 7:
                 raise RuntimeError("no model for mode 7")
             self._loaded.add(key)
+        else:
+            _behind_a_load()
 
     def matte(self, frame, mode=0):
         self._load("matte", frame.shape[:2], int(mode))
@@ -165,6 +180,7 @@ class _FakeVideo:
         return [(10.0, 20.0, 30.0, 40.0)]
 
     def eye_contact(self, frame):
+        _behind_a_load()
         self._launched("fake_eye_contact")
         return frame.copy()
 

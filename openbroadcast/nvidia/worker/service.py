@@ -13,8 +13,11 @@ code, which can take minutes; later loads take seconds.
 1.1.19 loaded three audio models before anything else was available: two and a half minutes on an
 RX 9070 XT during which every effect ran on OpenBroadcast's models, whatever was switched on.
 
-If the worker dies, requests raise with the reason; the service starts a new worker, at most three
-times in five minutes, so a runtime that crashes on start does not loop.
+If the worker dies, requests raise with the reason and the client tells the service (on_lost),
+which starts a new worker, at most three times in five minutes, so a runtime that crashes on start
+does not loop, and has the pipelines rebuilt around it. In 1.1.20 nothing did: a camera's effects
+kept the dead worker's proxies and ran on OpenBroadcast's models until the application was started
+again.
 """
 from __future__ import annotations
 
@@ -96,6 +99,7 @@ class NvidiaService:
             spec = self._launch()
             self.via = spec.via
             client = WorkerClient(spec, self._log_path)
+            client.on_lost = self._lost
             self.hello = client.start()
             log.info("NVIDIA worker started (%s): %s", spec.via, (self.hello or {}).get("cuda"))
             with self._lock:
@@ -110,6 +114,20 @@ class NvidiaService:
             reason = str(e) if isinstance(e, WorkerError) else f"{type(e).__name__}: {e}"
             self._set("failed", reason)
         self._on_change()
+
+    def _lost(self, client: WorkerClient) -> None:
+        """The worker went away under a call (it crashed, or was ended because it did not answer).
+        The effects' proxies are of no use any more and nothing would ask for new ones: start a
+        worker again here, and have the pipelines rebuilt around it. Not in the caller's thread,
+        which is the camera's or the microphone's."""
+        def again() -> None:
+            with self._lock:
+                if self.client is not client or self.state != "ready":
+                    return
+                self._set("failed", client.failure(wait=2.0) or "the NVIDIA worker stopped")
+            self._on_change()                     # the effects say why, and run as their mode says
+            self.ensure_started()
+        threading.Thread(target=again, name="nvidia-worker-lost", daemon=True).start()
 
     def stop(self) -> None:
         with self._lock:
@@ -188,6 +206,8 @@ class NvidiaService:
         if client is not None and proxy.ch.client is client and client.alive():
             try:
                 proxy.reset()
+            except Loading:                       # the worker is loading something else: the model
+                pass                              # is kept, and is reset when it is next used
             except WorkerError:
                 proxy.destroy()
                 return
