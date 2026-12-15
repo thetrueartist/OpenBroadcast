@@ -50,7 +50,9 @@ def prepare_python(folder: Path, crt: str) -> Path:
     if pth is None:
         sys.exit(f"{folder} is not an embeddable Python (no python3*._pth)")
     zipname = pth.name.replace("._pth", ".zip")
-    pth.write_text(f"{zipname}\n.\nLib\\site-packages\n{winpath(REPO)}\nimport site\n")
+    paths = f"{zipname}\n.\nLib\\site-packages\n{winpath(REPO)}\nimport site\n"
+    if pth.read_text() != paths:
+        pth.write_text(paths)
     if crt:
         for f in list(Path(crt).glob("ucrtbase.dll")) + list(Path(crt).glob("api-ms-win-crt-*.dll")):
             shutil.copy2(f, folder / f.name)
@@ -104,7 +106,12 @@ def main() -> int:
     (run / "mockcuda_dump").mkdir(parents=True)
     python = prepare_python(Path(a.python).resolve(), a.crt)
     common.build_driver(run)
-    shutil.copy2(run / "nvcuda.dll", python.parent / "nvcuda.dll")      # the worker finds it beside python.exe
+    # The worker finds the driver beside python.exe. Put there under another name and renamed: a
+    # worker of another run that has this folder's driver loaded keeps its own file (written over
+    # in place, that worker dies with no exit code the moment it touches a page of it).
+    beside = python.parent / f"nvcuda.dll.{os.getpid()}"
+    shutil.copy2(run / "nvcuda.dll", beside)
+    os.replace(beside, python.parent / "nvcuda.dll")
     env = common.wine_env({"MOCKCUDA_LOG": winpath(run / "mockcuda.log"), "MOCKCUDA_DUMP": winpath(run / "mockcuda_dump"),
                            "WINEDLLOVERRIDES": "ucrtbase=n,b", "PYTHONUNBUFFERED": "1"})
     for kind, folder in (("AFX", a.afx), ("VFX", a.vfx), ("AR", a.ar)):
