@@ -236,11 +236,48 @@ def test_the_hardware_test_pauses_nvidias_effects_and_exports_in_the_background(
     assert time.monotonic() - t0 < 1.0 and not d.share.isEnabled()         # the window is not held up
     d._export()                                                            # a second click starts nothing
     _wait(app, lambda: "Exporting: the report" in d.out.toPlainText())
+    assert not d.show_export.isEnabled()
     release.set()
-    _wait(app, lambda: opened)
+    _wait(app, lambda: d.show_export.isEnabled())
     assert threads == ["hardware-test-export"] and d.share.isEnabled()
     assert "Exported (home folder, user and computer names removed)" in d.out.toPlainText()
+    assert opened == []                                                    # no window opens by itself
+    d.show_export.click()
+    assert opened == [str(d.root)]
     d.reject()
+
+
+def test_preview_pictures_do_not_queue_up_behind_a_busy_interface(app):
+    """The camera's thread sent the interface a picture for the preview as a signal each, thirty
+    a second and 4 to 6 MB apiece. While the interface's thread was busy (1.1.22's export ran in
+    it) they waited in its queue without limit: a minute of that was all the memory the computer
+    had, and the computer went down. One picture waits, the latest."""
+    import threading
+    from types import SimpleNamespace
+    import numpy as np
+    from openbroadcast.ui.bridge import EngineBridge
+    b = EngineBridge(SimpleNamespace(subscribe=lambda fn: None, files=None, video=None))
+    b.max_fps = 1e9
+    shown = []
+    b.frame.connect(lambda img, raw: shown.append(img.pixelColor(0, 0).red()))
+
+    def camera(values):
+        for v in values:
+            b._on_frame(np.full((90, 160, 3), v, np.uint8), None, None)
+    t = threading.Thread(target=camera, args=(range(200),))
+    t.start()
+    t.join()                                               # the interface's thread did nothing meanwhile
+    assert shown == [] and b._latest is not None
+    app.processEvents()
+    assert shown == [199]                                  # one picture came of the two hundred: the last
+    assert b._latest is None
+    app.processEvents()
+    assert shown == [199]                                  # and nothing was waiting behind it
+    t = threading.Thread(target=camera, args=([7],))       # the preview goes on
+    t.start()
+    t.join()
+    app.processEvents()
+    assert shown == [199, 7]
 
 
 def _wait(app, cond, timeout=20.0):

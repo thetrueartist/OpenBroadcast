@@ -60,7 +60,12 @@ class ValidationDialog(QDialog):
                                  "reset and this application crashing. Your home folder, user name and computer "
                                  "name are removed."))
         self.share.clicked.connect(self._export)
-        for b in (self.start, self.again, self.report, self.share):
+        # the export is not opened in a window by itself: what happens after the last file is
+        # written is then only what the user asked for
+        self.show_export = QPushButton(tr("Show the export"))
+        self.show_export.setEnabled(False)
+        self.show_export.clicked.connect(self._show_export)
+        for b in (self.start, self.again, self.report, self.share, self.show_export):
             row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
@@ -150,7 +155,13 @@ class ValidationDialog(QDialog):
         self._exporting = False
         self.share.setEnabled((self.root / "report.md").is_file())
         if path:
+            self._export_path = path
             self.out.appendPlainText(tr("Exported (home folder, user and computer names removed): {path}", path=path))
+            self.show_export.setEnabled(True)
+
+    def _show_export(self) -> None:
+        path = getattr(self, "_export_path", "")
+        if path:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
 
     def reject(self) -> None:
