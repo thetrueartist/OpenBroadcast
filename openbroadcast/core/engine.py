@@ -239,23 +239,35 @@ class Engine:
             nvidia.set_factories()
             self.nvidia.stop()
 
-    def pause_nvidia(self, why: str) -> None:
-        """End NVIDIA's workers until resume_nvidia(). The hardware test measures this GPU with none
-        of the application's own work on it: in 1.1.22 the live effects took 40% of the GPU while
-        the test timed NVIDIA's models, and beside its own workers there were the application's
-        three, each with its models in GPU memory. The effects say why, and run as their mode says."""
-        if not modes.wants_nvidia(modes.mode(self.state.settings())):
-            return
+    def pause_effects(self, why: str) -> None:
+        """Nothing of the application's on the GPU until resume_effects(): the hardware test
+        measures this GPU alone. NVIDIA's workers are ended (in 1.1.22's test their effects took
+        40% of the GPU, and their models a third of its memory), and no effect is processed in
+        their place: in 1.1.24's test the workers were ended and the camera's effects went on,
+        on OpenBroadcast's own models, which run on the same GPU. The camera and the microphone
+        pass through unchanged meanwhile, and every effect says why."""
         self._nvidia_paused = why
-        self.nvidia.stop(why)
-        self._on_nvidia_change()
+        for route in (self.mic_route, self.speaker_route):
+            if route is not None:
+                route.chain.paused = why
+        if self.video is not None:
+            self.video.runner.paused = why
+        if modes.wants_nvidia(modes.mode(self.state.settings())):
+            self.nvidia.stop(why)
+        self.emit("nvidia", self.nvidia.status())
 
-    def resume_nvidia(self) -> None:
-        if self._nvidia_paused:
-            self._nvidia_paused = ""
-            if self.started:
-                self._apply_nvidia()
-                self._on_nvidia_change()
+    def resume_effects(self) -> None:
+        if not self._nvidia_paused:
+            return
+        self._nvidia_paused = ""
+        for route in (self.mic_route, self.speaker_route):
+            if route is not None:
+                route.chain.paused = ""
+        if self.video is not None:
+            self.video.runner.paused = ""
+        if self.started:
+            self._apply_nvidia()
+            self._on_nvidia_change()
 
     def _on_nvidia_change(self, kind: Optional[str] = None) -> None:
         """A worker became ready, failed or restarted, or an audio model was loaded: rebuild the

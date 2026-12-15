@@ -197,8 +197,8 @@ def test_the_hardware_test_pauses_nvidias_effects_and_exports_in_the_background(
     from openbroadcast.ui import theme, validation_dialog
     from openbroadcast.ui.validation_dialog import ValidationDialog
     order = []
-    monkeypatch.setattr(engine, "pause_nvidia", lambda why: order.append(("pause", why)), raising=False)
-    monkeypatch.setattr(engine, "resume_nvidia", lambda: order.append(("resume",)), raising=False)
+    monkeypatch.setattr(engine, "pause_effects", lambda why: order.append(("pause", why)), raising=False)
+    monkeypatch.setattr(engine, "resume_effects", lambda: order.append(("resume",)), raising=False)
 
     class Run:
         state: dict = {}

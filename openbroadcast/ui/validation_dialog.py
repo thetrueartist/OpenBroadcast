@@ -36,8 +36,9 @@ class ValidationDialog(QDialog):
                                "them, the translator's test kernels, each installed NVIDIA model, and the app's own "
                                "audio and video pipelines in NVIDIA only mode. It measures latency, GPU load and "
                                "memory, and writes a report. Close other GPU-heavy programs first. An interrupted "
-                               "run continues where it stopped. NVIDIA's effects are paused while it runs, so "
-                               "that it measures this GPU with nothing else on it."), "Muted", wrap=True))
+                               "run continues where it stopped. Every effect is paused while it runs (the "
+                               "camera and the microphone pass through unchanged), so that it measures this "
+                               "GPU with nothing else on it."), "Muted", wrap=True))
         self.trace = QCheckBox(tr("Record every CUDA call NVIDIA's runtimes make (ZLUDA trace): slower, for "
                                   "finding out why something fails. The export includes a summary of it, "
                                   "without NVIDIA's code."))
@@ -102,10 +103,11 @@ class ValidationDialog(QDialog):
         if self.trace.isChecked():
             settings["zluda_trace"] = str(runner.trace_dir())
 
-        # The application's own NVIDIA workers are ended for the test and started again after it:
-        # their effects took 40% of the GPU during 1.1.22's test, and their models a third of its
-        # memory. The test's workers are its own, so a crash in one leaves the application running.
-        pause = getattr(self.engine, "pause_nvidia", None)
+        # The application's effects are paused for the test and go on after it, NVIDIA's workers
+        # ended and started again: their effects took 40% of the GPU during 1.1.22's test, and
+        # OpenBroadcast's own models, standing in for them, 13% during 1.1.24's. The test's workers
+        # are its own, so a crash in one leaves the application running.
+        pause = getattr(self.engine, "pause_effects", None)
         if pause is not None:
             pause(tr("paused while the hardware test runs"))
 
@@ -115,7 +117,7 @@ class ValidationDialog(QDialog):
             except Exception as e:  # noqa: BLE001
                 self.line.emit(f"error: {type(e).__name__}: {e}")
             finally:
-                resume = getattr(self.engine, "resume_nvidia", None)
+                resume = getattr(self.engine, "resume_effects", None)
                 if resume is not None:
                     try:
                         resume()

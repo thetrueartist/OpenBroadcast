@@ -180,6 +180,9 @@ class _RuntimeWorker:
                     p.close()
             self._video = self._ar = None
             if self.client is not None:
+                # a call that was under way is told the worker was stopped, and why: not "the
+                # worker stopped with exit code 1", which reads as a crash
+                self.client._stopped_why = why or "the engine was switched off"
                 self.client.stop()
             self.client = None
             self._epoch += 1                      # a start in progress ends what it starts

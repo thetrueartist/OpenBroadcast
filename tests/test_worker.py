@@ -284,20 +284,34 @@ def test_a_change_of_one_runtimes_worker_rebuilds_only_its_effects(tmp_path):
     assert done == ["audio reloaded", ("audio", catalog.MICROPHONE), "video"]
 
 
-def test_the_engine_is_paused_for_the_hardware_test_and_says_so(tmp_path):
-    """The hardware test times NVIDIA's models on this GPU. The application's own workers are ended
-    for it (in 1.1.22 their effects took 40% of the GPU meanwhile) and started again after; while
-    they are off, an effect is told why, not that the worker failed."""
+def test_every_effect_is_paused_for_the_hardware_test_and_says_so(tmp_path):
+    """The hardware test times NVIDIA's models on this GPU, alone. In 1.1.22's test the
+    application's NVIDIA effects took 40% of the GPU meanwhile. 1.1.24 ended their workers for
+    the test, and the camera's effects went on, on OpenBroadcast's own models, which run on the
+    same GPU: 13% of it. Nothing is processed while the test runs: the camera and the microphone
+    pass through, every effect says why, and afterwards all of it comes back."""
     from types import SimpleNamespace
-    from openbroadcast.core import modes
+    from openbroadcast.audio.effects import AudioChain
+    from openbroadcast.core import catalog, modes
     from openbroadcast.core.engine import Engine
     from openbroadcast.nvidia.worker.service import NvidiaService
+    from openbroadcast.video.pipeline import EffectRunner
     svc = NvidiaService(_spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None}, log_path=tmp_path / "w.log")
-    changes = []
-    eng = SimpleNamespace(nvidia=svc, started=True, _nvidia_paused="",
+    chain = AudioChain(catalog.MICROPHONE, allow_download=False, engine="openbroadcast")
+    chain.update({"noise_removal": {"strength": 1.0}})
+    runner = EffectRunner(realtime=True)
+    runner.update({"vignette": {}})
+    x = (np.random.default_rng(1).standard_normal(480) * 0.1).astype(np.float32)
+    frame = np.full((72, 128, 3), 200, np.uint8)
+    assert not np.array_equal(chain.process(x), x) and not np.array_equal(runner.process(frame)[0], frame)
+    changes, events = [], []
+    eng = SimpleNamespace(nvidia=svc, started=True, _nvidia_paused="", emit=lambda *a: events.append(a[0]),
+                          mic_route=SimpleNamespace(chain=chain), speaker_route=None,
+                          video=SimpleNamespace(runner=runner),
                           state=SimpleNamespace(settings=lambda: {"inference_mode": modes.NVIDIA_PREFERRED}),
                           _on_nvidia_change=lambda kind=None: changes.append(svc.state))
     eng._apply_nvidia = lambda: Engine._apply_nvidia(eng)
+    why = "paused while the hardware test runs"
     try:
         Engine._apply_nvidia(eng)
         deadline = time.monotonic() + 60
@@ -305,28 +319,44 @@ def test_the_engine_is_paused_for_the_hardware_test_and_says_so(tmp_path):
             time.sleep(0.05)
         assert svc.state == "ready"
         clients = list(svc.clients.values())
-        Engine.pause_nvidia(eng, "paused while the hardware test runs")
-        assert svc.state == "off" and svc.detail == "paused while the hardware test runs"
-        assert not any(c.alive() for c in clients) and changes == ["off"]
-        with pytest.raises(WorkerError, match="paused while the hardware test runs"):
+        Engine.pause_effects(eng, why)
+        assert svc.state == "off" and svc.detail == why and events == ["nvidia"]
+        assert not any(c.alive() for c in clients)
+        # a call that was under way when they were ended is told that, not "stopped with exit code 1"
+        assert all(c.failure() == f"the NVIDIA worker was stopped: {why}" for c in clients)
+        with pytest.raises(WorkerError, match=why):
             svc.video()
-        with pytest.raises(WorkerError, match="paused while the hardware test runs"):
+        with pytest.raises(WorkerError, match=why):
             svc.audio("noise_removal")
+        # and nothing stands in: the block and the frame pass as they came, and each effect says why
+        assert chain.process(x) is x
+        out, alpha = runner.process(frame)
+        assert out is frame and alpha is None
+        assert chain.backend_info()["noise_removal"]["loading"] == why
+        assert runner.engine_info()["vignette"]["loading"] == why
         Engine._apply_nvidia(eng)                          # a setting changed meanwhile: still paused
         assert svc.state == "off"
-        Engine.resume_nvidia(eng)
+        Engine.resume_effects(eng)
         while svc.state != "ready" and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert svc.state == "ready" and svc.detail != "paused while the hardware test runs"
+        assert svc.state == "ready" and svc.detail != why
         assert svc.video() is not None
-        Engine.resume_nvidia(eng)                          # once is enough
+        assert not np.array_equal(chain.process(x), x) and not np.array_equal(runner.process(frame)[0], frame)
+        assert "loading" not in chain.backend_info()["noise_removal"] and "loading" not in runner.engine_info()["vignette"]
+        n = len(changes)
+        Engine.resume_effects(eng)                         # once is enough
+        assert len(changes) == n
     finally:
         svc.stop()
-    # open models only: there is nothing to pause, and nothing is started afterwards
-    off = SimpleNamespace(nvidia=SimpleNamespace(stop=lambda why="": 1 / 0), _nvidia_paused="", started=True,
-                          state=SimpleNamespace(settings=lambda: {"inference_mode": modes.OPEN_ONLY}))
-    Engine.pause_nvidia(off, "x")
-    assert off._nvidia_paused == ""
+    # open models only: no worker to end, and its effects are paused all the same (they are on the GPU too)
+    off = SimpleNamespace(nvidia=SimpleNamespace(stop=lambda why="": 1 / 0, status=lambda: {}), _nvidia_paused="",
+                          started=True, emit=lambda *a: None, mic_route=SimpleNamespace(chain=chain), speaker_route=None,
+                          video=None, state=SimpleNamespace(settings=lambda: {"inference_mode": modes.OPEN_ONLY}),
+                          _apply_nvidia=lambda: None, _on_nvidia_change=lambda kind=None: None)
+    Engine.pause_effects(off, why)
+    assert chain.process(x) is x
+    Engine.resume_effects(off)
+    assert chain.paused == "" and not np.array_equal(chain.process(x), x)
 
 
 def test_the_translators_log_is_cut_when_it_has_grown(tmp_path):

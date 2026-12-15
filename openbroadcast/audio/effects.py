@@ -331,6 +331,8 @@ class AudioChain:
         self._active: list = []
         self._lock = threading.Lock()
         self.bypass = False
+        #: why nothing is processed for now ("" when it is): the hardware test has the GPU to itself
+        self.paused = ""
         #: what processes a block in an NVIDIA effect's place while NVIDIA's runtime is loading a
         #: model for another effect and does not answer in time: by effect object, with when
         self._standins: dict = {}
@@ -424,6 +426,8 @@ class AudioChain:
         names = {"deepfilternet3": "DeepFilterNet3", "spectral": "spectral denoiser",
                  "neural": "neural echo removal", "dsp": "DSP echo removal"}
         info = {}
+        if self.paused:                         # nothing ran, whichever engine each effect has
+            return {eid: engines.loading(self.paused) for eid in self._effects}
         for eid, e in self._effects.items():
             if getattr(e, "backend", "") == engines.NVIDIA:
                 standin = self._standins.get(id(e))
@@ -454,7 +458,7 @@ class AudioChain:
     def process(self, x: np.ndarray) -> np.ndarray:
         with self._lock:
             chain = list(self._active)
-        if self.bypass or not chain:
+        if self.bypass or self.paused or not chain:
             return x
         from ..core import engines
         y = x
