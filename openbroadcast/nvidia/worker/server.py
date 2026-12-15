@@ -92,6 +92,7 @@ class _FakeVideo:
 
     def __init__(self, runtime: str):
         self._loaded: set = set()
+        self._warm: set = set()
         self._frames = 0
 
     _launches: dict = {}
@@ -121,6 +122,12 @@ class _FakeVideo:
             if key[0] == "matte" and key[-1] == 7:
                 raise RuntimeError("no model for mode 7")
             self._loaded.add(key)
+        elif key not in self._warm and os.environ.get("OPENBROADCAST_WORKER_FAKE_WARMUP"):
+            # the first frame through a model that has just loaded: seconds on a GPU, during which
+            # every other call waits (and nothing is "loading" any more)
+            self._warm.add(key)
+            with _FAKE_BUSY:
+                time.sleep(float(os.environ["OPENBROADCAST_WORKER_FAKE_WARMUP"]))
         else:
             _behind_a_load()
 

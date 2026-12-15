@@ -54,10 +54,18 @@ RETRY_LOAD_AFTER = 30.0
 #: how long a call that loads a model may take: the first load on a GPU translates and compiles the
 #: model's GPU code. (The offline runs on a CPU, compat/mockcuda, raise it.)
 OPEN_TIMEOUT = 900.0
-#: how long a frame of video and a block of audio may take once their models are loaded; a worker
-#: that takes longer is taken to be stuck in a GPU call and is ended
+#: how long a frame of video and a block of audio wait for their answer once their models are
+#: loaded. An answer that takes longer is late, not lost: the call is given up (Loading), the effect
+#: carries on as its mode says, and the answer is dropped when it comes.
 FRAME_TIMEOUT = 3.0
 BLOCK_TIMEOUT = 0.5
+#: A worker is taken to be stuck in a GPU call, and ended, when it has owed an answer for this long
+#: and no model was loaded in that time. It is ended with every model in it, and loading them all
+#: again takes a minute, so this is for a worker that is really stuck. On an RX 9070 XT (1.1.21) a
+#: block of audio waited more than BLOCK_TIMEOUT behind another effect's first frames six times in
+#: a morning, each just after that effect's model had loaded; the worker was ended each time, and
+#: every effect loaded its model again.
+STUCK_AFTER = 30.0
 #: while a model is being loaded in the worker, how long a frame of video and a block of audio wait
 #: for their answer before going on without it. Loading takes the driver's locks for seconds at a
 #: time, and a call for another effect then waits behind it: that is not a stuck worker. On an
@@ -103,6 +111,7 @@ class Channel:
         self.owed = False
         self._quiet_until = 0.0
         self._owed_what = ""
+        self._owed_since = 0.0
 
     def request(self, msg: dict, timeout: float, wait: bool = True, before=None, loading: bool = False,
                 busy_timeout: Optional[float] = None) -> dict:
@@ -118,9 +127,12 @@ class Channel:
             if self.broken:
                 raise WorkerError(self.broken)
             if self.owed:
-                self._settle(timeout)
+                # a call that loads a model waits for the answer that is owed (it is in no hurry,
+                # and "busy" is not a reason for a load to fail); any other is told to come back
+                self._settle(timeout if loading else None)
             if before is not None:
                 msg = before() or msg
+            sent = time.monotonic()
             try:
                 if loading:
                     with self.client.load():
@@ -131,14 +143,18 @@ class Channel:
                     reply = self._answer(timeout, busy_timeout)
             except _BehindALoad:
                 # not stuck: behind a load. The answer comes when the load lets it through.
-                self.owed, self._quiet_until = True, time.monotonic() + BUSY_RETRY_AFTER
-                self._owed_what = str(msg.get("method") or msg.get("op"))
+                self._owe(msg, sent)
                 raise Loading("NVIDIA's runtime is loading a model") from None
             except TimeoutError:
-                self.broken = (f"the NVIDIA worker did not answer {msg.get('method') or msg.get('op')} "
-                               f"within {timeout:g} s")
-                self.client.on_stall(self.broken)
-                raise WorkerError(self.broken) from None
+                if loading:
+                    self.broken = (f"the NVIDIA worker did not answer {msg.get('method') or msg.get('op')} "
+                                   f"within {timeout:g} s")
+                    self.client.on_stall(self.broken)
+                    raise WorkerError(self.broken) from None
+                # late: behind another effect's work on the GPU (its first frames after a load take
+                # seconds). Not a reason to end the worker; _settle ends one that never answers.
+                self._owe(msg, sent)
+                raise Loading("NVIDIA's runtime is busy with another effect") from None
             except (EOFError, OSError, ValueError) as e:
                 self.broken = self.client.failure(wait=2.0) or f"lost the NVIDIA worker: {type(e).__name__}"
                 self.client.lost()
@@ -164,27 +180,39 @@ class Channel:
             if left <= busy_timeout:
                 raise TimeoutError(f"no reply within {timeout:g} s")
 
-    def _settle(self, timeout: float) -> None:
+    def _owe(self, msg: dict, since: float) -> None:
+        self.owed, self._quiet_until = True, time.monotonic() + BUSY_RETRY_AFTER
+        self._owed_what, self._owed_since = str(msg.get("method") or msg.get("op")), since
+
+    def _settle(self, wait: Optional[float] = None) -> None:
         """Drop the answer to a call that was given up, or raise Loading while it has not come (or
         came a moment ago: the connection is left alone for BUSY_RETRY_AFTER after giving up).
-        Once nothing is being loaded any more, the answer is due within `timeout` like any other:
-        a worker that still owes it then is stuck, and is ended."""
+        With `wait`, wait that long for it instead. A worker that has owed the answer for
+        STUCK_AFTER, with no model loaded in that time, is stuck, and is ended."""
         try:
             now = time.monotonic()
-            if now >= self._quiet_until and self.conn.poll(0):
+            if wait is not None:
+                try:
+                    protocol.recv(self.conn, wait)
+                except TimeoutError:
+                    self._stuck(wait)
+            elif now >= self._quiet_until and self.conn.poll(0):
                 protocol.recv(self.conn, 0)
             else:
-                idle = self.client.idle_for()
-                if idle > timeout and now - self._quiet_until + BUSY_RETRY_AFTER > timeout:
-                    self.broken = f"the NVIDIA worker did not answer {self._owed_what} within {timeout:g} s"
-                    self.client.on_stall(self.broken)
-                    raise WorkerError(self.broken)
-                raise Loading("NVIDIA's runtime is loading a model")
+                if now - self._owed_since > STUCK_AFTER and self.client.idle_for() > STUCK_AFTER:
+                    self._stuck(now - self._owed_since)
+                raise Loading("NVIDIA's runtime is busy with another effect"
+                              if self.client.idle_for() > 2.0 else "NVIDIA's runtime is loading a model")
         except (EOFError, OSError, ValueError) as e:
             self.broken = self.client.failure(wait=2.0) or f"lost the NVIDIA worker: {type(e).__name__}"
             self.client.lost()
             raise WorkerError(self.broken) from None
         self.owed = False
+
+    def _stuck(self, seconds: float) -> None:
+        self.broken = f"the NVIDIA worker did not answer {self._owed_what} for {seconds:.0f} s"
+        self.client.on_stall(self.broken)
+        raise WorkerError(self.broken)
 
     def _result(self, reply: dict) -> dict:
         """The arrays of a reply, copied out of the shared block while the connection is still

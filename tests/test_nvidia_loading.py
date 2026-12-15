@@ -472,28 +472,44 @@ def test_a_call_behind_another_effects_load_does_not_end_the_worker(busy_client,
     v.close()
 
 
-def test_a_worker_that_does_not_answer_with_nothing_loading_is_still_ended(tmp_path):
+def test_a_worker_that_never_answers_is_ended_but_not_for_being_late(tmp_path, monkeypatch):
+    """A call that is not answered within its time is late: it is given up and its answer dropped
+    when it comes. A worker that has owed an answer for STUCK_AFTER with nothing loading is stuck,
+    and that one is ended (here after a second; the application gives it thirty)."""
+    monkeypatch.setattr(wc, "STUCK_AFTER", 1.0)
     spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))
     c = WorkerClient(spec, tmp_path / "worker.log")
     c.start(timeout=60)
     lost = []
     c.on_lost = lost.append
     try:
-        p = wc.AudioProxy(c, "noise_removal", "unused", call_timeout=0.5)
+        p = wc.AudioProxy(c, "noise_removal", "unused", call_timeout=0.3)
         time.sleep(2.1)                                    # its own load is over
         assert not c.loading()
-        with pytest.raises(WorkerError, match="did not answer configure"):
-            p.ch.call(p.id, "configure", [], {"hang": True}, 0.5, busy_timeout=0.05)
-        assert not c.alive() or c.proc.wait(5) is not None
+        t0 = time.monotonic()
+        with pytest.raises(Loading, match="busy"):         # late: given up, the worker left alone
+            p.ch.call(p.id, "configure", [], {"hang": True}, 0.3, busy_timeout=0.05)
+        assert c.alive() and p.ch.owed and lost == []
+        with pytest.raises(WorkerError, match="did not answer configure for") as e:
+            while time.monotonic() - t0 < 10:
+                try:
+                    p.process(np.zeros(480, np.float32))
+                except Loading:
+                    assert c.alive() or time.monotonic() - t0 >= 1.0
+                    time.sleep(0.05)
+        assert not isinstance(e.value, Loading)
+        assert 1.0 <= time.monotonic() - t0 < 5
+        assert c.proc.wait(5) is not None
         assert lost == [c]                                 # whoever starts a new one is told, once
-        assert c.failure() == "the NVIDIA worker was stopped: the NVIDIA worker did not answer configure within 0.5 s"
+        assert c.failure().startswith("the NVIDIA worker was stopped: the NVIDIA worker did not answer configure for")
     finally:
         c.stop()
 
 
-def test_a_worker_that_hangs_while_a_load_was_ending_is_ended_once_nothing_loads(tmp_path):
-    """A call given up as "behind a load" is not forgotten: when no load is in progress any more
-    and its answer still has not come within the usual time, the worker is stuck."""
+def test_a_worker_that_hangs_while_a_load_was_ending_is_ended_once_nothing_loads(tmp_path, monkeypatch):
+    """A call given up as "behind a load" is not forgotten: when no load has been in progress for
+    STUCK_AFTER and its answer still has not come, the worker is stuck."""
+    monkeypatch.setattr(wc, "STUCK_AFTER", 1.0)
     spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))
     c = WorkerClient(spec, tmp_path / "worker.log")
     c.start(timeout=60)
@@ -504,7 +520,7 @@ def test_a_worker_that_hangs_while_a_load_was_ending_is_ended_once_nothing_loads
             p.ch.call(p.id, "configure", [], {"hang": True}, 0.5, busy_timeout=0.05)
         assert c.alive() and p.ch.owed
         deadline = time.monotonic() + 10
-        with pytest.raises(WorkerError, match="did not answer configure within 0.5 s") as e:
+        with pytest.raises(WorkerError, match="did not answer configure for") as e:
             while time.monotonic() < deadline:
                 try:
                     p.process(np.zeros(480, np.float32))
@@ -514,6 +530,81 @@ def test_a_worker_that_hangs_while_a_load_was_ending_is_ended_once_nothing_loads
         assert c.proc.wait(5) is not None
     finally:
         c.stop()
+
+
+# -- 1.1.21 on an RX 9070 XT: a block of audio behind another effect's first frames ended the worker
+
+@pytest.fixture
+def warming_client(tmp_path):
+    """A worker in which the first frame through a model that has just loaded takes 1.5 s, and
+    every other call waits meanwhile: nothing is loading, and the worker is not stuck."""
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),
+                                          "OPENBROADCAST_WORKER_FAKE_LOAD": "0.2",
+                                          "OPENBROADCAST_WORKER_FAKE_BUSY": "1",
+                                          "OPENBROADCAST_WORKER_FAKE_WARMUP": "1.5"}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    yield c
+    c.stop()
+
+
+def test_a_block_of_audio_behind_another_effects_first_frames_does_not_end_the_worker(warming_client):
+    """Six times in a morning: an effect was switched on, its model loaded, and within two seconds
+    "the NVIDIA worker did not answer process within 0.5 s; stopping the worker". The audio effect
+    had waited half a second behind the new model's first frames. The worker was ended, started
+    again, and every effect loaded its model again. The block is late, not lost."""
+    c = warming_client
+    audio = wc.AudioProxy(c, "noise_removal", "unused")              # the application's own limits
+    v = VideoProxy(c, "unused")
+    f, block = _frame(), np.ones(480, np.float32)
+    assert np.allclose(audio.process(block), 0.5)
+    assert v.matte(f).shape == f.shape[:2]                           # the model loads (0.2 s)
+    time.sleep(2.1)                                                  # and nothing is loading any more
+    assert not c.loading()
+    pid = c.proc.pid
+    first_frame = threading.Thread(target=v.matte, args=(f,))        # its first frame: 1.5 s on the GPU
+    first_frame.start()
+    time.sleep(0.2)
+    t0 = time.perf_counter()
+    with pytest.raises(Loading, match="busy"):
+        audio.process(block)                                         # waits its half second, and gives up
+    assert 0.4 < time.perf_counter() - t0 < 1.0
+    for _ in range(20):                                              # the next blocks do not wait at all
+        t = time.perf_counter()
+        with pytest.raises(Loading):
+            audio.process(block)
+        assert time.perf_counter() - t < 0.05
+    assert c.alive() and c.proc.pid == pid and not c._stopped_why
+    first_frame.join(10)
+    assert np.allclose(_until(lambda: audio.process(block)), 0.5)    # answered again, by the same worker
+    assert c.alive() and c.proc.pid == pid and not audio.ch.broken
+    assert v.matte(f).shape == f.shape[:2] and v.loaded((v._needs_matte(f, 0),))   # nothing loaded again
+    audio.close()
+    v.close()
+
+
+def test_a_model_asked_for_while_an_answer_is_owed_waits_for_it_and_loads(warming_client, caplog):
+    """"NVIDIA's GreenScreen did not load after 0.0 s: NVIDIA's runtime is loading a model": a load
+    that found an answer still owed on its connection failed on the spot, and the effect ran on
+    OpenBroadcast's model for the next half minute. A load is in no hurry: it waits."""
+    c = warming_client
+    v = VideoProxy(c, "unused", wait_for_loads=False, frame_timeout=0.3)
+    f = _frame()
+    with pytest.raises(Loading):
+        v.matte(f)                                                   # loads in the background
+    deadline = time.monotonic() + 30
+    while not v.loaded((v._needs_matte(f, 0),)) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(2.1)                                                  # loaded, and nothing is loading
+    with pytest.raises(Loading, match="busy"):
+        v.matte(f)                                                   # its first frame is late: owed
+    assert v.ch.owed
+    with caplog.at_level("WARNING"):
+        out = _until(lambda: v.denoise(f, 1.0))                      # another model, on the same connection
+    assert out.shape == f.shape
+    assert v._failed == {} and not any("did not load" in r.getMessage() for r in caplog.records)
+    assert c.alive() and not c._stopped_why
+    v.close()
 
 
 def test_why_a_worker_stopped_is_read_from_its_own_part_of_the_log(tmp_path):
@@ -614,7 +705,10 @@ def test_an_evening_with_the_camera_on(tmp_path):
     from openbroadcast.nvidia.worker.service import NvidiaService
     spec = lambda: LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),
                                                   "OPENBROADCAST_WORKER_FAKE_LOAD": "1.0",
-                                                  "OPENBROADCAST_WORKER_FAKE_BUSY": "1"}, str(ROOT))
+                                                  "OPENBROADCAST_WORKER_FAKE_BUSY": "1",
+                                                  # 1.1.21: and the first frame through a model takes
+                                                  # longer than a block of audio waits
+                                                  "OPENBROADCAST_WORKER_FAKE_WARMUP": "0.8"}, str(ROOT))
     runner = EffectRunner(realtime=True)
     runner.hub.nvidia_requested = runner.hub.strict = True       # NVIDIA only: nothing else may run
 
@@ -624,10 +718,29 @@ def test_an_evening_with_the_camera_on(tmp_path):
                 setter(get())
             except WorkerError:
                 setter(None)
-    svc = NvidiaService(spec, lambda: {"vfx": "unused", "ar": "unused"}, on_change=rebuilt,
+    svc = NvidiaService(spec, lambda: {"vfx": "unused", "ar": "unused", "afx": "unused"}, on_change=rebuilt,
                         log_path=tmp_path / "worker.log")
     f = _frame()
     slowest = [0.0]
+    microphone = {"proxy": None, "client": None, "blocks": 0, "answered": 0}
+    block = np.ones(480, np.float32)
+
+    def audio_block() -> None:
+        """The microphone's noise removal, a block with every frame, through the same worker."""
+        if microphone["proxy"] is None or microphone["client"] is not svc.client:
+            try:
+                microphone["proxy"], microphone["client"] = svc.audio("noise_removal"), svc.client
+            except WorkerError:
+                return
+        microphone["blocks"] += 1
+        try:
+            microphone["proxy"].process(block)
+            microphone["answered"] += 1
+        except Loading as e:
+            microphone["last"] = f"Loading: {e}"
+        except WorkerError as e:
+            microphone["last"] = f"WorkerError: {e}"
+            microphone["proxy"] = None
 
     def frames(seconds: float, until=None) -> None:
         end = time.monotonic() + seconds
@@ -635,6 +748,7 @@ def test_an_evening_with_the_camera_on(tmp_path):
             t = time.perf_counter()
             runner.process(f.copy())
             slowest[0] = max(slowest[0], time.perf_counter() - t)
+            audio_block()
             if until is not None and until():
                 return
             time.sleep(0.005)
@@ -653,7 +767,12 @@ def test_an_evening_with_the_camera_on(tmp_path):
         runner.update({"auto_frame": {"zoom": 0.5}, "video_noise_removal": {"strength": 0.8},
                        "background_blur": {"strength": 0.7}})
         frames(30, lambda: on_nvidia("auto_frame", "video_noise_removal", "background_blur"))
+        frames(4)                                                # the loads are over: the camera runs on
         assert svc.client is first and first.alive() and not first._stopped_why    # nobody ended the worker
+        # nor did the microphone: its blocks waited behind the loads and the first frames, went
+        # through unanswered meanwhile, and are answered by the same worker now
+        assert microphone["client"] is first and microphone["answered"] > 20, (
+            microphone.get("last"), microphone["blocks"], microphone["answered"])
         first.proc.kill()                                        # and then it dies under the camera
         frames(60, lambda: svc.client is not first and on_nvidia("auto_frame", "video_noise_removal", "background_blur"))
         assert svc.client.alive()
