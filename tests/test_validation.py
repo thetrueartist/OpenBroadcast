@@ -285,6 +285,45 @@ def test_the_performance_stage_times_what_a_user_switches_on(tmp_path, setup, mo
     assert "## performance" in report and "| background_blur_180p | not hardware evidence" in report
 
 
+@pytest.mark.parametrize("single", [False, True])
+def test_the_performance_stage_runs_eye_contact_in_a_worker_of_its_own_as_the_application_does(
+        tmp_path, setup, monkeypatch, single):
+    """The application has a worker process for each of NVIDIA's runtimes: eye contact beside a
+    video effect is two processes sharing the GPU, and that is what is timed. Set to one process,
+    it is timed in one."""
+    monkeypatch.setattr(runner, "PERFORMANCE_FRAMES", 3)
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((320, 180),))
+    monkeypatch.setattr(runner, "PROFILE_FRAMES", 1)
+    monkeypatch.setattr(runner, "PROFILE_SETTLE", 0.0)
+    ar = tmp_path / "home" / "runtimes" / "ar"
+    (ar / "models").mkdir(parents=True)
+    started = []
+
+    def launch():
+        started.append(1)
+        return _spec()
+    r = runner.Run(tmp_path / "run", {**setup, "nvidia_ar_dir": str(ar), "nvidia_single_worker": single},
+                   lambda m: None, launch=launch)
+    try:
+        res = r._performance()
+    finally:
+        if r.client is not None:
+            r.client.stop()
+    d = res["details"]
+    both, eye, blur = d["blur_and_eye_contact_180p"], d["eye_contact_180p"], d["background_blur_180p"]
+    assert both["status"] == eye["status"] == "not_hardware" and both["fps"] > 0
+    assert both["engines"] == {"background_blur": "nvidia-maxine", "eye_contact": "nvidia-maxine"}
+    assert both["worker_ms_per_frame"]["video"]["frames"] == both["worker_ms_per_frame"]["ar"]["frames"] == 3
+    assert (both["processes"], eye["processes"], blur["processes"]) == ((1 if single else 2), 1, 1)
+    assert (tmp_path / "run" / "worker-ar.log").is_file() is (not single)
+    profiles = sum(1 for k in d if k.startswith("profile_"))
+    assert len(started) == (1 if single else 2) + profiles            # and none of them is left running
+    report = runner.write_report(tmp_path / "run", {"app": "x", "started": "now", "stages": {"performance": res}}).read_text()
+    assert ("two worker processes" in report) is (not single)
+    with zipfile.ZipFile(runner.export(tmp_path / "run")) as zf:
+        assert ("worker-ar.log" in zf.namelist()) is (not single)
+
+
 def test_the_profile_says_which_kernels_a_frame_goes_to(tmp_path, setup, monkeypatch):
     """Each model a few frames in a worker of its own with ZLUDA's launch profile on. The stand-in
     writes the profile's lines as ZLUDA does: a launch of one kernel a frame, a millisecond each."""

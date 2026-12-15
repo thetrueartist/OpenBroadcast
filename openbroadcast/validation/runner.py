@@ -590,16 +590,24 @@ class Run:
         its models are in before its frames are counted."""
         from ..core import engines
         from ..nvidia import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
-        from ..nvidia.worker.client import ARProxy, AudioProxy, VideoProxy, WorkerError
+        from ..nvidia.worker.client import ARProxy, AudioProxy, VideoProxy, WorkerClient, WorkerError
         from ..video.pipeline import EffectRunner
         s = self.settings
         rts = {"afx": afx_runtime_dir(s.get("nvidia_afx_dir") or None),
                "vfx": vfx_runtime_dir(s.get("nvidia_vfx_dir") or None),
                "ar": ar_runtime_dir(s.get("nvidia_ar_dir") or None)}
         out: dict = {}
+        c_ar = None
         try:
             c = self._quiet_worker()
+            # As the application runs them: a worker process for each runtime (unless it is set to
+            # one), so eye contact beside a video effect is two processes sharing the GPU.
+            if rts["ar"] and rts["vfx"] and not s.get("nvidia_single_worker"):
+                c_ar = WorkerClient(self._quiet_spec(), self.root / "worker-ar.log")
+                c_ar.start(timeout=300)
         except WorkerError as e:
+            if c_ar is not None:
+                c_ar.stop()
             return {"status": "fail", "summary": str(e), "details": {}}
         fake = bool(c.hello.get("fake"))
         cases = {"background_blur": {"background_blur": {"strength": 0.7}},
@@ -612,7 +620,7 @@ class Run:
         video = ar = None
         try:
             video = VideoProxy(c, str(rts["vfx"])) if rts["vfx"] else None
-            ar = ARProxy(c, str(rts["ar"])) if rts["ar"] else None
+            ar = ARProxy(c_ar or c, str(rts["ar"])) if rts["ar"] else None
             for w, h in PERFORMANCE_SIZES:
                 frame = _test_frame(w, h)
                 # and NVIDIA's SuperRes to twice the size, which 1.1.20's test did not time
@@ -651,13 +659,15 @@ class Run:
                         out[key] = {"status": "not_hardware" if fake else ("pass" if nvidia else "fail"),
                                     "fps": round(1000.0 / med, 1) if med > 0 else 0.0, "timing": _timings(ms),
                                     "first_frame_ms": round(load_ms, 1), "worker_ms_per_frame": where,
+                                    "processes": len({id(p.ch.client) for p, used in ((video, needs_vfx), (ar, needs_ar))
+                                                      if used}),
                                     "engines": {k: v["engine"] for k, v in info.items()},
                                     **({} if nvidia else {"why": "; ".join(
                                         f"{k}: {v.get('error') or v.get('fallback')}" for k, v in info.items()
                                         if v["engine"] != engines.NVIDIA)})}
                     except WorkerError as e:
                         out[key] = {"status": "fail", "why": str(e)}
-                        if not c.alive():
+                        if not c.alive() or (c_ar is not None and not c_ar.alive()):
                             raise
             if rts["afx"]:
                 try:        # how long a 10 ms block of the combined model takes
@@ -685,8 +695,9 @@ class Run:
                         p.close()
                     except Exception:  # noqa: BLE001
                         pass
-        if self.client is not None:              # the profile's workers are its own
-            self.client.stop()
+        for client in (self.client, c_ar):       # the profile's workers are its own
+            if client is not None:
+                client.stop()
         out.update(self._profiles(rts, fake))
         ran = [r for r in out.values() if r["status"] != "skipped"]
         status = ("not_hardware" if fake else "fail" if not ran or any(r["status"] == "fail" for r in ran) else "pass")
@@ -851,6 +862,8 @@ def write_report(root: Path, state: dict) -> Path:
             t = v.get("timing") or {}
             where = "; ".join(f"{who}: " + ", ".join(f"{a} {b:g}" for a, b in d.items() if a != "frames")
                               for who, d in (v.get("worker_ms_per_frame") or {}).items() if d)
+            if where and v.get("processes") == 2:
+                where += "; two worker processes"
             lines.append(f"| {k} | {STATUS_TEXT.get(v.get('status'), v.get('status'))} | {v.get('fps', '')} | "
                          f"{t.get('p50_ms', '')} | {t.get('p99_ms', '')} | {v.get('first_frame_ms', '')} | "
                          f"{(where or v.get('why', '')).replace('|', '/')[:300]} |")

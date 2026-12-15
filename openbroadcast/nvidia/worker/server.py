@@ -187,6 +187,7 @@ class _FakeVideo:
         return [(10.0, 20.0, 30.0, 40.0)]
 
     def eye_contact(self, frame):
+        self._frames += 1
         _behind_a_load()
         self._launched("fake_eye_contact")
         return frame.copy()
