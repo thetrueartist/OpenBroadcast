@@ -563,7 +563,9 @@ class Run:
             ar = ARProxy(c, str(rts["ar"])) if rts["ar"] else None
             for w, h in PERFORMANCE_SIZES:
                 frame = _test_frame(w, h)
-                for name, enabled in cases.items():
+                # and NVIDIA's SuperRes to twice the size, which 1.1.20's test did not time
+                doubled = {"super_resolution": {"video_super_resolution": {"outputHeight": 2 * h, "mode": "quality"}}}
+                for name, enabled in {**cases, **doubled}.items():
                     needs_ar = "eye_contact" in enabled
                     needs_vfx = any(k != "eye_contact" for k in enabled)
                     key = f"{name}_{h}p"
