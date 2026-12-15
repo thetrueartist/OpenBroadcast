@@ -367,6 +367,40 @@ def test_a_session_that_did_not_end_is_said_in_the_log(tmp_path, monkeypatch, ca
     Engine._note_last_session(eng)
 
 
+def test_the_log_has_the_applications_and_the_computers_memory(caplog):
+    """A line a minute: what the application has, what the computer has left. A warning once when
+    either is past what is ordinary."""
+    import logging
+    from types import SimpleNamespace
+    from openbroadcast.core import sysinfo
+    from openbroadcast.core.engine import Engine
+    m = sysinfo.memory()
+    assert m["process_mb"] > 10 and 0 < m["available_mb"] <= m["total_mb"]
+    assert sysinfo.line({"process_mb": 812, "available_mb": 20100, "total_mb": 32000, "commit_percent": 41}) == (
+        "memory: the application 812 MB, the computer 20100 MB free of 32000, 41% of what it can commit in use")
+    assert sysinfo.line({}) == ""
+    readings = iter([{"process_mb": 800, "available_mb": 20000}, {"process_mb": 9000, "available_mb": 3000},
+                     {"process_mb": 9500, "available_mb": 500}, {"process_mb": 700, "available_mb": 20000}])
+    eng = SimpleNamespace(started=True, MEMORY_EVERY=0.0, MEMORY_WARN_PROCESS_MB=4096, MEMORY_WARN_AVAILABLE_MB=1024)
+
+    def read():
+        try:
+            return next(readings)
+        except StopIteration:
+            eng.started = False
+            return {}
+    real = sysinfo.memory
+    sysinfo.memory = read
+    try:
+        with caplog.at_level(logging.INFO, logger="openbroadcast.engine"):
+            Engine._watch_memory(eng)
+    finally:
+        sysinfo.memory = real
+    levels = [(r.levelname, r.getMessage().split(",")[0]) for r in caplog.records if "memory:" in r.getMessage()]
+    assert levels == [("INFO", "memory: the application 800 MB"), ("WARNING", "memory: the application 9000 MB"),
+                      ("INFO", "memory: the application 9500 MB"), ("INFO", "memory: the application 700 MB")]
+
+
 def test_service_without_runtimes_fails_with_the_reason():
     from openbroadcast.nvidia.worker.service import NvidiaService
     svc = NvidiaService(_spec, lambda: {"afx": None, "vfx": None, "ar": None})

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import catalog, inference, models, modes
+from . import catalog, inference, models, modes, sysinfo
 from .log import get_logger
 from .paths import data_dir, logs_dir, pictures_dir, recordings_dir
 from .state import StateStore
@@ -107,6 +107,7 @@ class Engine:
         self.started = True
         self._note_last_session()
         _trim_log(logs_dir() / "translator.jsonl")
+        threading.Thread(target=self._watch_memory, name="memory-log", daemon=True).start()
         self._apply_nvidia()
         if self.enable_audio:
             self._start_audio()
@@ -164,6 +165,32 @@ class Engine:
             self._session_file().unlink(missing_ok=True)       # ended as it should
         except OSError:
             pass
+
+    #: seconds between the log's lines about memory, and what is worth a warning: the application
+    #: itself past this much (its preview once queued gigabytes of pictures), the computer with
+    #: less than this left
+    MEMORY_EVERY = 60.0
+    MEMORY_WARN_PROCESS_MB = 4096
+    MEMORY_WARN_AVAILABLE_MB = 1024
+
+    def _watch_memory(self) -> None:
+        """A line a minute in the log while the application runs: what it and the computer are
+        using. In a hardware test's export it shows what led up to a computer that went down."""
+        warned = False
+        while self.started:
+            m = sysinfo.memory()
+            text = sysinfo.line(m)
+            if text:
+                low = (m.get("process_mb", 0) > self.MEMORY_WARN_PROCESS_MB
+                       or m.get("available_mb", 1 << 30) < self.MEMORY_WARN_AVAILABLE_MB)
+                if low and not warned:
+                    log.warning("%s", text)
+                else:
+                    log.info("%s", text)
+                warned = low
+            end = time.monotonic() + self.MEMORY_EVERY
+            while self.started and time.monotonic() < end:
+                time.sleep(0.5)
 
     # ------------------------------------------------- how the last session ended
     def _session_file(self) -> Path:
