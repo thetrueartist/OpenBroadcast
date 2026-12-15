@@ -65,6 +65,9 @@ class _FakeAudio:
     def __init__(self, effect_id: str, runtime: str):
         self.effect_id = effect_id
         self.gain = 0.5
+        # With OPENBROADCAST_WORKER_FAKE_AUDIO_WARMUP=<seconds>, the blocks after the one that
+        # loads the model take that long, three of them: on a GPU an audio model's first blocks do
+        self._slow_blocks = 4 if os.environ.get("OPENBROADCAST_WORKER_FAKE_AUDIO_WARMUP") else 0
 
     def configure(self, params):
         if params.get("crash"):
@@ -75,6 +78,10 @@ class _FakeAudio:
 
     def process(self, x):
         _behind_a_load()
+        if self._slow_blocks:
+            self._slow_blocks -= 1
+            if self._slow_blocks < 3:                      # not the one that loads the model
+                time.sleep(float(os.environ["OPENBROADCAST_WORKER_FAKE_AUDIO_WARMUP"]))
         return np.asarray(x, np.float32) * self.gain
 
     def reset(self):

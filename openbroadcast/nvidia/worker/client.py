@@ -343,6 +343,10 @@ class WorkerClient:
         self._lost_told = False
 
     # -- lifecycle ---------------------------------------------------------------------------------
+    #: the processes of every worker this process has started (the hardware test tells its own
+    #: workers from other programs on the GPU by them)
+    started_pids: set = set()
+
     def start(self, timeout: float = 120.0) -> dict:
         """Start the worker and wait until it answers; its hello (process, CUDA device) is returned."""
         with self._lock:
@@ -368,6 +372,10 @@ class WorkerClient:
         control = self._connect(timeout)
         self.hello = control.request({"op": "hello"}, timeout)
         control.close()
+        try:        # the launcher's process and the worker's own, which is the one the GPU's counters name
+            WorkerClient.started_pids.update(int(x) for x in (self.proc.pid, self.hello.get("pid")) if x)
+        except (TypeError, ValueError):
+            pass
         return self.hello
 
     def _connect(self, timeout: float) -> Channel:

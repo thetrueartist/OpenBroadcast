@@ -333,10 +333,12 @@ class Run:
                             "failures": failures[:40], "corpus_errors": corpus_errors}}
 
     def _sampled(self, name: str, fn):
+        from ..nvidia.worker.client import WorkerClient
         from .gpu_monitor import GpuSampler
+        before = set(WorkerClient.started_pids)
         with GpuSampler(self.root / "gpu" / f"{name}.csv") as s:
             res = fn()
-        res.setdefault("details", {})["gpu"] = s.summary()
+        res.setdefault("details", {})["gpu"] = s.summary(own_pids=set(WorkerClient.started_pids) - before)
         return res
 
     def _stage_inference(self) -> dict:
@@ -594,7 +596,7 @@ class Run:
         its models are in before its frames are counted."""
         from ..core import engines
         from ..nvidia import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
-        from ..nvidia.worker.client import ARProxy, AudioProxy, VideoProxy, WorkerClient, WorkerError
+        from ..nvidia.worker.client import ARProxy, AudioProxy, Loading, VideoProxy, WorkerClient, WorkerError
         from ..video.pipeline import EffectRunner
         s = self.settings
         rts = {"afx": afx_runtime_dir(s.get("nvidia_afx_dir") or None),
@@ -680,16 +682,24 @@ class Run:
                     p = AudioProxy(c, "noise_and_echo_removal", str(rts["afx"]))
                     x = (np.random.default_rng(3).standard_normal(480) * 0.05).astype(np.float32)
                     for _ in range(50):
-                        p.process(x)
-                    ms = []
+                        _answered(lambda: p.process(x))            # its first blocks: not timed, waited for
+                    ms, late = [], 0
                     for _ in range(500):
                         t = time.perf_counter()
-                        p.process(x)
+                        try:
+                            p.process(x)
+                        except Loading:                            # given up as late: a block lost, live
+                            late += 1
+                            _answered(lambda: p.process(x))
+                            continue
                         ms.append((time.perf_counter() - t) * 1000)
                     p.close()
                     worst = _pct(ms, 99)
-                    out["audio_noise_and_echo"] = {"status": "not_hardware" if fake else ("pass" if worst < 10.0 else "fail"),
-                                                   "timing": _timings(ms), "realtime_budget_ms": 10.0}
+                    ok = worst < 10.0 and not late
+                    out["audio_noise_and_echo"] = {"status": "not_hardware" if fake else ("pass" if ok else "fail"),
+                                                   "timing": _timings(ms), "realtime_budget_ms": 10.0,
+                                                   **({"late_blocks": late, "why": f"{late} of 500 blocks were not "
+                                                       "answered in time"} if late else {})}
                 except WorkerError as e:
                     out["audio_noise_and_echo"] = {"status": "fail", "why": str(e)}
         except WorkerError as e:
@@ -719,6 +729,23 @@ class Run:
 
 
 # -- helpers -----------------------------------------------------------------------------------------
+
+def _answered(call, patience: float = 30.0):
+    """The call's answer, asked again while NVIDIA's runtime says it is loading or busy. A block of
+    audio asked for in the moments after its own model was loaded is told to come back, as the
+    microphone's is: the test waits for what a live caller goes on without. (1.1.24's performance
+    stage failed on an RX 9070 XT for one line: "audio_noise_and_echo: NVIDIA's runtime is loading
+    a model", its own.)"""
+    from ..nvidia.worker.client import Loading
+    end = time.monotonic() + patience
+    while True:
+        try:
+            return call()
+        except Loading:
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.02)
+
 
 def _counter_notes(g: dict) -> list:
     """What the counters say that changes how a stage's figures are to be read, in words."""

@@ -604,7 +604,7 @@ def test_the_performance_stage_times_noise_removal_as_a_user_ends_up_with_it(tmp
     from openbroadcast.nvidia.worker import client as wc
     from openbroadcast.video import effects as fx
     monkeypatch.setattr(runner, "PERFORMANCE_FRAMES", 4)
-    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((1280, 720),))
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((1920, 1080),))
     monkeypatch.setattr(runner, "PROFILE_FRAMES", 1)
     monkeypatch.setattr(runner, "PROFILE_SETTLE", 0.0)
     monkeypatch.setattr(fx.VideoNoiseRemoval, "SLOW_FRAMES", 3)
@@ -621,13 +621,87 @@ def test_the_performance_stage_times_noise_removal_as_a_user_ends_up_with_it(tmp
         if r.client is not None:
             r.client.stop()
     d = res["details"]
-    alone, both = d["noise_removal_720p"], d["noise_removal_and_blur_720p"]
+    alone, both = d["noise_removal_1080p"], d["noise_removal_and_blur_1080p"]
     assert alone["status"] == "not_hardware", alone
-    assert "Denoising at 640x360" in alone["ran"]["video_noise_removal"]      # what the four frames were
+    # what the four frames were: 720 lines, the least the effect's own default gives NVIDIA's model
+    assert "Denoising at 1280x720" in alone["ran"]["video_noise_removal"]
     assert alone["timing"]["calls"] == 4 and alone["timing"]["max_ms"] < 250  # and no model load among them
     assert both["status"] == "not_hardware", both                              # the model at 720 lines again: a load
     assert both["engines"] == {"video_noise_removal": "nvidia-maxine", "background_blur": "nvidia-maxine"}
     assert both["timing"]["max_ms"] < 250
+    assert "Denoising at 1280x720" in both["ran"]["video_noise_removal"]
+
+
+def test_the_audio_timing_waits_out_its_own_models_first_blocks(tmp_path, setup, monkeypatch):
+    """1.1.24 on an RX 9070 XT: every NVIDIA model ran and the performance stage was FAILED, for one
+    line, "audio_noise_and_echo: NVIDIA's runtime is loading a model". The test had asked for a
+    block in the moments after its own model's load, when a block that is not answered in 20 ms is
+    told to come back, as the microphone's is. The test waits; a live caller is what does not."""
+    monkeypatch.setattr(runner, "PERFORMANCE_FRAMES", 2)
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((320, 180),))
+    monkeypatch.setattr(runner, "PROFILE_FRAMES", 1)
+    monkeypatch.setattr(runner, "PROFILE_SETTLE", 0.0)
+
+    def slow_start():
+        spec = _spec()
+        return LaunchSpec(spec.command, {**spec.env, "OPENBROADCAST_WORKER_FAKE_AUDIO_WARMUP": "0.08"}, spec.cwd)
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=slow_start)
+    try:
+        res = r._performance()
+    finally:
+        if r.client is not None:
+            r.client.stop()
+    audio = res["details"]["audio_noise_and_echo"]
+    assert audio["status"] == "not_hardware", audio        # "fail: NVIDIA's runtime is loading a model" before
+    assert audio["timing"]["calls"] == 500 and "late_blocks" not in audio
+    assert res["status"] == "not_hardware"
+
+
+def test_the_tests_own_workers_are_not_other_programs_on_the_gpu(tmp_path, setup, monkeypatch):
+    """typeperf lists the processes that are there when it starts, and it starts late enough, now
+    and then, to list a worker the stage has just started: 1.1.24's report said another program
+    had taken 26% of the GPU during the performance stage, and it was the stage's own worker."""
+    from openbroadcast.nvidia.worker.client import WorkerClient
+    from openbroadcast.validation import gpu_monitor
+    host = "\\\\PC"
+    head = [f"{host}\\GPU Engine(pid_21596_luid_0x0_0x1AB8C_phys_0_eng_2_engtype_Compute 0)\\Utilization Percentage",
+            f"{host}\\GPU Engine(pid_300_luid_0x0_0x1AB8C_phys_0_eng_2_engtype_Compute 0)\\Utilization Percentage"]
+    f = tmp_path / "gpu.csv"
+    with open(f, "w", newline="") as fh:
+        csv.writer(fh, quoting=csv.QUOTE_ALL).writerows([["(PDH-CSV 4.0)"] + head, ["t0", "30", "8"], ["t1", "20", "12"]])
+    assert [p["pid"] for p in gpu_monitor.summarise(f)["other_processes_on_compute"]["processes"]] == [21596, 300]
+    mine = gpu_monitor.summarise(f, own_pids={21596})["other_processes_on_compute"]
+    assert mine == {"mean_percent": 10.0, "processes": [{"pid": 300, "mean_percent": 10.0, "peak_percent": 12.0}]}
+    assert "other_processes_on_compute" not in gpu_monitor.summarise(f, own_pids={21596, 300})
+    # a stage passes the workers it started itself, and no others
+    seen = {}
+
+    class Sampler:
+        def __init__(self, path):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def summary(self, own_pids=()):
+            seen["own"] = set(own_pids)
+            return {}
+    monkeypatch.setattr(gpu_monitor, "GpuSampler", Sampler)
+    WorkerClient.started_pids.add(4242)                    # the application's own, started before the stage
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=_spec)
+
+    def stage():
+        c = r._worker()
+        seen["worker"] = {c.proc.pid, c.hello["pid"]}
+        return {"status": "pass"}
+    try:
+        r._sampled("x", stage)
+    finally:
+        r.client.stop()
+    assert seen["own"] == seen["worker"] and 4242 not in seen["own"]
 
 
 def test_the_profile_says_which_kernels_a_frame_goes_to(tmp_path, setup, monkeypatch):

@@ -75,13 +75,13 @@ class GpuSampler:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 
-    def summary(self) -> dict:
+    def summary(self, own_pids=()) -> dict:
         if self.error:
             return {"error": self.error}
         if not self.csv_path.exists():
             return {"error": "typeperf wrote no samples (counters unavailable, or the stage ended "
                              "within the first interval)"}
-        return summarise(self.csv_path)
+        return summarise(self.csv_path, own_pids)
 
 
 def _num(v: str) -> float | None:
@@ -91,9 +91,11 @@ def _num(v: str) -> float | None:
         return None
 
 
-def summarise(csv_path: Path) -> dict:
+def summarise(csv_path: Path, own_pids=()) -> dict:
     """Peak dedicated VRAM per adapter (MiB) and, per engine type, the mean and peak over samples
-    of the busiest engine of that type (per-process utilisation summed per engine)."""
+    of the busiest engine of that type (per-process utilisation summed per engine). `own_pids`:
+    the stage's own processes, which are not "other programs" (typeperf sometimes starts late
+    enough to list a worker the stage has just started: in 1.1.24's run the one it named was)."""
     with open(csv_path, newline="", encoding="utf-8-sig", errors="replace") as f:
         rows = [r for r in csv.reader(f) if r]
     if len(rows) < 2:
@@ -178,10 +180,11 @@ def summarise(csv_path: Path) -> dict:
     if available:
         out["system_memory"] = {"least_available_mib": round(min(available)),
                                 **({"peak_committed_percent": round(max(committed), 1)} if committed else {})}
-    # typeperf lists the processes that were there when it started: not the workers a stage starts
-    # afterwards, so these are the others. What they took of the GPU's compute engine, the stage's
-    # figures did not have.
-    others = {pid: (sum(v) / len(samples), max(v)) for pid, v in per_pid.items() if v}
+    # typeperf lists the processes that were there when it started: as a rule not the workers a
+    # stage starts afterwards, and those it does list are left out by their process ids. What the
+    # others took of the GPU's compute engine, the stage's figures did not have.
+    own = {str(int(p)) for p in own_pids if p}
+    others = {pid: (sum(v) / len(samples), max(v)) for pid, v in per_pid.items() if v and pid not in own}
     busy = sorted(((pid, m, pk) for pid, (m, pk) in others.items() if m >= 1.0), key=lambda t: -t[1])
     if busy:
         out["other_processes_on_compute"] = {
