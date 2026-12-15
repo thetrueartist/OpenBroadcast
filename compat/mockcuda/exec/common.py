@@ -33,7 +33,7 @@ def sasslift_dir() -> Path:
 def zoc() -> str:
     z = os.environ.get("ZOC", "")
     if not z or not Path(z).is_file():
-        sys.exit("set ZOC to the patched ZLUDA's offline compiler (cargo build --release -p zoc in the checkout "
+        sys.exit("set ZOC to the patched ZLUDA's offline compiler (cargo build --release -p compiler in the checkout "
                  "compat/build_zluda_windows.py patches)")
     return z
 

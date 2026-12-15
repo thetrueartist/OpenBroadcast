@@ -95,7 +95,7 @@ an allocation faults, and the log names the kernel, block and thread.
 | `exec/ksnap.py`, `exec/krun.c` | run one kernel alone, from a snapshot or a small spec |
 
 ```
-export ZOC=<patched ZLUDA checkout>/target/release/zoc      # cargo build --release -p zoc
+export ZOC=<patched ZLUDA checkout>/target/release/zoc      # cargo build --release -p compiler
 python compat/mockcuda/exec/mma_check.py <work dir>
 python compat/mockcuda/exec/corpus.py <work dir>
 python compat/mockcuda/exec/run_exec.py --runtime <VFX runtime> --harness vfx_harness.exe --nvapi <nvapi64.dll> \

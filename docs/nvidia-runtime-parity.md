@@ -223,14 +223,35 @@ Loading, from the application's log of the same evening: a model's first load af
 detection, 6.6 s for Denoising, 8.7 to 12.9 s for the audio model, 11.6 s for GreenScreen with
 BackgroundBlur, about 20 s for eye contact. No module was translated again after its first load.
 
+The pictures, against the same frame with every kernel executed on a CPU. The export of this run
+carries what NVIDIA's models made of the test's drawn frame; the same calls were then run here
+through the application with the executing driver (X), on the translator build and the compiler
+patches of the release:
+
+| picture from the RX 9070 XT | against the CPU-executed one |
+|---|---|
+| GreenScreen matte (163 launches) | largest difference 1 level in 255; mean 0.0008 |
+| Denoising, the effect's tenth frame (35 launches a frame, state carried) | largest difference 1 level, in 11 of 921,600 pixels |
+| BackgroundBlur behind a matte of one half | every pixel equal |
+| removal to a colour | every pixel equal |
+| compositing over a black picture | every pixel equal to (f·128 + 127) / 255, NVIDIA's formula |
+| GazeRedirection on a frame with no face | the frame, unchanged, every pixel |
+
+So the GPU, through ZLUDA and AMD's runtime, computes what the CPU model of the same translated
+code computes. Neither has been compared with an NVIDIA GPU.
+
 What failed was in the application (CHANGELOG, 1.1.21): three times in an evening it ended the
 worker because a face detection call had waited more than three seconds behind another model's
 load, and it did not start the worker again.
 
 The corpus: 89 of 103. The seven wrong results are the six of 1.1.19 (`atomic_return` now also in
 its global-memory run). Seven runs that force the global-memory variant of kernels with shared
-arrays of their own gave right results without the driver's log showing the variant launched; that
-has not been explained. NVIDIA's models launched their variants 81 times in the same test.
+arrays of their own gave right results without the variant: the key under which ZLUDA keeps a
+translation (patch 0008, new in 1.1.20) left out the limit those runs force, so they were given
+the translations of the plain runs. The same seven did the same here with the released build
+against the mock HIP runtime; patch 0011 puts the limit in the key. NVIDIA's models, whose kernels
+ask for their shared memory at launch, were not affected: they launched their variants 81 times in
+the same test.
 
 ## The original Broadcast application
 
