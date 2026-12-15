@@ -487,7 +487,7 @@ def test_a_worker_that_never_answers_is_ended_but_not_for_being_late(tmp_path, m
         time.sleep(2.1)                                    # its own load is over
         assert not c.loading()
         t0 = time.monotonic()
-        with pytest.raises(Loading, match="busy"):         # late: given up, the worker left alone
+        with pytest.raises(Loading, match="has not answered within"):         # late: given up, the worker left alone
             p.ch.call(p.id, "configure", [], {"hang": True}, 0.3, busy_timeout=0.05)
         assert c.alive() and p.ch.owed and lost == []
         with pytest.raises(WorkerError, match="did not answer configure for") as e:
@@ -566,7 +566,7 @@ def test_a_block_of_audio_behind_another_effects_first_frames_does_not_end_the_w
     first_frame.start()
     time.sleep(0.2)
     t0 = time.perf_counter()
-    with pytest.raises(Loading, match="busy"):
+    with pytest.raises(Loading, match="has not answered within"):
         audio.process(block)                                         # waits its half second, and gives up
     assert 0.4 < time.perf_counter() - t0 < 1.0
     for _ in range(20):                                              # the next blocks do not wait at all
@@ -596,7 +596,7 @@ def test_a_model_asked_for_while_an_answer_is_owed_waits_for_it_and_loads(warmin
     while not v.loaded((v._needs_matte(f, 0),)) and time.monotonic() < deadline:
         time.sleep(0.02)
     time.sleep(2.1)                                                  # loaded, and nothing is loading
-    with pytest.raises(Loading, match="busy"):
+    with pytest.raises(Loading, match="has not answered within"):
         v.matte(f)                                                   # its first frame is late: owed
     assert v.ch.owed
     with caplog.at_level("WARNING"):
@@ -605,6 +605,260 @@ def test_a_model_asked_for_while_an_answer_is_owed_waits_for_it_and_loads(warmin
     assert v._failed == {} and not any("did not load" in r.getMessage() for r in caplog.records)
     assert c.alive() and not c._stopped_why
     v.close()
+
+
+# -- found by review before 1.1.22 --------------------------------------------------------------------
+
+def test_an_audio_effects_settings_made_while_an_answer_is_owed_are_kept_and_sent(warming_client):
+    """Settings and a reset given to an audio effect whose connection still owes it an answer were
+    told to come back later, as a block of audio is, and whoever configures an effect does not
+    come back: they are kept, and go before the next block that gets through."""
+    c = warming_client
+    audio = wc.AudioProxy(c, "noise_removal", "unused")
+    v = VideoProxy(c, "unused")
+    f, block = _frame(), np.ones(480, np.float32)
+    assert np.allclose(audio.process(block), 0.5)
+    assert v.matte(f).shape == f.shape[:2]
+    time.sleep(2.1)
+    first_frame = threading.Thread(target=v.matte, args=(f,))        # 1.5 s during which nothing else is answered
+    first_frame.start()
+    time.sleep(0.2)
+    with pytest.raises(Loading):
+        audio.process(block)
+    assert audio.ch.owed
+    t0 = time.perf_counter()
+    audio.configure({"strength": 0.4})                               # neither raises, neither waits
+    audio.reset()
+    assert time.perf_counter() - t0 < 0.2
+    assert list(audio._unsent) == ["configure", "reset"] and audio.params == {"strength": 0.4}
+    first_frame.join(10)
+    assert np.allclose(_until(lambda: audio.process(block)), 0.2)    # the settings went before the block
+    assert audio._unsent == {} and c.alive()
+    audio.close()
+    v.close()
+
+
+def test_the_microphones_effect_survives_a_rebuild_while_its_answer_is_owed(tmp_path):
+    """The microphone's noise removal ran on NVIDIA's model; another model began to load in the
+    same process, and a block of audio was given up behind it. When the load ended the effects were
+    rebuilt (as after every load): the effect's proxy went back to the service still owing that
+    answer, was handed out again, and its settings were refused as "loading". The rebuild failed,
+    the chain was left empty, and the microphone passed unprocessed while its card said NVIDIA."""
+    from openbroadcast import nvidia
+    from openbroadcast.audio import effects as afx
+    from openbroadcast.core import catalog
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    spec = lambda: LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),   # noqa: E731
+                                                  "OPENBROADCAST_WORKER_FAKE_LOAD": "1.5",
+                                                  "OPENBROADCAST_WORKER_FAKE_BUSY": "1"}, str(ROOT))
+    svc = NvidiaService(spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None},
+                        log_path=tmp_path / "worker.log", separate=False)
+    enabled = {"noise_removal": {"strength": 1.0}}
+    f, block = _frame(), np.ones(480, np.float32)
+    chain = afx.AudioChain(catalog.MICROPHONE, allow_download=False, engine="nvidia", strict=True)
+    nvidia.set_factories(audio=svc.audio)
+    try:
+        svc.ensure_started()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:                           # until NVIDIA's model is the effect
+            chain.reload()
+            chain.update(enabled)
+            if chain.backend_info()["noise_removal"]["engine"] == engines.NVIDIA:
+                break
+            time.sleep(0.1)
+        assert np.allclose(_until(lambda: chain._active[0].process(block)), 0.5)
+        time.sleep(2.1)
+        with pytest.raises(Loading):
+            svc.video().matte(f)                                     # another model loads: 1.5 s
+        time.sleep(0.2)
+        assert np.allclose(chain.process(block), 1.0)                # given up behind it: the block passes
+        proxy = chain._active[0]
+        assert proxy.ch.owed
+        chain.reload()                                               # the rebuild, with the answer still owed
+        chain.update(enabled)                                        # raised Loading before
+        assert chain.active_ids == ["noise_removal"] and chain._active[0] is proxy
+        assert np.allclose(_until(lambda: chain._active[0].process(block)), 0.5)
+        assert chain.backend_info()["noise_removal"]["engine"] == engines.NVIDIA
+    finally:
+        nvidia.set_factories()
+        svc.stop()
+
+
+def _slow_frames(tmp_path, seconds: str) -> WorkerClient:
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),
+                                          "OPENBROADCAST_WORKER_FAKE_FRAME": seconds}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    return c
+
+
+def test_a_frame_that_always_takes_a_little_longer_than_its_limit_is_waited_for(tmp_path, monkeypatch):
+    """A model that takes 0.5 s a frame where a frame may take 0.3 s: every frame was given up,
+    worked out by the GPU all the same and dropped, for as long as the effect was on, and the
+    effect said NVIDIA's runtime was busy with another effect. The frame after a late one is given
+    as long as the late one took, and a quarter more."""
+    monkeypatch.setattr(wc, "BUSY_RETRY_AFTER", 0.2)
+    c = _slow_frames(tmp_path, "0.5")
+    try:
+        v = VideoProxy(c, "unused", wait_for_loads=False, frame_timeout=0.3)
+        f = _frame()
+        with pytest.raises(Loading):
+            v.matte(f)
+        deadline = time.monotonic() + 30
+        while not v.loaded((v._needs_matte(f, 0),)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        answered, end = 0, time.monotonic() + 5.0
+        while time.monotonic() < end:
+            try:
+                v.matte(f)
+                answered += 1
+            except Loading:
+                time.sleep(0.03)
+        assert answered >= 5, answered                               # none, before
+        assert c.alive() and not c._stopped_why
+        v.close()
+    finally:
+        c.stop()
+
+
+def test_a_frame_too_slow_to_wait_for_says_how_long_it_takes(tmp_path, monkeypatch):
+    """Past SLOW_FRAME_LIMIT a frame is not waited for (the camera would stand still for it): the
+    effect says how long NVIDIA's model takes here, not that the runtime is busy."""
+    monkeypatch.setattr(wc, "BUSY_RETRY_AFTER", 0.2)
+    monkeypatch.setattr(wc, "SLOW_FRAME_LIMIT", 0.4)
+    c = _slow_frames(tmp_path, "0.6")
+    try:
+        v = VideoProxy(c, "unused", wait_for_loads=False, frame_timeout=0.3)
+        f = _frame()
+        with pytest.raises(Loading):
+            v.matte(f)
+        deadline = time.monotonic() + 30
+        while not v.loaded((v._needs_matte(f, 0),)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        said, answered, end = set(), 0, time.monotonic() + 4.0
+        while time.monotonic() < end:
+            try:
+                v.matte(f)
+                answered += 1
+            except Loading as e:
+                said.add(str(e).split(" (")[0].split(" within")[0])
+                time.sleep(0.03)
+        assert answered == 0
+        assert any("too slow for live video" in x and "takes 0." in x for x in said), said
+        assert c.alive() and not c._stopped_why                      # slow is not stuck
+        v.close()
+    finally:
+        c.stop()
+
+
+def test_a_caller_that_is_not_live_waits_for_an_answer_that_is_owed(warming_client):
+    """The hardware test's proxies wait for what they ask. After one late frame, every frame that
+    followed came back at once as "busy" until the late answer had been read, and a case failed on
+    frames NVIDIA's runtime was never given."""
+    c = warming_client
+    v = VideoProxy(c, "unused", frame_timeout=0.4)                   # waits for loads, as the hardware test's
+    f = _frame()
+    assert v.matte(f).shape == f.shape[:2]                           # loads the model
+    time.sleep(2.1)
+    with pytest.raises(Loading, match="has not answered within 0.4 s"):
+        v.matte(f)                                                   # its first frame takes 1.5 s
+    refused, t0 = 0, time.monotonic()
+    while True:
+        t = time.perf_counter()
+        try:
+            v.matte(f)
+            break
+        except Loading:
+            refused += 1
+            assert time.perf_counter() - t > 0.3                     # each waited its time for the owed answer
+        assert time.monotonic() - t0 < 10
+    assert refused <= 4                                              # 1.5 s of waiting, not hundreds of refusals
+    assert c.alive() and not c._stopped_why
+    v.close()
+
+
+def test_a_load_does_not_wait_out_a_worker_that_hangs(tmp_path, monkeypatch):
+    """A worker hangs in a call; the user changes a setting, which loads a model on the same
+    connection. The load waited for the owed answer for as long as a load may take, a quarter of an
+    hour, before the worker was ended. The thirty seconds apply while a load waits too."""
+    monkeypatch.setattr(wc, "STUCK_AFTER", 1.0)
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    try:
+        p = wc.AudioProxy(c, "noise_removal", "unused", call_timeout=0.3)
+        time.sleep(2.1)
+        with pytest.raises(Loading):
+            p.ch.call(p.id, "configure", [], {"hang": True}, 0.3, busy_timeout=0.05)
+        t0 = time.monotonic()
+        with pytest.raises(WorkerError, match="did not answer configure for") as e:
+            p.ch.call(p.id, "process", [np.zeros(480, np.float32)], {}, 60.0, loading=True)
+        assert not isinstance(e.value, Loading) and time.monotonic() - t0 < 6
+        assert c.proc.wait(5) is not None
+    finally:
+        c.stop()
+
+
+def test_what_was_loaded_at_another_size_is_loaded_again_as_a_load(client):
+    """NVIDIA's runtime keeps one frame size of a model. Noise removal at a smaller size closed the
+    model at the frame's own, and the proxy went on counting it as loaded: the next frame at that
+    size was sent as an ordinary frame, the model was loaded again inside it, and the frame was
+    given up after its three seconds with the camera standing still."""
+    v = VideoProxy(client, "unused", wait_for_loads=False, frame_timeout=0.3)
+    big, small = _frame(72, 128), _frame(36, 64)
+
+    def loaded(frame) -> bool:
+        return v.loaded((v._needs_denoise(frame, 1.0),))
+    for frame in (big, small):
+        with pytest.raises(Loading, match="loading NVIDIA's Denoising"):
+            v.denoise(frame, 1.0)
+        deadline = time.monotonic() + 30
+        while not loaded(frame) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert v.denoise(frame, 1.0).shape == frame.shape
+    assert loaded(small) and not loaded(big)                         # the worker has closed it
+    with pytest.raises(Loading, match="loading NVIDIA's Denoising"):
+        v.denoise(big, 1.0)                                          # a load in the background, not a frame
+    assert v.loading() == "Denoising"
+    v.close()
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_a_worker_stopped_while_it_starts_is_ended(tmp_path, monkeypatch, again):
+    """The engine is switched off (another mode, leaving the application) while its workers are
+    still starting: stop() found no worker to end, and each start then finished with a process
+    nobody had. Stopped and started again at once, there were two processes for a runtime."""
+    from openbroadcast.nvidia.worker import service as svc_mod
+    made = []
+
+    class Recorded(WorkerClient):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+    monkeypatch.setattr(svc_mod, "WorkerClient", Recorded)
+    spec = lambda: LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT)}, str(ROOT))   # noqa: E731
+    svc = svc_mod.NvidiaService(spec, lambda: {"afx": "unused", "vfx": "unused", "ar": "unused"},
+                                log_path=tmp_path / "worker.log")
+    try:
+        svc.ensure_started()
+        starting = [w._thread for w in svc.workers.values()]
+        svc.stop()
+        if again:
+            svc.ensure_started()
+            starting += [w._thread for w in svc.workers.values()]
+        for t in starting:
+            t.join(60)
+        assert not any(t.is_alive() for t in starting)
+        alive = [c for c in made if c.alive()]
+        if again:
+            assert svc.state == "ready", svc.detail
+            assert sorted(id(c) for c in alive) == sorted(id(w.client) for w in svc.workers.values())
+        else:
+            assert alive == [] and svc.state == "off"
+            assert all(w.client is None and w.state == "off" for w in svc.workers.values())
+    finally:
+        svc.stop()
+    assert not any(c.alive() for c in made)
 
 
 def test_why_a_worker_stopped_is_read_from_its_own_part_of_the_log(tmp_path):

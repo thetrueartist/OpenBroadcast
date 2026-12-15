@@ -86,7 +86,9 @@ class _FakeAudio:
 
 class _FakeVideo:
     """With OPENBROADCAST_WORKER_FAKE_LOAD=<seconds>, the first call that needs a "model" (a method
-    at a frame size and mode) takes that long, as a load does; GreenScreen mode 7 never loads."""
+    at a frame size and mode) takes that long, as a load does; GreenScreen mode 7 never loads. As
+    NVIDIA's runtimes, it keeps one frame size of a model: loading another closes the first. With
+    OPENBROADCAST_WORKER_FAKE_FRAME=<seconds> every frame through a loaded model takes that long."""
     model_name = "FAKE (transport test, not NVIDIA)"
     _kept = None
 
@@ -121,7 +123,7 @@ class _FakeVideo:
                 time.sleep(float(os.environ.get("OPENBROADCAST_WORKER_FAKE_LOAD", "0") or 0))
             if key[0] == "matte" and key[-1] == 7:
                 raise RuntimeError("no model for mode 7")
-            self._loaded.add(key)
+            self._loaded = {k for k in self._loaded if k[0] != key[0] or k[1] == key[1]} | {key}
         elif key not in self._warm and os.environ.get("OPENBROADCAST_WORKER_FAKE_WARMUP"):
             # the first frame through a model that has just loaded: seconds on a GPU, during which
             # every other call waits (and nothing is "loading" any more)
@@ -130,6 +132,7 @@ class _FakeVideo:
                 time.sleep(float(os.environ["OPENBROADCAST_WORKER_FAKE_WARMUP"]))
         else:
             _behind_a_load()
+            time.sleep(float(os.environ.get("OPENBROADCAST_WORKER_FAKE_FRAME", "0") or 0))
 
     def matte(self, frame, mode=0):
         self._load("matte", frame.shape[:2], int(mode))

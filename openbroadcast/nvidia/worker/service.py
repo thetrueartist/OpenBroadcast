@@ -70,6 +70,9 @@ class _RuntimeWorker:
         self._lock = threading.RLock()
         self._restarts: deque = deque(maxlen=3)
         self._thread: Optional[threading.Thread] = None
+        #: counts the starts and the stops: a start that finds it moved on was stopped, or
+        #: replaced, while it ran, and ends the worker it has just started
+        self._epoch = 0
 
     # -- lifecycle ---------------------------------------------------------------------------------
     def status(self) -> dict:
@@ -87,20 +90,27 @@ class _RuntimeWorker:
                 return
             self._restarts.append(now)
             self._set("starting", f"starting the {self._worker}")
-            self._thread = threading.Thread(target=self._start, name="nvidia-worker-start", daemon=True)
+            self._epoch += 1
+            self._thread = threading.Thread(target=self._start, args=(self._epoch,), name="nvidia-worker-start",
+                                            daemon=True)
             self._thread.start()
 
     def _set(self, state: str, detail: str) -> None:
         self.state, self.detail = state, detail
         log.info("%s: %s (%s)", self._worker, state, detail)
 
-    def _start(self) -> None:
+    def _start(self, epoch: int) -> None:
+        client = None
         try:
             runtimes = self._runtimes()
             if not any(runtimes.values()):
-                self._set("failed", "NVIDIA's runtimes are not set up (run the setup in Settings)")
+                with self._lock:
+                    if self._epoch == epoch:
+                        self._set("failed", "NVIDIA's runtimes are not set up (run the setup in Settings)")
                 return
             with self._lock:                      # a dead worker's proxies and buffers go first
+                if self._epoch != epoch:
+                    return
                 old, self.client = self.client, None
                 stale = [p for lst in self._audio.values() for p in lst] + [self._video, self._ar]
                 self._audio, self._video, self._ar = {}, None, None
@@ -111,24 +121,35 @@ class _RuntimeWorker:
             if old is not None:
                 old.stop()
             spec = self._launch()
-            self.via = spec.via
             client = WorkerClient(spec, self._log_path)
             client.on_lost = self._lost
-            self.hello = client.start()
-            log.info("%s started (%s): %s", self._worker, spec.via, (self.hello or {}).get("cuda"))
-            with self._lock:
-                self.client = client
+            hello = client.start()
+            log.info("%s started (%s): %s", self._worker, spec.via, (hello or {}).get("cuda"))
             # the live camera never waits for a model: its proxies load in the background
+            video = ar = None
             if runtimes.get("vfx"):
-                self._video = VideoProxy(client, runtimes["vfx"], wait_for_loads=False,
-                                         frame_timeout=_client.LIVE_FRAME_TIMEOUT)
-            if runtimes.get("ar"):
-                self._ar = ARProxy(client, runtimes["ar"], wait_for_loads=False,
+                video = VideoProxy(client, runtimes["vfx"], wait_for_loads=False,
                                    frame_timeout=_client.LIVE_FRAME_TIMEOUT)
-            self._set("ready", f"running ({spec.via})")
+            if runtimes.get("ar"):
+                ar = ARProxy(client, runtimes["ar"], wait_for_loads=False,
+                             frame_timeout=_client.LIVE_FRAME_TIMEOUT)
+            with self._lock:
+                if self._epoch == epoch:
+                    self.client, self.hello, self.via = client, hello, spec.via
+                    self._video, self._ar = video, ar
+                    self._set("ready", f"running ({spec.via})")
+                    client = None
         except Exception as e:  # noqa: BLE001
             reason = str(e) if isinstance(e, WorkerError) else f"{type(e).__name__}: {e}"
-            self._set("failed", reason)
+            with self._lock:
+                if self._epoch == epoch:
+                    self._set("failed", reason)
+        if client is not None:
+            # stopped, or started again, while this start ran (it takes seconds): nobody has this
+            # worker, and nobody would end it
+            log.info("%s: stopped while it was starting; ending the process it started", self._worker)
+            client.stop()
+            return
         self._on_change()
 
     def _lost(self, client: WorkerClient) -> None:
@@ -159,6 +180,7 @@ class _RuntimeWorker:
             if self.client is not None:
                 self.client.stop()
             self.client = None
+            self._epoch += 1                      # a start in progress ends what it starts
             self._set("off", "")
 
     # -- factories (openbroadcast.nvidia.set_factories) ------------------------------------------
@@ -221,9 +243,7 @@ class _RuntimeWorker:
         client = self.client
         if client is not None and proxy.ch.client is client and client.alive():
             try:
-                proxy.reset()
-            except Loading:                       # the worker is loading something else: the model
-                pass                              # is kept, and is reset when it is next used
+                proxy.reset()                     # or before its next block, if an answer is owed
             except WorkerError:
                 proxy.destroy()
                 return

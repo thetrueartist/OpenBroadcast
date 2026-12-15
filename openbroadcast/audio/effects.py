@@ -429,7 +429,7 @@ class AudioChain:
                 standin = self._standins.get(id(e))
                 if standin is not None and time.monotonic() - standin[1] < 2.0:
                     # its blocks are going through the stand-in: say so, not "NVIDIA"
-                    info[eid] = engines.loading(BUSY_REASON, None if self.strict else "OpenBroadcast's model")
+                    info[eid] = engines.loading(standin[2], None if self.strict else "OpenBroadcast's model")
                     continue
                 detail = getattr(e, "model_name", "")
                 if getattr(e, "covers", None):
@@ -461,21 +461,22 @@ class AudioChain:
         for e in chain:
             try:
                 y = e.process(y)
-            except engines.NotReady:
-                # NVIDIA's runtime is loading a model for another effect and did not answer in time
-                # for this block. Not a failure: the effect keeps its model and is asked again with
-                # the next block; this one goes through what the mode allows meanwhile.
-                y = self._stand_in(e).process(y)
+            except engines.NotReady as why:
+                # NVIDIA's runtime is loading a model for another effect, or is busy, and did not
+                # answer in time for this block. Not a failure: the effect keeps its model and is
+                # asked again with the next block; this one goes through what the mode allows.
+                y = self._stand_in(e, str(why) or BUSY_REASON).process(y)
             except Exception as err:  # noqa: BLE001
                 if getattr(e, "backend", "") != "nvidia-maxine":
                     raise
                 y = self._replace_failed(e, err).process(y)
         return y
 
-    def _stand_in(self, busy):
+    def _stand_in(self, busy, why: str = BUSY_REASON):
         """What processes a block in place of an NVIDIA effect that is waiting for its runtime.
         NVIDIA preferred: OpenBroadcast's model for each effect it covers, built the first time it
-        is needed. NVIDIA only: nothing (the block passes unchanged)."""
+        is needed. NVIDIA only: nothing (the block passes unchanged). `why`: what the runtime
+        said, for the effect's card."""
         have = self._standins.get(id(busy))
         if have is None:
             ids = getattr(busy, "covers", None) or (busy.effect_id,)
@@ -483,18 +484,18 @@ class AudioChain:
             effects = []
             for eid in ids:
                 if self.strict:
-                    eff = UnavailableEffect(eid, LoadingReason(BUSY_REASON))
+                    eff = UnavailableEffect(eid, LoadingReason(why))
                 else:
                     eff = _open_effect(eid, self.allow_download)
-                    eff.nvidia_fallback = LoadingReason(BUSY_REASON)
+                    eff.nvidia_fallback = LoadingReason(why)
                 eff.configure(params)
                 eff.reset()
                 effects.append(eff)
-            log.info("%s: %s; %s meanwhile", ", ".join(ids), BUSY_REASON,
+            log.info("%s: %s; %s meanwhile", ", ".join(ids), why,
                      "not processing" if self.strict else "OpenBroadcast's model")
-            have = [_Sequence(effects), 0.0]
+            have = [_Sequence(effects), 0.0, why]
             self._standins[id(busy)] = have
-        have[1] = time.monotonic()
+        have[1], have[2] = time.monotonic(), why
         return have[0]
 
     def _replace_failed(self, failed, err: Exception):
