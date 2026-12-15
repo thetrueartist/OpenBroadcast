@@ -239,11 +239,22 @@ class AutoFrame(VideoEffect):
         if face is None:
             return full
         fx, fy, fw, fh = face.box
-        frac = 0.16 + 0.34 * self.zoom  # face height as a fraction of the crop
+        # Face height as a fraction of the crop: 0.16 to 0.66 over the Zoom setting, 0.41 at its
+        # middle. (To 1.1.20 it was 0.16 to 0.5, 0.33 at the middle: someone at a desk, whose face
+        # is a quarter to a third of the picture's height, got a crop of 1.0 to 1.3 times.)
+        frac = 0.16 + 0.50 * self.zoom
         crop_h = float(np.clip(fh / frac, h * 0.3, h))
         cx = fx + fw / 2
         cy = fy + fh / 2 + crop_h * 0.12  # keep head in the upper third
         return np.array([cx, cy, crop_h], np.float32)
+
+    def doing(self, face: Optional[Face], h: int) -> str:
+        """What the framing is doing, for the effect's card and the log: whether a face was found,
+        and the crop being held, to the nearest tenth so that the text does not change every frame."""
+        if face is None:
+            return "no face found"
+        crop = float(self.state[2]) if self.state is not None else float(h)
+        return f"zoom {max(1.0, h / max(crop, 1.0)):.1f}x"
 
     def process(self, frame, ctx):
         h, w = frame.shape[:2]
@@ -254,13 +265,14 @@ class AutoFrame(VideoEffect):
             try:   # NVIDIA's FaceBoxDetection, largest face first
                 boxes = sorted(ar.face_boxes(frame), key=lambda b: -b[2] * b[3])
                 face = Face(np.array(boxes[0], np.float32), np.zeros((5, 2), np.float32), 1.0) if boxes else None
-                self.used(engines.NVIDIA, "FaceBoxDetection; framing by OpenBroadcast")
+                self.used(engines.NVIDIA, f"FaceBoxDetection; framing by OpenBroadcast; {self.doing(face, h)}")
             except Exception as e:  # noqa: BLE001
                 ar, err = None, self.nvidia_failed(ar, "FaceBoxDetection", e)
         if ar is None:
-            self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(ctx.hub, err, ar=True))
             faces = ctx.faces()
             face = faces[0] if faces else None
+            self.used(engines.OPEN, f"{self.open_detail}; {self.doing(face, h)}",
+                      self.why_not_nvidia(ctx.hub, err, ar=True))
         now = time.monotonic()
         if face is not None:
             self.last_seen = now
@@ -985,6 +997,7 @@ class SuperResolution(VideoEffect):
         self.out_w = int(params.get("outputWidth", 0) or 0)
         self.out_h = int(params.get("outputHeight", 1440) or 0)
         self.mode = str(params.get("mode", "quality"))
+        self.fast, self._open_slow = 0.0, 0
 
     def output_size(self, w: int, h: int) -> Optional[tuple[int, int]]:
         return vsr_output_size(w, h, self.out_w, self.out_h)
@@ -1054,7 +1067,31 @@ class SuperResolution(VideoEffect):
                 return out
             except Exception as e:  # noqa: BLE001
                 err = self.nvidia_failed(maxine, "SuperRes", e)
+        if self.realtime and self.fast:
+            # live, and the sharpened upscale below does not keep up at this size (147 ms a frame for
+            # 3840x2160 on a fast processor): a plain resize, and the effect says so
+            self.used(engines.OPEN, f"{self.open_detail}, plain resize (the sharpened one took "
+                      f"{self.fast:.0f} ms a frame)", self.why_not_nvidia(hub, err))
+            return cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
         self.used(engines.OPEN, self.open_detail, self.why_not_nvidia(hub, err))
+        t0 = time.perf_counter()
+        out = self._open(frame, size)
+        if self.realtime:
+            ms = (time.perf_counter() - t0) * 1000
+            self._open_slow = self._open_slow + 1 if ms > self.open_budget_ms else 0
+            if self._open_slow >= 5:
+                self.fast = ms
+                log.info("OpenBroadcast's upscaler takes %.0f ms a frame at %dx%d; a plain resize for live video",
+                         ms, size[0], size[1])
+        return out
+
+    #: what OpenBroadcast's own upscale of a live frame may take; over it five frames running, the
+    #: effect resizes without sharpening (until it is configured again)
+    open_budget_ms = 45.0
+    _open_slow = 0
+    fast = 0.0
+
+    def _open(self, frame, size):
         interp = cv2.INTER_LANCZOS4 if self.mode == "quality" else cv2.INTER_CUBIC
         up = cv2.resize(frame, size, interpolation=interp)
         if self.mode == "quality":
