@@ -68,6 +68,84 @@ def test_translator_stage_reads_the_corpus_results(tmp_path, setup):
     assert "94/94" in res["summary"]
 
 
+_CORPUS_ERRORS = [
+    {"name": "directed_conversions", "status": "WRONG_RESULT",
+     "detail": "l: 6/3072 elements differ, first at [11]: np.uint32(0) vs np.uint32(2147483648)"},
+    {"name": "sin_after_division", "status": "WRONG_RESULT", "detail": "out: max relative error 2.394e-05"},
+    {"name": "atomic_return", "status": "WRONG_RESULT",
+     "detail": "acc: 1/64 elements differ, first at [1]: np.int32(-3129) vs np.int32(1989)"},
+    {"name": "atomic_return@gshared", "status": "WRONG_RESULT", "shared_in_global": True,
+     "detail": "acc: 1/64 elements differ, first at [1]: np.int32(-3129) vs np.int32(77)"},
+]
+
+
+def _translator_stage(tmp_path, setup, kernels, build, name="run"):
+    script = tmp_path / f"{name}.py"
+    script.write_text("import json, sys\nfrom pathlib import Path\n"
+                      "out = Path(sys.argv[sys.argv.index('--out') + 1]); out.mkdir(parents=True, exist_ok=True)\n"
+                      f"(out / 'results.json').write_text(json.dumps({{'simulated': False, 'kernels': {kernels!r}}}))\n"
+                      .replace("True", "True").replace("true", "True"))
+    r = runner.Run(tmp_path / name, setup, lambda m: None, launch=_spec, translator_cmd=[sys.executable, str(script)])
+    r.translator_build = build
+    return r, r._stage_translator()
+
+
+def test_a_kernel_the_corpus_gets_wrong_is_named_and_not_held_against_the_gpu(tmp_path, setup):
+    """Four expected outputs of the pinned translator build's corpus are wrong (a NaN as a 64-bit
+    integer, a sum judged where it cancels, a cell every thread writes). A GPU that differs in
+    exactly those ways passes, and the summary and the report say which and why."""
+    good = [{"name": f"k{i}", "status": "ok"} for i in range(99)]
+    r, res = _translator_stage(tmp_path, setup, good + _CORPUS_ERRORS, "ba218da0ace896278dca57e1ea44d4d01f0a1f5a")
+    assert res["status"] == "pass"
+    assert "99/103 kernels as expected" in res["summary"]
+    assert "4 of the others are errors of the test itself, not of the GPU" in res["summary"]
+    assert res["details"]["failures"] == []
+    assert [e["name"] for e in res["details"]["corpus_errors"]] == [k["name"] for k in _CORPUS_ERRORS]
+    assert all(e["why"] for e in res["details"]["corpus_errors"])
+    state = {"app": "t", "started": "now", "stages": {"translator": res}}
+    report = runner.write_report(tmp_path / "run", state).read_text(encoding="utf-8")
+    assert "## translator" in report and "Why the test is wrong" in report
+    assert "| directed_conversions | l: 6/3072 elements differ" in report
+    assert "did not give the expected output" not in report
+
+
+@pytest.mark.parametrize("change", [
+    # the same kernel differing in another way
+    {"name": "directed_conversions", "status": "WRONG_RESULT", "detail": "l: 7/3072 elements differ, first at [11]: np.uint32(0) vs np.uint32(2147483648)"},
+    {"name": "directed_conversions", "status": "WRONG_RESULT", "detail": "h: 6/512 elements differ, first at [3]: np.uint32(1) vs np.uint32(2)"},
+    {"name": "sin_after_division", "status": "WRONG_RESULT", "detail": "out: max relative error 2.394e-03"},
+    {"name": "sin_after_division", "status": "gpu_error", "detail": "out: max relative error 2.394e-05"},
+    {"name": "atomic_return", "status": "WRONG_RESULT", "detail": "out: 3/64 elements differ, first at [1]: np.int32(1) vs np.int32(2)"},
+    # another kernel
+    {"name": "float_to_int", "status": "WRONG_RESULT", "detail": "out: 1/2560 elements differ, first at [694]: np.int32(0) vs np.int32(1)"},
+])
+def test_anything_else_such_a_kernel_does_is_a_failure(tmp_path, setup, change):
+    kernels = [{"name": "k0", "status": "ok"}] + [k for k in _CORPUS_ERRORS if k["name"] != change["name"]] + [change]
+    r, res = _translator_stage(tmp_path, setup, kernels, "ba218da0ace896278dca57e1ea44d4d01f0a1f5a")
+    assert res["status"] == "fail"
+    assert [k["name"] for k in res["details"]["failures"]] == [change["name"]]
+    report = runner.write_report(tmp_path / "run", {"app": "t", "started": "now", "stages": {"translator": res}})
+    assert "did not give the expected output" in report.read_text(encoding="utf-8")
+
+
+def test_a_corpus_error_belongs_to_one_translator_build(tmp_path, setup):
+    """The list is for the build whose corpus has the errors: with any other build, or one that
+    cannot be told, the same results are failures."""
+    kernels = [{"name": "k0", "status": "ok"}] + _CORPUS_ERRORS
+    for i, build in enumerate(("", "0123456789abcdef0123", "ba218da0")):
+        _, res = _translator_stage(tmp_path, setup, kernels, build, name=f"run{i}")
+        assert res["status"] == "fail" and len(res["details"]["failures"]) == 4, build
+        assert res["details"]["corpus_errors"] == []
+    assert set(runner.CORPUS_ERRATA) == {"ba218da0ace8"}
+
+
+def test_the_corpus_errors_are_those_of_the_pinned_translator():
+    """When the pin moves to a build with the corrected corpus the list has to go with it."""
+    import json
+    pin = json.loads((Path(runner.__file__).resolve().parents[2] / "translator" / "PIN.json").read_text())
+    assert set(runner.CORPUS_ERRATA) <= {pin["commit"][:12]}
+
+
 def test_under_zluda_the_translator_stage_also_runs_the_shared_memory_variants(tmp_path, setup, monkeypatch):
     """Through ZLUDA the corpus's kernels that use shared memory run once more as the variants with
     that memory in global memory; one that ran on ordinary shared memory instead is a failure."""

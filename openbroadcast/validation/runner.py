@@ -41,6 +41,39 @@ from ..branding import APP_NAME, APP_VERSION
 from ..core.paths import data_dir, logs_dir
 
 STAGES = ("environment", "gpu", "translator", "inference", "combined", "performance", "report")
+#: Kernels of the translator's test corpus whose expected output is wrong, for the translator build
+#: (its commit) the corpus belongs to: {kernel: (how its difference reads, why the corpus is wrong)}.
+#: A kernel is put down to the corpus only when it differs in exactly that way; anything else it
+#: does is a failure like any other. An entry goes when the pinned build has the corrected corpus.
+CORPUS_ERRATA = {
+    "ba218da0ace8": {
+        "directed_conversions": (
+            r"l: 6/3072 elements differ, first at \[11\]: np\.uint32\(0\) vs np\.uint32\(2147483648\)",
+            "the corpus expects 0 for a NaN converted to a 64-bit integer; NVIDIA's PTX reference gives the top "
+            "bit alone, which is what the GPU returned"),
+        "sin_after_division": (
+            r"out: max relative error [1-9]\.\d+e-0[5-9]$",
+            "judged by a relative tolerance where its sum nearly cancels: one unit in the last place of the "
+            "sine is 1e-5 of the output, and NVIDIA documents a larger error for its own sine"),
+        "atomic_return": (
+            r"acc: 1/64 elements differ, first at \[1\]: ",
+            "every thread writes its own value to one cell and the corpus expects the last thread's; on a "
+            "GPU any thread can be last"),
+    },
+}
+CORPUS_ERRATA["ba218da0ace8"]["atomic_return@gshared"] = CORPUS_ERRATA["ba218da0ace8"]["atomic_return"]
+
+
+def corpus_erratum(build: str, kernel: dict) -> Optional[str]:
+    """Why this kernel's result is the corpus's doing and not the GPU's, or None."""
+    import re
+    known = CORPUS_ERRATA.get((build or "")[:12], {}).get(kernel.get("name", ""))
+    if (known and kernel.get("status") == "WRONG_RESULT"
+            and re.match(known[0], str(kernel.get("detail", "")))):
+        return known[1]
+    return None
+
+
 Log = Callable[[str], None]
 #: calls of each video and AR check (the first loads the model and is timed apart), and how much of
 #: the reference recording the audio checks process (None: all of it). The offline runs of this test
@@ -108,6 +141,8 @@ class Run:
         self.log = log
         self._launch = launch
         self._translator_cmd = translator_cmd
+        #: the commit of the translator build whose corpus the translator stage runs (its BUILD.json)
+        self.translator_build = ""
         self.state_path = self.root / "state.json"
         self.state = self._load()
         self.client = None
@@ -236,6 +271,11 @@ class Run:
                 return {"status": "skipped", "summary": f"no translator executable at {exe}"}
             corpus = exe.parent / "_internal" / "sasslift" / "corpus.zip"
             cmd = [str(exe), "hw-validate", "--corpus", str(corpus)]
+            try:
+                self.translator_build = str(json.loads((exe.parent / "BUILD.json").read_text(encoding="utf-8"))
+                                            .get("commit", ""))
+            except (OSError, ValueError):
+                self.translator_build = ""
         spec = self._launch() if self._launch else runtime_env.launch_spec(self.settings)
         # Without the launch checking of a recorded run: it waits for the GPU after every launch,
         # which took 170 to 210 ms a launch on an RX 9070 XT and made this stage last over an hour
@@ -261,20 +301,32 @@ class Run:
             counts[k.get("status", "?")] = counts.get(k.get("status", "?"), 0) + 1
         good = sum(v for s, v in counts.items() if s in ("ok", "ok_within_tolerance"))
         simulated = bool(data.get("simulated"))
+        failures = [k for k in kernels if k.get("status") not in ("ok", "ok_within_tolerance")]
+        # a kernel whose expected output is known to be wrong in this build's corpus, and that
+        # differs in exactly that way, says nothing against the GPU: it is named with the reason
+        corpus_errors = []
+        for k in failures:
+            why = corpus_erratum(self.translator_build, k)
+            if why:
+                corpus_errors.append({"name": k.get("name"), "detail": k.get("detail"), "why": why})
+        named = {e["name"] for e in corpus_errors}
+        failures = [k for k in failures if k.get("name") not in named]
         if not kernels:
             status = "fail"
         elif simulated:
             status = "not_hardware"
         else:
-            status = "pass" if good == len(kernels) else "fail"
+            status = "pass" if not failures else "fail"
         variants = [k for k in kernels if k.get("shared_in_global")]
         variants_ok = sum(1 for k in variants if k.get("status") in ("ok", "ok_within_tolerance"))
         return {"status": status, "summary": f"{good}/{len(kernels)} kernels as expected {counts}"
+                + (f"; {len(corpus_errors)} of the others are errors of the test itself, not of the GPU "
+                   f"({', '.join(sorted(named))}: see the report)" if corpus_errors else "")
                 + (f"; with shared memory in global memory: {variants_ok}/{len(variants)}" if variants else "")
                 + (" (SIMULATED: not hardware evidence)" if simulated else ""),
                 "details": {"device": data.get("device"), "counts": counts, "simulated": simulated,
                             "shared_in_global": {"run": len(variants), "as_expected": variants_ok},
-                            "failures": [k for k in kernels if k.get("status") not in ("ok", "ok_within_tolerance")][:40]}}
+                            "failures": failures[:40], "corpus_errors": corpus_errors}}
 
     def _sampled(self, name: str, fn):
         from .gpu_monitor import GpuSampler
@@ -771,6 +823,23 @@ def write_report(root: Path, state: dict) -> Path:
     lines += ["", "A stage that ran on this GPU through NVIDIA's runtime is hardware evidence for this "
               "GPU, driver and build only. Video and AR checks are well-formedness and timing checks; "
               "their pictures are in video/ for review. Audio is scored against the clean reference.", ""]
+    tr = (st.get("translator") or {}).get("details") or {}
+    if tr.get("failures") or tr.get("corpus_errors"):
+        cell = lambda v: str(v or "").replace("|", "/")[:240]                     # noqa: E731
+        lines += ["## translator", ""]
+        if tr.get("failures"):
+            lines += ["Test kernels that did not give the expected output:", "",
+                      "| Kernel | Result | Detail |", "|---|---|---|"]
+            lines += [f"| {cell(k.get('name'))} | {cell(k.get('status'))} | {cell(k.get('detail'))} |"
+                      for k in tr["failures"]]
+            lines.append("")
+        if tr.get("corpus_errors"):
+            lines += ["Test kernels whose expected output is wrong in this translator build's corpus. What the "
+                      "GPU returned is right; the corpus is corrected in the translator and comes with its "
+                      "next build.", "", "| Kernel | What the test reported | Why the test is wrong |", "|---|---|---|"]
+            lines += [f"| {cell(k.get('name'))} | {cell(k.get('detail'))} | {cell(k.get('why'))} |"
+                      for k in tr["corpus_errors"]]
+            lines.append("")
     perf = (st.get("performance") or {}).get("details") or {}
     if perf:
         lines += ["## performance", "", "As the application runs them, with nothing recorded. Milliseconds are for one "
