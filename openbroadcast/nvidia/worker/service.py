@@ -28,6 +28,7 @@ again.
 """
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from collections import deque
@@ -282,6 +283,15 @@ class NvidiaService:
                  separate: bool = True):
         self._runtimes = runtimes
         self._wanted = False
+
+        def changed(kind: str) -> Optional[Callable[[], None]]:
+            """`on_change` for one runtime's worker: told which runtime it was, if it takes that
+            (so that a change of the video worker does not rebuild the microphone's effects)."""
+            try:
+                told = on_change is not None and len(inspect.signature(on_change).parameters) >= 1
+            except (TypeError, ValueError):
+                told = False
+            return (lambda: on_change(kind)) if told else on_change
         if separate:
             def only(kind: str) -> Callable[[], dict]:
                 return lambda: {kind: runtimes().get(kind)}
@@ -289,7 +299,7 @@ class NvidiaService:
             def log_for(kind: str) -> Optional[Path]:
                 # a file each: a worker's reason for stopping is read from what it wrote itself
                 return log_path.with_name(f"{log_path.stem}-{kind}{log_path.suffix}") if log_path else None
-            self.workers = {k: _RuntimeWorker(launch, only(k), on_change, log_for(k), self.NAMES[k])
+            self.workers = {k: _RuntimeWorker(launch, only(k), changed(k), log_for(k), self.NAMES[k])
                             for k in self.RUNTIMES}
         else:
             one = _RuntimeWorker(launch, runtimes, on_change, log_path)

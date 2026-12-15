@@ -154,20 +154,24 @@ class Engine:
             nvidia.set_factories()
             self.nvidia.stop()
 
-    def _on_nvidia_change(self) -> None:
-        """The worker became ready, failed or restarted: rebuild the effects so each one runs, and
-        reports, what is now available."""
+    def _on_nvidia_change(self, kind: Optional[str] = None) -> None:
+        """A worker became ready, failed or restarted, or an audio model was loaded: rebuild the
+        effects so each one runs, and reports, what is now available. `kind`: the runtime whose
+        worker it was ("afx", "vfx", "ar"), or None for all of them (one process for everything).
+        The microphone's and the speaker's effects are rebuilt, which resets their models' state,
+        only for the audio worker; the camera's only for the video and AR workers."""
         self.emit("nvidia", self.nvidia.status())
         if not self.started:
             return
         s = self.state.settings()
         m = modes.mode(s)
-        for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):
-            if route is not None:
-                route.chain.reload(modes.legacy_engine(m), s.get("nvidia_afx_dir") or "",
-                                   strict=m == modes.NVIDIA_ONLY)
-                self._apply_audio_effects(section)
-        if self.video is not None:
+        if kind in (None, "afx"):
+            for section, route in ((catalog.MICROPHONE, self.mic_route), (catalog.SPEAKER, self.speaker_route)):
+                if route is not None:
+                    route.chain.reload(modes.legacy_engine(m), s.get("nvidia_afx_dir") or "",
+                                       strict=m == modes.NVIDIA_ONLY)
+                    self._apply_audio_effects(section)
+        if kind in (None, "vfx", "ar") and self.video is not None:
             self._apply_video_engine()
 
     # ---------------------------------------------------------------- audio

@@ -235,6 +235,55 @@ def test_the_engine_says_which_worker_failed_and_which_still_run(tmp_path):
         svc.stop()
 
 
+def test_a_change_of_one_runtimes_worker_rebuilds_only_its_effects(tmp_path):
+    """With a worker for each runtime, the video worker becoming ready (or being lost and started
+    again) rebuilt the microphone's effects too, which resets their models' state mid-sentence.
+    Whoever is told of a change is told whose it was; the engine rebuilds only that side."""
+    from types import SimpleNamespace
+    from openbroadcast.core import catalog
+    from openbroadcast.core.engine import Engine
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    told = []
+    svc = NvidiaService(_spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None},
+                        on_change=lambda kind=None: told.append(kind), log_path=tmp_path / "w.log")
+    try:
+        svc.ensure_started()
+        deadline = time.monotonic() + 60
+        while len(told) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert sorted(told) == ["afx", "vfx"]
+    finally:
+        svc.stop()
+    one = []
+    svc = NvidiaService(_spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None},
+                        on_change=lambda kind=None: one.append(kind), log_path=tmp_path / "w.log", separate=False)
+    try:
+        svc.ensure_started()
+        deadline = time.monotonic() + 60
+        while not one and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert one == [None]                               # one process: everything changed
+    finally:
+        svc.stop()
+
+    done = []
+    chain = SimpleNamespace(reload=lambda *a, **k: done.append("audio reloaded"))
+    eng = SimpleNamespace(emit=lambda *a: None, nvidia=SimpleNamespace(status=lambda: {}), started=True,
+                          state=SimpleNamespace(settings=lambda: {}), mic_route=SimpleNamespace(chain=chain),
+                          speaker_route=None, video=object(),
+                          _apply_audio_effects=lambda section: done.append(("audio", section)),
+                          _apply_video_engine=lambda: done.append("video"))
+    Engine._on_nvidia_change(eng, "vfx")
+    Engine._on_nvidia_change(eng, "ar")
+    assert done == ["video", "video"]                      # the microphone's effects were left alone
+    del done[:]
+    Engine._on_nvidia_change(eng, "afx")
+    assert done == ["audio reloaded", ("audio", catalog.MICROPHONE)]
+    del done[:]
+    Engine._on_nvidia_change(eng)
+    assert done == ["audio reloaded", ("audio", catalog.MICROPHONE), "video"]
+
+
 def test_service_without_runtimes_fails_with_the_reason():
     from openbroadcast.nvidia.worker.service import NvidiaService
     svc = NvidiaService(_spec, lambda: {"afx": None, "vfx": None, "ar": None})
