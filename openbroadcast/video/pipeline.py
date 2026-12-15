@@ -36,6 +36,10 @@ class EffectRunner:
         self.errors: deque = deque(maxlen=20)
         self.last_alpha: Optional[np.ndarray] = None
 
+    def effect(self, effect_id: str):
+        """The effect's object, once it has been switched on here (None before)."""
+        return self._effects.get(effect_id)
+
     def update(self, enabled: dict[str, dict]) -> None:
         with self._lock:
             new = {k: v for k, v in enabled.items() if k != "video_frame_generation"}

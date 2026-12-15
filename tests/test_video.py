@@ -160,15 +160,21 @@ def test_live_noise_removal_gives_nvidias_model_a_smaller_picture_when_it_cannot
     assert out.shape == frame.shape and Hub.maxine.sizes[-1] == (540, 960)
     detail = nr.last_engine["detail"]
     assert nr.last_engine["engine"] == engines.NVIDIA and "960x540" in detail and "82 ms a frame at 1920x1080" in detail
-    nr.reset()                                             # switched on again: the frame's own size is tried again
-    assert nr.height == 0 and nr.chain_steps(1920, 1080) is not None
-    # a 1280x720 camera at 37 ms: 540 lines
+    # Switched off and on again: the smaller picture is kept. NVIDIA's runtime keeps one size of
+    # a model, so the frame's own size tried again is a model load, a second of slow frames, and
+    # the smaller size loaded again.
+    nr.reset()
+    assert nr.chain_steps(1920, 1080) is None
+    nr.process(frame, Ctx())
+    assert Hub.maxine.sizes[-1] == (540, 960)
+    # a camera of another size starts at its own: 1280x720 at 37 ms a frame, then 540 lines
+    assert nr.chain_steps(1280, 720) is not None
     for _ in range(3):
         nr.took(37.0, 1280, 720)
-    assert nr.height == 540
+    assert nr.height == 540 and nr.chain_steps(1280, 720) is None
     # a file: never
-    nr.reset()
-    nr.realtime = False
+    nf = fx.create_effect("video_noise_removal")
+    nf.SLOW_FRAMES, nf.realtime = 3, False
     for _ in range(10):
-        nr.took(500.0, 1920, 1080)
-    assert nr.height == 0
+        nf.took(500.0, 1920, 1080)
+    assert nf.height == 0 and nf.chain_steps(1920, 1080) is not None

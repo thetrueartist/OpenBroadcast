@@ -641,6 +641,7 @@ class Run:
                         runner.process(frame.copy())                # loads what the case needs
                         load_ms = (time.perf_counter() - t) * 1000
                         runner.process(frame.copy())
+                        _settle(runner, frame)
                         for p in (video, ar):
                             if p is not None:
                                 p.stats()                          # count from here
@@ -662,6 +663,7 @@ class Run:
                                     "processes": len({id(p.ch.client) for p, used in ((video, needs_vfx), (ar, needs_ar))
                                                       if used}),
                                     "engines": {k: v["engine"] for k, v in info.items()},
+                                    "ran": {k: v.get("detail", "") for k, v in info.items()},
                                     **({} if nvidia else {"why": "; ".join(
                                         f"{k}: {v.get('error') or v.get('fallback')}" for k, v in info.items()
                                         if v["engine"] != engines.NVIDIA)})}
@@ -695,9 +697,10 @@ class Run:
                         p.close()
                     except Exception:  # noqa: BLE001
                         pass
-        for client in (self.client, c_ar):       # the profile's workers are its own
-            if client is not None:
-                client.stop()
+            if c_ar is not None:
+                c_ar.stop()
+        if self.client is not None:              # the profile's workers are its own
+            self.client.stop()
         out.update(self._profiles(rts, fake))
         ran = [r for r in out.values() if r["status"] != "skipped"]
         status = ("not_hardware" if fake else "fail" if not ran or any(r["status"] == "fail" for r in ran) else "pass")
@@ -712,6 +715,22 @@ class Run:
 
 
 # -- helpers -----------------------------------------------------------------------------------------
+
+def _settle(runner, frame) -> None:
+    """Live noise removal gives NVIDIA's model a smaller picture when its frames take too long,
+    after SLOW_FRAMES of them, and the model is then loaded at that size. Run frames until it has
+    chosen, so that the frames that are timed are all what a user ends up with (the effect's line
+    in "ran" says which size that is, and what the frame's own size took)."""
+    nr = runner.effect("video_noise_removal")
+    if nr is None or not hasattr(nr, "SLOW_FRAMES"):
+        return
+    for _ in range(len(nr.HEIGHTS)):
+        before = nr.height
+        for _ in range(nr.SLOW_FRAMES + 2):
+            runner.process(frame.copy())
+        if nr.height == before:
+            return
+
 
 def _reverb(x: np.ndarray, rt60: float = 0.5, sr: int = 48000) -> np.ndarray:
     """A reproducible synthetic room: exponentially decaying noise impulse response."""

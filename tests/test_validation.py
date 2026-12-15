@@ -324,6 +324,41 @@ def test_the_performance_stage_runs_eye_contact_in_a_worker_of_its_own_as_the_ap
         assert ("worker-ar.log" in zf.namelist()) is (not single)
 
 
+def test_the_performance_stage_times_noise_removal_as_a_user_ends_up_with_it(tmp_path, setup, monkeypatch):
+    """Live noise removal gives NVIDIA's model a smaller picture when its frames take too long, and
+    the model is then loaded at that size. Inside the frames that were timed, that made a figure of
+    two sizes and a model load; and the case after it sent the frame's own size as an ordinary
+    frame, NVIDIA's runtime loaded the model again inside it, and the case failed as "busy". The
+    stage lets the effect choose first, and a model at another size is loaded as a load."""
+    from openbroadcast.nvidia.worker import client as wc
+    from openbroadcast.video import effects as fx
+    monkeypatch.setattr(runner, "PERFORMANCE_FRAMES", 4)
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((1280, 720),))
+    monkeypatch.setattr(runner, "PROFILE_FRAMES", 1)
+    monkeypatch.setattr(runner, "PROFILE_SETTLE", 0.0)
+    monkeypatch.setattr(fx.VideoNoiseRemoval, "SLOW_FRAMES", 3)
+    monkeypatch.setattr(wc, "FRAME_TIMEOUT", 0.25)         # a frame may take less than a load does
+
+    def slow():                                            # 50 ms a frame: more than a live frame has
+        spec = _spec()
+        return LaunchSpec(spec.command, {**spec.env, "OPENBROADCAST_WORKER_FAKE_FRAME": "0.05",
+                                         "OPENBROADCAST_WORKER_FAKE_LOAD": "0.5"}, spec.cwd)
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=slow)
+    try:
+        res = r._performance()
+    finally:
+        if r.client is not None:
+            r.client.stop()
+    d = res["details"]
+    alone, both = d["noise_removal_720p"], d["noise_removal_and_blur_720p"]
+    assert alone["status"] == "not_hardware", alone
+    assert "Denoising at 640x360" in alone["ran"]["video_noise_removal"]      # what the four frames were
+    assert alone["timing"]["calls"] == 4 and alone["timing"]["max_ms"] < 250  # and no model load among them
+    assert both["status"] == "not_hardware", both                              # the model at 720 lines again: a load
+    assert both["engines"] == {"video_noise_removal": "nvidia-maxine", "background_blur": "nvidia-maxine"}
+    assert both["timing"]["max_ms"] < 250
+
+
 def test_the_profile_says_which_kernels_a_frame_goes_to(tmp_path, setup, monkeypatch):
     """Each model a few frames in a worker of its own with ZLUDA's launch profile on. The stand-in
     writes the profile's lines as ZLUDA does: a launch of one kernel a frame, a millisecond each."""

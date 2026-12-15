@@ -169,6 +169,7 @@ class VideoNoiseRemoval(VideoEffect):
         self.prev: Optional[np.ndarray] = None
         self.strength = 0.0
         self.height = 0          # of the picture NVIDIA's model gets; 0: the frame's own
+        self._sized = (0, 0)     # the frame size that height was chosen for
         self._slow = 0
         self._full = (0.0, 0, 0)  # what it took at the frame's own size: ms, width, height
 
@@ -176,11 +177,21 @@ class VideoNoiseRemoval(VideoEffect):
         self.strength = float(params.get("strength", 0.0))
 
     def reset(self) -> None:
+        # The smaller picture is kept. What made the model too slow at this frame size is the model
+        # and the GPU, and trying the frame's own size again each time the effect is switched on
+        # costs two model loads (NVIDIA's runtime keeps one size of a model) around a second of
+        # slow frames.
         self.prev = None
-        self.height, self._slow = 0, 0
+        self._slow = 0
+
+    def _lines(self, w: int, h: int) -> int:
+        """The height of the picture NVIDIA's model gets for a w x h frame; 0: the frame's own."""
+        if self._sized != (w, h):
+            self._sized, self.height, self._slow = (w, h), 0, 0
+        return self.height if self.realtime and 0 < self.height < h else 0
 
     def chain_steps(self, w: int, h: int) -> Optional[dict]:
-        if self.height and self.height < h:
+        if self._lines(w, h):
             return None             # on a smaller picture: on its own, resized here
         return {"steps": [("denoise", {"strength": self.strength})], "detail": "Denoising"}
 
@@ -189,7 +200,7 @@ class VideoNoiseRemoval(VideoEffect):
         shared with other effects. The time goes with the number of pixels."""
         if not self.realtime:
             return
-        now = min(self.height or h, h)
+        now = self._lines(w, h) or h
         self._slow = self._slow + 1 if ms > self.budget_ms else 0
         if self._slow < self.SLOW_FRAMES:
             return
@@ -211,11 +222,12 @@ class VideoNoiseRemoval(VideoEffect):
             h, w = frame.shape[:2]
             try:
                 t0 = time.perf_counter()
-                if self.realtime and self.height and self.height < h:
-                    sw = int(round(w * self.height / h / 2)) * 2
-                    small = cv2.resize(frame, (sw, self.height), interpolation=cv2.INTER_AREA)
+                lines = self._lines(w, h)
+                if lines:
+                    sw = int(round(w * lines / h / 2)) * 2
+                    small = cv2.resize(frame, (sw, lines), interpolation=cv2.INTER_AREA)
                     out = cv2.resize(maxine.denoise(small, self.strength), (w, h), interpolation=cv2.INTER_CUBIC)
-                    detail = (f"Denoising at {sw}x{self.height}, resized by OpenBroadcast (it took "
+                    detail = (f"Denoising at {sw}x{lines}, resized by OpenBroadcast (it took "
                               f"{self._full[0]:.0f} ms a frame at {self._full[1]}x{self._full[2]})")
                 else:
                     out = maxine.denoise(frame, self.strength)
