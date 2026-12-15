@@ -1,0 +1,65 @@
+diff --git a/zluda_cache/src/lib.rs b/zluda_cache/src/lib.rs
+index acd262e..43fedfd 100644
+--- a/zluda_cache/src/lib.rs
++++ b/zluda_cache/src/lib.rs
+@@ -34,6 +34,13 @@ impl ModuleCache {
+ 
+     pub fn open(file_path: &str) -> Option<Self> {
+         let mut conn = SqliteConnection::establish(file_path).ok()?;
++        // Several processes use this file at once (an application's workers, a test beside it), and
++        // every lookup writes (it records the access). Without a busy timeout a lookup that meets
++        // another process's write fails at once, which reads as "not compiled yet": the module is
++        // compiled again, seconds of it, and the result is thrown away when the insert fails too.
++        // Wait for the other process instead. This comes first: setting the journal mode needs
++        // the lock as well.
++        conn.batch_execute("PRAGMA busy_timeout = 15000;").ok()?;
+         conn.batch_execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+             .ok()?;
+         conn.run_pending_migrations(MIGRATIONS).ok()?;
+@@ -104,6 +111,46 @@ mod tests {
+         pub value: i64,
+     }
+ 
++    // Two processes on one cache file: while one is in the middle of a write, the other's lookup
++    // waits and finds its module. Without the busy timeout it failed at once and reported the
++    // module as never compiled.
++    #[test]
++    fn a_lookup_waits_for_another_connections_write() {
++        let path = std::env::temp_dir().join(format!(
++            "zluda_cache_busy_{}_{}.db",
++            std::process::id(),
++            ModuleCache::time_now()
++        ));
++        let file = path.to_string_lossy().to_string();
++        use diesel::connection::SimpleConnection;
++        let module_key = |accessed: i64| super::ModuleKey {
++            hash: ArrayString::from("busy_hash").unwrap(),
++            compiler_version: "1.0.0",
++            zluda_version: "1.0.0",
++            device: "test_device",
++            backend_key: "{}".to_string(),
++            last_access: accessed,
++        };
++        let mut writer = ModuleCache::open(&file).unwrap();
++        writer.insert_module(&module_key(1), &[1, 2, 3]);
++        let mut reader = ModuleCache::open(&file).unwrap();
++        writer.0.batch_execute("BEGIN IMMEDIATE;").unwrap();
++        let held = std::thread::spawn(move || {
++            std::thread::sleep(std::time::Duration::from_millis(400));
++            writer.0.batch_execute("COMMIT;").unwrap();
++        });
++        let started = std::time::Instant::now();
++        let found = reader.get_module_binary(&module_key(2));
++        let waited = started.elapsed();
++        held.join().unwrap();
++        drop(reader);
++        for suffix in ["", "-wal", "-shm"] {
++            let _ = std::fs::remove_file(format!("{file}{suffix}"));
++        }
++        assert_eq!(found, Some(vec![1, 2, 3]));
++        assert!(waited >= std::time::Duration::from_millis(300), "{waited:?}");
++    }
++
+     #[test]
+     fn empty_db_returns_no_module() {
+         let mut db = ModuleCache::open(":memory:").unwrap();

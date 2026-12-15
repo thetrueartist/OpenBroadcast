@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Twelve patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Thirteen patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -17,9 +17,22 @@ git -C ZLUDA apply ../compat/zluda-patches/0009-launch-profile.patch
 git -C ZLUDA apply ../compat/zluda-patches/0010-compiled-modules-are-kept-for-their-compiler.patch
 git -C ZLUDA apply ../compat/zluda-patches/0011-the-kept-translation-and-the-shared-memory-limit.patch
 git -C ZLUDA apply ../compat/zluda-patches/0012-float-modes.patch
+git -C ZLUDA apply ../compat/zluda-patches/0013-the-cache-waits-for-another-process.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0013: the cache of compiled code waits for another process
+
+ZLUDA keeps compiled modules in one SQLite file, and every lookup writes to it (it records the
+access). It set no busy timeout, so a lookup that met another process's write failed at once, and
+a failed lookup reads as "not compiled yet": the module was compiled again, seconds of it, and
+the result thrown away when the insert failed the same way. One process never meets that. Two do:
+the hardware test's worker beside the application's, and now the application's own, which runs
+NVIDIA's audio, video and AR runtimes in a process each so that loading a model for one does not
+hold up the others. A lookup now waits up to fifteen seconds for the other process. The crate's
+test holds a write open on a second connection and looks a module up meanwhile; without the
+timeout it gets nothing.
 
 ## 0012: the denormal modes three test kernels need
 
