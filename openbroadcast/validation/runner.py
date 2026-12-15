@@ -1004,7 +1004,9 @@ def _export_text(f: Path, pats: list) -> str:
             fh.readline()                                  # from the start of a line
             note = f"[the first {(size - EXPORT_TAIL) / (1 << 20):.0f} MB of this file's {size / (1 << 20):.0f} MB are left out]\n"
         data = fh.read()
-    return note + redact(data.decode("utf-8", errors="replace"), pats)
+    # line ends as read_text gives them: the same file exports the same from Windows and from anywhere
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return note + redact(text, pats)
 
 
 def export(root: Path, progress=None) -> Path:

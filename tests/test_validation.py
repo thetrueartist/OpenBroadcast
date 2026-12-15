@@ -273,6 +273,9 @@ def test_a_very_long_log_is_exported_by_its_end(tmp_path, setup, monkeypatch):
     assert got[-1] == lines[-1] and got[1] in lines and lines[0] not in got      # whole lines, the last ones
     assert 100 < len(got) < 140
     assert whole == "worker 1 listening\n"                # a short one is all there
+    (run_dir / "worker.log").write_bytes(b"one\r\ntwo\rthree\n")          # as Windows writes a log
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        assert zf.read("worker.log") == b"one\ntwo\nthree\n"
 
 
 def test_a_source_that_cannot_be_read_does_not_lose_the_rest(tmp_path, setup, monkeypatch):
