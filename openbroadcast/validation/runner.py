@@ -39,7 +39,10 @@ from typing import Callable, Optional
 import numpy as np
 
 from ..branding import APP_NAME, APP_VERSION
+from ..core.log import get_logger
 from ..core.paths import data_dir, logs_dir
+
+log = get_logger("validation")
 
 STAGES = ("environment", "gpu", "translator", "inference", "combined", "performance", "report")
 #: Kernels of the translator's test corpus whose expected output is wrong, for the translator build
@@ -1009,17 +1012,71 @@ def _export_text(f: Path, pats: list) -> str:
     return note + redact(text, pats)
 
 
+def progress_file() -> Path:
+    """Where an export says what it is about to do, each line on the disk before it does it. After
+    an export that ended with the computer going down, its last line is what it was doing."""
+    return logs_dir() / "export-progress.log"
+
+
+class _Trail:
+    def __init__(self, path: Path, say):
+        self.path, self.say = path, say
+        self.fh = None
+        try:
+            self.fh = open(path, "w", encoding="utf-8")
+        except OSError:
+            pass
+
+    def __call__(self, what: str, show: bool = False) -> None:
+        if show:
+            self.say(what)
+        if self.fh is not None:
+            try:
+                self.fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {what}\n")
+                self.fh.flush()
+                os.fsync(self.fh.fileno())
+            except (OSError, ValueError):
+                pass
+
+    def close(self) -> None:
+        if self.fh is not None:
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+
+
+def unfinished_export() -> str:
+    """The trail of the last export if it did not reach its end, else ""."""
+    try:
+        text = progress_file().read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = text.strip().splitlines()
+    return text if lines and not lines[-1].endswith(FINISHED) else ""
+
+
+FINISHED = "finished"
+
+
 def export(root: Path, progress=None) -> Path:
     """A zip to share: the report, results, logs and the translator's results, with the home
     folder, user name and computer name removed, the pictures NVIDIA's models made of the test's
     own drawn frame (video/: nothing in them comes from a camera), and what Windows recorded about
     the computer or the display driver going down. No audio and no binaries.
 
-    The report and the application's own logs go in first, and every file is on the disk before
-    the next is read: 1.1.22's export was cut short by the computer going down, and what it had not
-    reached was the log that would have said why. A source that cannot be read is named in
-    export-notes.txt and does not stop the rest."""
+    1.1.22's export ended, twice, with the computer going down, and what it had written by then
+    was neither the application's logs nor anything that said what it had been doing. So: what
+    Windows recorded about earlier crashes goes in first, then where the last export stopped if
+    it did not finish, then the report and the application's logs; every file is on the disk
+    before the next is read; each step is written to a trail (progress_file) before it is taken.
+    A source that cannot be read is named in export-notes.txt and does not stop the rest."""
     from .privacy import private_patterns, redact
+    last = unfinished_export()
+    trail = _Trail(progress_file(), progress or (lambda m: None))
+    trail(f"export of {root.name} by {APP_NAME} {APP_VERSION}")
+    if last:
+        log.warning("the last export did not finish; it stopped after: %s", last.strip().splitlines()[-1])
     pats = private_patterns()
     z = root / "hardware-test-export.zip"
     text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
@@ -1029,42 +1086,49 @@ def export(root: Path, progress=None) -> Path:
     rest = [f for f in sorted(root.rglob("*"))
             if f.is_file() and f.suffix.lower() in text and f != z and f not in first]
     notes: list[str] = []
-    say = progress or (lambda m: None)
-    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
-        def put(name: str, make) -> None:
-            try:
-                data = make()
-                if data is None:
-                    return
-                if isinstance(data, Path):
-                    zf.write(data, name)
-                else:
-                    zf.writestr(name, data)
-                zf.fp.flush()
-                os.fsync(zf.fp.fileno())               # on the disk, whatever happens next
-            except Exception as e:  # noqa: BLE001  (one unreadable source does not lose the rest)
-                notes.append(f"{name}: {type(e).__name__}: {e}")
+    try:
+        with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+            def put(name: str, make) -> None:
+                trail(f"reading {name}")
+                try:
+                    data = make()
+                    if data is None:
+                        return
+                    if isinstance(data, Path):
+                        zf.write(data, name)
+                    else:
+                        zf.writestr(name, data)
+                    zf.fp.flush()
+                    os.fsync(zf.fp.fileno())               # on the disk, whatever happens next
+                except Exception as e:  # noqa: BLE001  (one unreadable source does not lose the rest)
+                    notes.append(f"{name}: {type(e).__name__}: {e}")
 
-        say("the report and the application's logs")
-        for f in first:
-            if f.is_file():
+            trail("Windows' record of crashes and display driver resets", show=True)
+            put("system-events.txt", lambda: redact(system_events(), pats) or None)
+            if last:
+                put("last-export-progress.txt", lambda: redact(last, pats))
+            trail("the report and the application's logs", show=True)
+            for f in first:
+                if f.is_file():
+                    put(str(f.relative_to(root)), lambda f=f: _export_text(f, pats))
+            for f in logs:
+                if f.is_file():
+                    put(f"app-logs/{f.name}", lambda f=f: _export_text(f, pats))
+            trail("the test's logs", show=True)
+            for f in rest:
                 put(str(f.relative_to(root)), lambda f=f: _export_text(f, pats))
-        for f in logs:
-            if f.is_file():
-                put(f"app-logs/{f.name}", lambda f=f: _export_text(f, pats))
-        say("Windows' record of crashes and display driver resets")
-        put("system-events.txt", lambda: redact(system_events(), pats) or None)
-        say("the test's logs")
-        for f in rest:
-            put(str(f.relative_to(root)), lambda f=f: _export_text(f, pats))
-        for f in sorted((root / "video").glob("*.png")):      # what the models answered, to compare
-            if f.is_file() and f.stat().st_size < 8 << 20:    # with the same frame run elsewhere
-                put(f"video/{f.name}", lambda f=f: f)
-        src = trace_source(root)
-        if src is not None:
-            say("the summary of ZLUDA's trace")
-            from .zluda_trace import summarize
-            put("zluda-trace-summary.txt", lambda: redact(summarize(src), pats))
-        if notes:
-            put("export-notes.txt", lambda: redact("Could not be included:\n" + "\n".join(notes) + "\n", pats))
+            for f in sorted((root / "video").glob("*.png")):      # what the models answered, to compare
+                if f.is_file() and f.stat().st_size < 8 << 20:    # with the same frame run elsewhere
+                    put(f"video/{f.name}", lambda f=f: f)
+            src = trace_source(root)
+            if src is not None:
+                trail("the summary of ZLUDA's trace", show=True)
+                from .zluda_trace import summarize
+                put("zluda-trace-summary.txt", lambda: redact(summarize(src), pats))
+            if notes:
+                put("export-notes.txt", lambda: redact("Could not be included:\n" + "\n".join(notes) + "\n", pats))
+            trail("closing the zip")
+        trail(FINISHED)
+    finally:
+        trail.close()
     return z

@@ -97,6 +97,10 @@ def case_hwtest(out: Path, a) -> dict:
         step = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         bad["export"] = step["error"]
     print(json.dumps({"case": "hwtest", "step": "export", **step}), flush=True)
+    from openbroadcast.core import sysinfo            # Windows' own calls, in a Windows Python
+    m = sysinfo.memory()
+    print(json.dumps({"case": "hwtest", "step": "memory", "ok": m.get("process_mb", 0) > 0 and "available_mb" in m,
+                      "read": m}), flush=True)
     return {"ok": not bad, "summaries": {k: v.get("summary") for k, v in res.items()},
             "inference": {k: {x: v.get(x) for x in ("status", "why", "timing", "first_call_ms", "boxes", "mean")
                               if v.get(x) is not None}

@@ -153,7 +153,8 @@ def summarise(csv_path: Path) -> dict:
         by_pid: dict[str, float] = {}
         for i, pid in pid_cols.items():
             v = _num(row[i]) if i < len(row) else None
-            by_pid[pid] = by_pid.get(pid, 0.0) + (v or 0.0)
+            # (typeperf now and then writes a number that is no percentage, 1.6e12 in one run)
+            by_pid[pid] = by_pid.get(pid, 0.0) + (v if v is not None and 0.0 <= v <= 100.0 else 0.0)
         for pid, v in by_pid.items():
             per_pid.setdefault(pid, []).append(v)
         engines: dict[tuple, float] = {}

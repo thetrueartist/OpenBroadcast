@@ -255,8 +255,9 @@ def test_the_export_writes_the_report_and_the_applications_logs_first_and_each_t
     assert names[:3] == ["report.md", "results.json", "state.json"]
     assert names[3:6] == ["app-logs/openbroadcast.log", "app-logs/nvidia-worker-vfx.log", "app-logs/translator.jsonl"]
     assert names[6:] == ["gpu/performance.csv", "worker.log", "video/matte.png"]
-    assert len(synced) == len(names)                       # one for every file
-    assert said[0] == "the report and the application's logs"
+    by_file = sorted(synced.count(fd) for fd in set(synced))
+    assert len(names) in by_file                           # the zip: once for every file in it
+    assert said[:2] == ["Windows' record of crashes and display driver resets", "the report and the application's logs"]
 
 
 def test_a_very_long_log_is_exported_by_its_end(tmp_path, setup, monkeypatch):
@@ -293,6 +294,52 @@ def test_a_source_that_cannot_be_read_does_not_lose_the_rest(tmp_path, setup, mo
     assert "app-logs/openbroadcast.log" not in names and "app-logs/translator.jsonl" in names
     assert "worker.log" in names and "video/matte.png" in names
     assert "app-logs/openbroadcast.log: PermissionError: in use by another process" in notes
+
+
+def test_an_export_says_on_the_disk_what_it_is_about_to_do_and_the_next_one_where_the_last_stopped(
+        tmp_path, setup, monkeypatch, caplog):
+    """The computer went down under 1.1.22's export twice, and nothing was left that said at what.
+    Every step is written to a trail, and on the disk, before it is taken. An export that finds
+    the trail of one that did not finish puts it at the front of its zip, and says so in the log."""
+    import logging
+    run_dir = _run_dir_with_logs(tmp_path, monkeypatch)
+    assert runner.unfinished_export() == ""
+    runner.export(run_dir)
+    trail = runner.progress_file().read_text().splitlines()
+    assert trail[-1].endswith("finished") and runner.unfinished_export() == ""
+    steps = [ln.split(" ", 2)[2] for ln in trail]
+    assert steps[0].startswith("export of run by ")
+    assert steps.index("reading system-events.txt") < steps.index("reading report.md") < steps.index(
+        "reading app-logs/openbroadcast.log") < steps.index("reading worker.log") < steps.index("closing the zip")
+
+    real = runner._export_text
+
+    class Down(BaseException):                             # nothing catches it: as the computer going down
+        pass
+
+    def dies(f, pats):
+        if f.name == "worker.log":
+            raise Down()
+        return real(f, pats)
+    monkeypatch.setattr(runner, "_export_text", dies)
+    with pytest.raises(Down):
+        runner.export(run_dir)
+    assert runner.progress_file().read_text().splitlines()[-1].endswith("reading worker.log")
+    stopped = runner.unfinished_export()
+    assert stopped and "reading worker.log" in stopped
+
+    monkeypatch.setattr(runner, "_export_text", real)
+    with caplog.at_level(logging.WARNING, logger="openbroadcast.validation"):
+        z = runner.export(run_dir)
+    assert any("the last export did not finish; it stopped after:" in r.getMessage() and "reading worker.log"
+               in r.getMessage() for r in caplog.records)
+    with zipfile.ZipFile(z) as zf:
+        names = zf.namelist()
+        assert zf.read("last-export-progress.txt").decode().strip().endswith("reading worker.log")
+    assert names[0] == "last-export-progress.txt" and names[1] == "report.md"
+    assert runner.unfinished_export() == ""                # this one finished
+    with zipfile.ZipFile(runner.export(run_dir)) as zf:
+        assert "last-export-progress.txt" not in zf.namelist()
 
 
 SYSTEM_LOG = """Event[0]:
@@ -352,7 +399,7 @@ def test_the_export_has_what_windows_recorded_about_the_computer_going_down(tmp_
     with zipfile.ZipFile(runner.export(run_dir)) as zf:
         names = zf.namelist()
         ev = zf.read("system-events.txt").decode()
-    assert names.index("system-events.txt") == names.index("app-logs/translator.jsonl") + 1
+    assert names[0] == "system-events.txt"                 # before anything else: it is why the last one stopped
     assert [a[0] for a in asked] == ["System", "Application"]
     assert "EventID=41" in asked[0][1] and "EventID=4101" in asked[0][1] and "604800000" in asked[0][1]
     assert "rebooted without cleanly shutting down" in ev and "amdkmdag stopped responding" in ev
