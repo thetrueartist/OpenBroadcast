@@ -903,7 +903,8 @@ def export(root: Path) -> Path:
     pats = private_patterns()
     z = root / "hardware-test-export.zip"
     text = {".md", ".json", ".jsonl", ".txt", ".log", ".csv"}
-    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log", logs_dir() / "nvafx.log",
+    extra = [logs_dir() / "translator.jsonl", logs_dir() / "nvidia-worker.log",
+             *sorted(logs_dir().glob("nvidia-worker-*.log")), logs_dir() / "nvafx.log",
              # the application's own log: which engine each effect ran on, why, and the camera's timings
              logs_dir() / "openbroadcast.log"]
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:

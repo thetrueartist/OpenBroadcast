@@ -13,6 +13,13 @@ code, which can take minutes; later loads take seconds.
 1.1.19 loaded three audio models before anything else was available: two and a half minutes on an
 RX 9070 XT during which every effect ran on OpenBroadcast's models, whatever was switched on.
 
+Each of NVIDIA's runtimes has a worker process of its own: audio, video and AR (NvidiaService
+below; _RuntimeWorker is one of them). In one process, loading a model holds NVIDIA's runtime and
+the driver for seconds at a time and every other effect's calls wait behind it: on an RX 9070 XT
+(1.1.21) switching on super resolution, whose model took a minute to load, put noise removal and
+background blur on their stand-ins for that minute and the microphone's effects with them. A load
+in one process does not hold up another process's calls.
+
 If the worker dies, requests raise with the reason and the client tells the service (on_lost),
 which starts a new worker, at most three times in five minutes, so a runtime that crashes on start
 does not loop, and has the pipelines rebuilt around it. In 1.1.20 nothing did: a camera's effects
@@ -36,9 +43,15 @@ log = get_logger("nvidia.service")
 RETRY_AUDIO_AFTER = 60.0
 
 
-class NvidiaService:
+class _RuntimeWorker:
+    """One worker process and what was loaded in it. `name` says whose it is in messages ("video");
+    empty for a worker that serves every runtime."""
+
     def __init__(self, launch: Callable[[], LaunchSpec], runtimes: Callable[[], dict],
-                 on_change: Optional[Callable[[], None]] = None, log_path: Optional[Path] = None):
+                 on_change: Optional[Callable[[], None]] = None, log_path: Optional[Path] = None,
+                 name: str = ""):
+        self.name = name
+        self._worker = f"NVIDIA {name} worker" if name else "NVIDIA worker"
         self._launch = launch
         self._runtimes = runtimes
         self._on_change = on_change or (lambda: None)
@@ -72,13 +85,13 @@ class NvidiaService:
                 self._set("failed", f"{self.detail} (not restarted again: it stopped three times in five minutes)")
                 return
             self._restarts.append(now)
-            self._set("starting", "starting the NVIDIA worker")
+            self._set("starting", f"starting the {self._worker}")
             self._thread = threading.Thread(target=self._start, name="nvidia-worker-start", daemon=True)
             self._thread.start()
 
     def _set(self, state: str, detail: str) -> None:
         self.state, self.detail = state, detail
-        log.info("NVIDIA worker: %s (%s)", state, detail)
+        log.info("%s: %s (%s)", self._worker, state, detail)
 
     def _start(self) -> None:
         try:
@@ -101,7 +114,7 @@ class NvidiaService:
             client = WorkerClient(spec, self._log_path)
             client.on_lost = self._lost
             self.hello = client.start()
-            log.info("NVIDIA worker started (%s): %s", spec.via, (self.hello or {}).get("cuda"))
+            log.info("%s started (%s): %s", self._worker, spec.via, (self.hello or {}).get("cuda"))
             with self._lock:
                 self.client = client
             # the live camera never waits for a model: its proxies load in the background
@@ -124,7 +137,7 @@ class NvidiaService:
             with self._lock:
                 if self.client is not client or self.state != "ready":
                     return
-                self._set("failed", client.failure(wait=2.0) or "the NVIDIA worker stopped")
+                self._set("failed", client.failure(wait=2.0) or f"the {self._worker} stopped")
             self._on_change()                     # the effects say why, and run as their mode says
             self.ensure_started()
         threading.Thread(target=again, name="nvidia-worker-lost", daemon=True).start()
@@ -153,7 +166,7 @@ class NvidiaService:
             self.ensure_started()
             raise WorkerError(f"{why}; starting it again")
         if self.state != "ready" or self.client is None:
-            raise WorkerError(self.detail or "the NVIDIA worker is not running")
+            raise WorkerError(self.detail or f"the {self._worker} is not running")
         return self.client
 
     def audio(self, effect_id: str):
@@ -228,3 +241,121 @@ class NvidiaService:
         if self._ar is None:
             raise WorkerError("NVIDIA's AR runtime is not set up (run the setup in Settings)")
         return self._ar
+
+
+class NvidiaService:
+    """NVIDIA's engine for the application: a worker process for each runtime that is set up,
+    started together, each restarted by itself if it is lost. `separate` False keeps them all in
+    one process, as before 1.1.22."""
+
+    RUNTIMES = ("afx", "vfx", "ar")
+    NAMES = {"afx": "audio", "vfx": "video", "ar": "AR"}
+    NOT_SET_UP = {"afx": "NVIDIA's Audio Effects runtime is not set up (run the setup in Settings)",
+                  "vfx": "NVIDIA's Video Effects runtime is not set up (run the setup in Settings)",
+                  "ar": "NVIDIA's AR runtime is not set up (run the setup in Settings)"}
+
+    def __init__(self, launch: Callable[[], LaunchSpec], runtimes: Callable[[], dict],
+                 on_change: Optional[Callable[[], None]] = None, log_path: Optional[Path] = None,
+                 separate: bool = True):
+        self._runtimes = runtimes
+        self._wanted = False
+        if separate:
+            def only(kind: str) -> Callable[[], dict]:
+                return lambda: {kind: runtimes().get(kind)}
+
+            def log_for(kind: str) -> Optional[Path]:
+                # a file each: a worker's reason for stopping is read from what it wrote itself
+                return log_path.with_name(f"{log_path.stem}-{kind}{log_path.suffix}") if log_path else None
+            self.workers = {k: _RuntimeWorker(launch, only(k), on_change, log_for(k), self.NAMES[k])
+                            for k in self.RUNTIMES}
+        else:
+            one = _RuntimeWorker(launch, runtimes, on_change, log_path)
+            self.workers = {k: one for k in self.RUNTIMES}
+
+    def _set_up(self) -> list:
+        """The workers whose runtime is set up, each once."""
+        runtimes = self._runtimes()
+        return list(dict.fromkeys(w for k, w in self.workers.items() if runtimes.get(k)))
+
+    # -- lifecycle ---------------------------------------------------------------------------------
+    def ensure_started(self) -> None:
+        self._wanted = True
+        for w in self._set_up():
+            w.ensure_started()
+
+    def stop(self) -> None:
+        self._wanted = False
+        for w in dict.fromkeys(self.workers.values()):
+            w.stop()
+
+    # -- what the interface shows: one engine ------------------------------------------------------
+    @property
+    def state(self) -> str:
+        return self._summary()[0]
+
+    @property
+    def detail(self) -> str:
+        return self._summary()[1]
+
+    def _summary(self) -> tuple:
+        workers = self._set_up()
+        if not self._wanted:
+            return "off", ""
+        if not workers:
+            return "failed", "NVIDIA's runtimes are not set up (run the setup in Settings)"
+        failed = [w for w in workers if w.state == "failed"]
+        if failed:
+            running = [w.name for w in workers if w.state == "ready" and w.name]
+            why = "; ".join(f"{w.name}: {w.detail}" if w.name else w.detail for w in failed)
+            return "failed", why + (f" ({' and '.join(running)} still running)" if running else "")
+        starting = [w for w in workers if w.state != "ready"]
+        if starting:
+            return "starting", starting[0].detail or "starting the NVIDIA worker"
+        return "ready", workers[0].detail
+
+    def _first(self) -> Optional[_RuntimeWorker]:
+        workers = self._set_up()
+        return next((w for w in workers if w.state == "ready"), workers[0] if workers else None)
+
+    @property
+    def hello(self) -> dict:
+        w = self._first()
+        return w.hello if w else {}
+
+    @property
+    def via(self) -> str:
+        w = self._first()
+        return w.via if w else ""
+
+    @property
+    def client(self) -> Optional[WorkerClient]:
+        """A worker's client (the video one's where there is one): for whoever has to look at "the"
+        worker. `clients` has each."""
+        return self.clients.get("vfx") or next(iter(self.clients.values()), None)
+
+    @property
+    def clients(self) -> dict:
+        return {k: w.client for k, w in self.workers.items() if w.client is not None}
+
+    def status(self) -> dict:
+        state, detail = self._summary()
+        hello = self.hello
+        return {"state": state, "detail": detail, "via": self.via, "device": (hello.get("cuda") or {}),
+                "pid": hello.get("pid"),
+                "workers": {k: w.status() for k, w in self.workers.items() if w in self._set_up()}}
+
+    # -- factories (openbroadcast.nvidia.set_factories) ------------------------------------------
+    def _for(self, kind: str) -> _RuntimeWorker:
+        if not self._runtimes().get(kind):
+            raise WorkerError(self.NOT_SET_UP[kind])
+        return self.workers[kind]
+
+    def audio(self, effect_id: str):
+        return self._for("afx").audio(effect_id)
+
+    def video(self):
+        return self._for("vfx").video()
+
+    def ar(self):
+        return self._for("ar").ar()
+

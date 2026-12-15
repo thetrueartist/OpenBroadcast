@@ -73,12 +73,24 @@ def test_a_crash_in_the_worker_does_not_take_the_application_down(client):
         p.process(np.zeros(480, np.float32))
 
 
-def test_a_hung_call_times_out_and_the_worker_is_stopped(client):
+def test_a_hung_call_is_given_up_and_a_worker_that_stays_hung_is_stopped(client, monkeypatch):
+    """A call that is not answered in its time is given up, and the worker is left alone: it may
+    only be busy. One that still owes the answer after STUCK_AFTER, with nothing loading, is
+    stopped (a second here; the application waits thirty)."""
+    from openbroadcast.nvidia.worker import client as wc
+    monkeypatch.setattr(wc, "STUCK_AFTER", 1.0)
     p = AudioProxy(client, "noise_removal", "unused")
     t0 = time.monotonic()
-    with pytest.raises(WorkerError, match="did not answer"):
-        p.ch.call(p.id, "configure", [], {"hang": True}, timeout=1.0)
-    assert time.monotonic() - t0 < 5
+    with pytest.raises(wc.Loading):
+        p.ch.call(p.id, "configure", [], {"hang": True}, timeout=0.3)
+    assert time.monotonic() - t0 < 2 and client.alive()
+    with pytest.raises(WorkerError, match="did not answer configure for") as stuck:
+        while time.monotonic() - t0 < 10:
+            try:
+                p.process(np.zeros(480, np.float32))
+            except wc.Loading:
+                time.sleep(0.05)
+    assert not isinstance(stuck.value, wc.Loading)
     deadline = time.monotonic() + 5
     while client.alive() and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -157,8 +169,20 @@ def test_service_loads_on_demand_and_restarts_after_a_crash(tmp_path):
     assert svc.audio("noise_removal") is p
     with pytest.raises(WorkerError, match="AR runtime is not set up"):
         svc.ar()
-    svc.client.proc.kill()
-    svc.client.proc.wait(5)
+    # each runtime has a worker of its own: the video one dying is nothing to the audio one
+    assert set(svc.clients) == {"afx", "vfx"} and svc.clients["afx"] is not svc.clients["vfx"]
+    assert svc.clients["afx"].proc.pid != svc.clients["vfx"].proc.pid
+    audio_worker = svc.clients["afx"]
+    svc.clients["vfx"].proc.kill()
+    svc.clients["vfx"].proc.wait(5)
+    assert np.allclose(p.process(np.ones(480, np.float32)), 0.5) and audio_worker.alive()
+    deadline = time.monotonic() + 60
+    while (svc.state != "ready" or svc.clients.get("vfx") is None) and time.monotonic() < deadline:
+        time.sleep(0.05)                                  # the video worker is started again by itself
+    assert svc.state == "ready" and svc.clients["afx"] is audio_worker
+    # and the audio worker dying is said by the audio effect, and mended the same way
+    audio_worker.proc.kill()
+    audio_worker.proc.wait(5)
     with pytest.raises(WorkerError, match="starting it again"):
         svc.audio("noise_removal")
     deadline = time.monotonic() + 60
@@ -169,6 +193,45 @@ def test_service_loads_on_demand_and_restarts_after_a_crash(tmp_path):
     assert np.allclose(q.process(np.ones(480, np.float32)), 0.5)
     svc.stop()
     assert changes
+
+
+def test_one_process_for_every_runtime_is_still_possible(tmp_path):
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    svc = NvidiaService(_spec, lambda: {"afx": "unused", "vfx": "unused", "ar": "unused"},
+                        log_path=tmp_path / "w.log", separate=False)
+    try:
+        svc.ensure_started()
+        deadline = time.monotonic() + 60
+        while svc.state not in ("ready", "failed") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert svc.state == "ready", svc.detail
+        assert len({id(c) for c in svc.clients.values()}) == 1
+        assert svc.video().ch.client is svc.ar().ch.client
+    finally:
+        svc.stop()
+
+
+def test_the_engine_says_which_worker_failed_and_which_still_run(tmp_path):
+    """The interface shows one NVIDIA engine. A runtime whose worker cannot start is named, with
+    the ones that run beside it."""
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    svc = NvidiaService(_spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None}, log_path=tmp_path / "w.log")
+    try:
+        assert svc.state == "off" and {w["state"] for w in svc.status()["workers"].values()} == {"off"}
+        svc.ensure_started()
+        deadline = time.monotonic() + 60
+        while svc.state not in ("ready", "failed") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert svc.state == "ready"
+        st = svc.status()
+        assert set(st["workers"]) == {"afx", "vfx"} and st["device"] and st["pid"]
+        assert all(w["state"] == "ready" for w in st["workers"].values())
+        video = svc.workers["vfx"]
+        video.state, video.detail = "failed", "it stopped"
+        assert svc.state == "failed" and svc.detail == "video: it stopped (audio still running)"
+        assert (tmp_path / "w-afx.log").is_file() and (tmp_path / "w-vfx.log").is_file()   # a log each
+    finally:
+        svc.stop()
 
 
 def test_service_without_runtimes_fails_with_the_reason():

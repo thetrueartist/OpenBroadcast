@@ -60,6 +60,10 @@ DEFAULT_SETTINGS = {
     "nvidia_vfx_dir": "",
     # the AR runtime, used with the video engine for auto frame and eye contact
     "nvidia_ar_dir": "",
+    # NVIDIA's audio, video and AR runtimes each run in a worker process of their own, so that
+    # loading a model for one does not hold up the others. True puts them back in one process (the
+    # arrangement up to 1.1.21); read when the application starts. Not in the interface.
+    "nvidia_single_worker": False,
 }
 
 

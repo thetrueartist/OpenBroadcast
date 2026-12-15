@@ -658,6 +658,63 @@ def test_the_service_starts_a_new_worker_when_one_is_lost(tmp_path):
         svc.stop()
 
 
+@pytest.mark.parametrize("separate", [True, False])
+def test_loading_a_video_model_does_not_hold_up_the_microphone(tmp_path, separate):
+    """Super resolution was switched on and its model took a minute to load: for that minute the
+    microphone's noise removal went through its stand-in, behind the load in the same process.
+    With a worker process for each runtime the microphone's blocks are answered throughout. The
+    second case is one process for everything, where they are not: what 1.1.21 did."""
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    spec = lambda: LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),   # noqa: E731
+                                                  "OPENBROADCAST_WORKER_FAKE_LOAD": "2.0",
+                                                  "OPENBROADCAST_WORKER_FAKE_BUSY": "1"}, str(ROOT))
+    svc = NvidiaService(spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None},
+                        log_path=tmp_path / "worker.log", separate=separate)
+    f, block = _frame(), np.ones(480, np.float32)
+    try:
+        svc.ensure_started()
+        deadline = time.monotonic() + 60
+        while svc.state != "ready" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert svc.state == "ready", svc.detail
+
+        def audio():
+            try:
+                return svc.audio("noise_removal")
+            except Loading:
+                return None
+        mic = None
+        while mic is None and time.monotonic() < deadline:
+            mic = audio()
+            time.sleep(0.05)
+        assert np.allclose(_until(lambda: mic.process(block)), 0.5)
+        time.sleep(2.1)                                              # its own load is long over
+        v = svc.video()
+        with pytest.raises(Loading):
+            v.matte(f)                                               # a video model starts loading: 2 s
+        time.sleep(0.2)
+        answered = late = 0
+        slowest = 0.0
+        end = time.monotonic() + 1.2                                 # all of it inside the load
+        while time.monotonic() < end:
+            t = time.perf_counter()
+            try:
+                mic.process(block)
+                answered += 1
+            except Loading:
+                late += 1
+            slowest = max(slowest, time.perf_counter() - t)
+            time.sleep(0.01)
+        assert v.loading()                                           # the video model is still loading
+        if separate:
+            assert late == 0 and answered > 50 and slowest < 0.2, (answered, late, slowest)
+        else:
+            assert late > answered, (answered, late)                 # one process: behind the load
+        assert _until(lambda: v.matte(f)).shape == f.shape[:2]
+    finally:
+        svc.stop()
+
+
 def test_an_audio_block_behind_a_load_goes_through_a_stand_in_and_the_model_is_kept():
     """A block of audio that NVIDIA's runtime does not answer in time, because it is loading a
     model for another effect, is not a failed effect: 1.1.20 would have replaced NVIDIA's effect by

@@ -48,7 +48,8 @@ class Engine:
         from ..nvidia.worker.service import NvidiaService
         from .paths import logs_dir
         self.nvidia = NvidiaService(self._nvidia_launch, self._nvidia_runtimes, self._on_nvidia_change,
-                                    logs_dir() / "nvidia-worker.log")
+                                    logs_dir() / "nvidia-worker.log",
+                                    separate=not self.state.settings().get("nvidia_single_worker"))
         self.state.subscribe(self._on_state)
 
     # ----------------------------------------------------------------- events
