@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.1.23 (experimental)
+
+1.1.22 on the RX 9070 XT: every stage of the hardware test passed. The translator's stage, 89 of
+103 until now, is 101 of 103 with the two left named as errors of the test, and nine of nine
+forced variants: ZLUDA patches 0011 and 0012 do on the GPU what they did offline. Every model
+check gave the numbers of 1.1.21 to the last digit, with the compiler changed between them. Video
+noise removal runs at 41 frames a second at 720p and 1080p (25 and 12). Then the computer went
+down as the export was started, and the export came back without the application's own logs.
+Figures and what can be read from them are in `docs/nvidia-runtime-parity.md` ("Hardware run of
+1.1.22").
+
+* **An export that a crash cannot empty.** It was written in the order of the files' names: the
+  test's files, then the application's logs, then the pictures, and nothing was sure to be on the
+  disk until all of it was. What survived had no directory and stopped before the logs that
+  would have said what happened. The report and the application's logs are now written first,
+  every file is flushed to the disk before the next is read, and one that cannot be read is named
+  and passed over. Of a very long log the export has the end (the translator's had grown to
+  33 MB, read whole in the interface's thread). The export runs in the background and says
+  what it is at.
+* **What Windows recorded about it.** The export includes the System log's stop errors, restarts
+  without a shutdown and display driver resets of the last seven days, and the Application log's
+  crashes and hangs of this application's own processes and of the GPU's software, with the
+  computer's and the user's names removed like everywhere else. No other program's entries.
+* **A session that did not end is said in the log** of the next one.
+* **The hardware test measures the GPU alone.** In 1.1.22's run the application's own effects
+  took 40% of the GPU while the test timed NVIDIA's models, and their three workers held a third
+  of its memory beside the test's: the figures were short by that, and 1.1.21's, taken with the
+  effects idle, were not comparable with them. NVIDIA's effects are now paused while the test
+  runs and start again when it ends; their cards say why. The report says what other programs
+  took of the GPU during a stage, when the computer's memory was nearly used up, and when the GPU
+  borrowed the computer's.
+* **The translator's log no longer grows for good**: cut to its latest lines when the application
+  starts, once it has passed 24 MB.
+
+Nothing in NVIDIA's path changes: the same ZLUDA patches and translator build as 1.1.22, so no
+model is compiled again after this update.
+
 ## 1.1.22 (experimental)
 
 1.1.21 on the RX 9070 XT: all ten model checks passed again, NVIDIA's SuperRes ran on the GPU

@@ -354,6 +354,57 @@ camera was wrong each time it appeared.
 The translator's stage: 89 of 103 as in 1.1.20, the same fourteen (this release has the same ZLUDA
 build as far as they are concerned).
 
+## Hardware run of 1.1.22 [H]
+
+RX 9070 XT, driver 32.0.32015.7029, 15 December 2026, with the CUDA calls of the model checks
+recorded. The computer went down when the export was started, and the export is a zip without its
+directory: the fourteen files written before that were read out of it (the report, the results,
+the counters, the test's worker logs). The application's own logs and the pictures were to be
+written after them and are not there, so this section has nothing about everyday use.
+
+* **The translator's stage passes: 101 of 103, and nine of nine forced variants** (89 and one of
+  nine before). `float_to_int`, `nan_minmax` and `f64_min_max` give the expected output on the
+  GPU: ZLUDA patch 0012 does on hardware what it did in the CPU model. The seven kernels with
+  static shared arrays launch their global-memory variant (patch 0011). The two left are
+  `directed_conversions` and `sin_after_division`, errors of the corpus that the stage names;
+  `atomic_return`, whose expected cell depends on which thread comes last, came out as expected
+  this time.
+* **Every model check passed, with the numbers of 1.1.21 to the last digit**: the three audio
+  models' scores (SI-SDR 13.7748, −10.2684 and −10.9184 dB), and the mean of every picture
+  (0.163, 127.694, 124.288, 62.85, 105.183, 125.332). The compiler changed between the two; the
+  82 modules whose GPU code changed compute the same on the GPU as they did on a CPU.
+* Eye contact took 61 s to load the first time (its code compiled again after the update), the
+  matte 15 s.
+
+| what is switched on | 1280×720 | 1920×1080 | in the worker, ms a frame at 1080p |
+|---|---|---|---|
+| background blur | 76 fps | 69 fps | GreenScreen 11.2, BackgroundBlur 0.4, transfers 1.3 |
+| background removal | 75 fps | 65 fps | GreenScreen 11.3, transfers 2.0 |
+| eye contact | 133 fps | 107 fps | GazeRedirection 6.7, transfers 1.3 |
+| blur and eye contact, a worker process each | 50 fps | 39 fps | GreenScreen 12.0, GazeRedirection 6.7 |
+| noise removal, given 960×540 | 41 fps | 41 fps | Denoising 21.6 (89 at the frame's own size) |
+| noise removal and blur | 33 fps | 19 fps | Denoising 21, GreenScreen and blur 14, in two calls |
+| super resolution to twice the size | 25 fps | 12 fps | SuperRes 73 (35 at 720p), transfers 3.5 |
+| a 10 ms block of noise and echo removal | 0.14 ms (5.1 ms at the 99th percentile) | | |
+
+**These figures were taken with the GPU shared.** The counters list the processes that were
+running before the stage began, which are the application's own three workers, not the test's:
+they used 40% of the GPU's compute engine on average over the stage (one of them 30%, at most
+75%), so the live effects were on while the test timed NVIDIA's models. In 1.1.21's run the same
+columns are at zero. That is the difference between the two runs' background blur (82 and 76
+fps), and probably what made 1.1.21's a quarter faster than 1.1.20's, which nothing explained
+then. Two worker processes for blur and eye contact against one cannot be judged from this run for
+the same reason. What can be: noise removal at 960×540 is 41 frames a second where the frame's own
+size gave 25 and 12, and the one large convolution of Denoising, each launch waited for alone, took
+28.9 ms where it took 30.6 (it is in the module whose mode writes went from 252 to 28).
+
+Peak GPU memory during the stage was 11.4 GiB of 16: the test's workers beside the application's
+three with their models loaded. 1.1.23 ends the application's workers for the length of the test
+and starts them again after it, records the computer's own memory and what other programs take of
+the GPU, and writes the export so that a computer going down loses the least of it.
+
+Why the computer went down is not known. Nothing the export does touches the GPU.
+
 ## The original Broadcast application
 
 The application itself cannot be used on an AMD GPU, and this project does not try to make it:
