@@ -1,5 +1,98 @@
 # Changelog
 
+## 1.1.22 (experimental)
+
+1.1.21 on the RX 9070 XT: all ten model checks passed again, NVIDIA's SuperRes ran on the GPU
+for the first time, and the speed figures are in `docs/nvidia-runtime-parity.md` ("Hardware run of
+1.1.21"). In use, every model was still loaded again whenever an effect was switched on. The
+application's log says why, and it is the first item here.
+
+* **The NVIDIA engine was still being ended, by the microphone.** Six times in a morning:
+  an effect was switched on, its model loaded, and within two seconds "the NVIDIA worker did not
+  answer process within 0.5 s; stopping the worker". A block of audio had waited half a second
+  behind the new model's first frames. 1.1.21 only excused a call that was behind a *load*; the
+  first frames after one take as long, and nothing is loading then. The engine was ended, started
+  again, and every effect loaded its model again: "all the models load again when I turn on an
+  effect". A late answer is now only late: the call is given up, the effect carries on as its
+  mode says, and the answer is dropped when it comes. The engine is ended only when it has owed
+  an answer for thirty seconds with nothing loading in that time. A frame of the live camera
+  waits one second for its answer where it waited three: a busy engine costs a frame its effect,
+  not the camera its picture.
+* **A model that was asked for at the wrong moment failed on the spot.** "NVIDIA's GreenScreen did
+  not load after 0.0 s: NVIDIA's runtime is loading a model": a load that found an answer still
+  owed on its connection gave up, and the effect ran on OpenBroadcast's model for the next half
+  minute. A load now waits.
+* **A process for each of NVIDIA's runtimes.** Audio, video and AR each have a worker process of
+  their own. In one process, loading a model holds NVIDIA's runtime and the driver for seconds at
+  a time: switching on super resolution, whose model took a minute to load, put noise removal and
+  background blur on their stand-ins for that minute, and the microphone's effects with them. A
+  load in one process does not hold up another's calls, and if one of them is lost the other two
+  keep their models. (Effects of the same runtime still wait for each other: background blur waits
+  while super resolution loads.) ZLUDA patch 0013 goes with it: ZLUDA's cache of compiled code set
+  no busy timeout, so a lookup that met another process's write failed at once and the module was
+  compiled again for nothing.
+* **NVIDIA's defaults.** Video noise removal has two strengths in NVIDIA's model and nothing
+  between: 0, "a weak effect, which places a higher emphasis on texture preservation", NVIDIA's
+  default, and 1, "a strong effect, which places a higher emphasis on noise removal". The
+  application had a slider from 0 to 1 that started at 0.6, which is the strong one. It is now a
+  choice of Low and High and starts at Low. Room echo removal starts at full strength, as NVIDIA's
+  own samples run it (it was 0.8); noise removal, background blur (0.5) and the green screen's
+  quality mode already were NVIDIA's. A setting that was still at the old default follows; one
+  that had been changed is kept.
+* **The camera, not the effects.** "Effects can't keep up with the camera" appeared every two
+  minutes while the effects took 17 ms a frame. The webcam was sending 12.5 frames a second where
+  it was opened at 30, as webcams do in low light. The application now compares what goes out
+  with what the camera sends, and says once when the camera itself is slow, and why.
+* **Video noise removal keeps up.** NVIDIA's Denoising takes 40 ms a 720p frame and 80 ms a 1080p
+  one on the RX 9070 XT, nearly all of it in one convolution that ZLUDA runs without the GPU's
+  matrix instructions. Live, when it takes longer than a frame for a second, the effect gives
+  NVIDIA's model a smaller picture (540 lines, then 360) and scales the result back, and its card
+  says so. Files are always done at full size.
+* **The hardware test's translator stage.** Of the fourteen results that were not "ok" in 1.1.20
+  and 1.1.21: seven were kernels that did not launch their global-memory variant (ZLUDA patch
+  0011: the key of a kept translation left out the limit those runs force); three were denormal
+  modes ZLUDA left wrong (patch 0012: doubles, `.ftz` rounding, `.ftz` min and max); four are
+  errors of the test itself, which it expects of any GPU (a NaN as a 64-bit integer, a sum judged
+  where it cancels, a cell every thread writes). Those four are corrected in the translator and
+  arrive with its next build; until then the stage names them with the reason and does not hold
+  them against the GPU.
+* **The hardware test's performance stage** times eye contact beside a video effect in two worker
+  processes, as the application now runs them, and says so in its report. Noise removal is timed
+  once it has chosen the size it gives NVIDIA's model, not across the change.
+* **The microphone's effect could stop while its card said NVIDIA.** After a model has loaded the
+  effects are rebuilt. An audio effect whose connection still owed it an answer (a block given up
+  behind that load) had its settings refused as "loading"; the rebuild failed with "Failed to
+  update effect", and the microphone passed unprocessed until one of its controls was touched.
+  This is older than 1.1.21. Settings and a reset now wait for the connection and go before the
+  next block.
+* **A model at another size was loaded again inside a frame.** NVIDIA's runtime keeps one frame
+  size of a model, and the application went on counting the earlier size as loaded: the next frame
+  at that size was sent as an ordinary frame, and waited for a model load. It is loaded as a load,
+  in the background. Noise removal, which is what changes size, keeps its smaller picture when it
+  is switched off and on (trying the frame's own size again cost two loads each time).
+* **A frame a little slower than its limit never arrived**: given up, worked out by the GPU all
+  the same and dropped, every time. The frame after a late one is given as long as the late one
+  took and a quarter more, up to three seconds; past that the effect says how long NVIDIA's model
+  takes for a frame, not that the runtime is busy.
+* **A worker that hangs is ended after thirty seconds also while a model load waits for it** (the
+  load waited its own quarter of an hour), and **a worker stopped while it was starting is
+  ended** (the start finished with a process nobody had; stopped and started at once, there were
+  two for one runtime).
+* Video noise removal saved at exactly 0.5 showed Low while NVIDIA's model ran the strong one.
+* With a worker for each runtime, a change of one (the video worker ready, or lost and started
+  again) rebuilds only that side's effects: the microphone's models are no longer reset by it.
+
+After this update every model is compiled once more the first time it loads (the compiler
+changed): about a minute a model, once.
+
+Offline, before this release: the application's own worker and its three-process service under
+the new ZLUDA build against the mock AMD runtime; every one of NVIDIA's models (the video effects,
+SuperRes, face detection, eye contact, the three audio models) executed on a CPU from the new
+compiler's code, and every picture, recording and output file the same bytes as with the earlier
+compiler; the translator's corpus executed on a CPU (104 of 104, and 101 with the compiler of
+1.1.21: the three kernels patch 0012 corrects). Figures in `docs/nvidia-runtime-parity.md`
+("Offline runs of 1.1.22"). None of it is a GPU.
+
 ## 1.1.21 (experimental)
 
 1.1.20 on the RX 9070 XT: every one of NVIDIA's models passed its check (10 of 10), and the first

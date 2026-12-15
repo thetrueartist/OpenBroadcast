@@ -156,6 +156,63 @@ of effects reported NVIDIA's engine. The three audio scores cannot pass here: th
   the worker accounts for 4 to 7 and 8 to 14. The transport between the application and its worker,
   measured natively, takes 1.2 ms a 720p frame and 2.7 ms a 1080p one.
 
+## Offline runs of 1.1.22 [X] [Z]
+
+This release changes ZLUDA's compiler (patch 0012), so the question for NVIDIA's models is what
+that does to their code, and whether they still compute the same.
+
+**The compiler, over all of NVIDIA's code.** The 316 modules the three runtimes load, as the
+translator gives them to ZLUDA (2,481 kernels), compiled for gfx1201 by the compiler of 1.1.21 and
+by this one: all compile with both; 234 give the same GPU code byte for byte; 82 change. The code
+is 0.4% larger; the kernels write the mode register 22,070 times in place of 22,739 (28 in place of
+252 in one module of 8-bit convolutions), because a `.ftz` conversion between plain operations no
+longer switches the mode twice.
+
+**X: every kernel executed on a CPU** from the new compiler's code, and the output compared with
+what the same input gave with an earlier compiler: for the video effects the run of 14 December
+through the application's worker (the compiler of 1.1.21), for the others the runs of 1.1.19
+through the harness programs and NVIDIA's `effects_demo`. Same inputs: the 1280×720 portrait,
+480×270 for SuperRes, the first second of NVIDIA's sample recordings.
+
+| what ran | against the earlier compiler's output |
+|---|---|
+| the application's video proxy: matte (quality and performance), blur at two strengths, replacement, removal, noise removal (strong and weak) | nine pictures, each the same bytes |
+| one pass: matte and blur; matte and replacement; matte and removal with the matte returned; noise removal, matte and blur | four pictures and the matte, each the same bytes |
+| SuperRes ×2, modes 0 and 1 | both pictures the same bytes |
+| FaceBoxDetection, through the application's AR proxy and through the harness | the same box (524.5, 75.0, 218.9, 302.8); the harness's output file the same bytes |
+| GazeRedirection (eye contact) | the picture and the file of landmarks, gaze and head pose, each the same bytes |
+| Audio Effects: the denoiser, the dereverb and the combined model, by NVIDIA's `effects_demo` (2,184, 1,924 and 2,080 kernel runs) | the three recordings, each the same bytes |
+
+So patch 0012 changes the GPU code of 82 modules and, for these inputs, not one value NVIDIA's
+models compute. (A run of two at once in separate Wine prefixes ended one worker with no exit
+code: both had written the driver beside the same Windows Python. `run_app.py` now renames it into
+place.)
+
+**The translator's corpus executed on a CPU** from ZLUDA's code (its own model of the GPU): 104 of
+104 runs as expected with this release's compiler, 101 with that of 1.1.21. The three are the
+kernels patch 0012 corrects, and the same three gave those answers on the RX 9070 XT.
+
+**Z: this release's ZLUDA build (thirteen patches) and the pinned translator, AMD's runtime
+mocked.** The hardware test's stages, the performance stage with SuperRes, the three audio models,
+every call of the video and AR proxies, eight sets of effects in the video runner, and the
+application's service: 17 worker processes, 1,888 code objects, 4,090 kernels looked up, 61,768
+launches of 271 kernels, 18 captures, 409 graph launches. No call that AMD's runtime refuses or
+does not survive, nothing the mock does not model, no translation made again (1,498 reused).
+Every step as in the run of the previous build.
+
+* **The service, three processes at once.** A worker each for audio, video and AR, asked for
+  noise removal, GreenScreen and face detection at the same moment: each loaded in its own
+  process (1.0 to 2.8 s with everything cached), the microphone's 52 blocks during the other two
+  loads were all answered, the slowest in 3.2 ms, and no worker was lost. Three processes then use
+  the translator's cache and ZLUDA's cache of compiled code together (patch 0013).
+* **The performance stage, as the application runs it.** Eye contact beside background blur is
+  timed in two worker processes (the report says so); under the mock both run NVIDIA's code and
+  every frame is NVIDIA's. What two processes cost on one GPU against one is for the GPU to say:
+  1.1.21 measured 53.7 frames a second at 720p in one.
+* **The forced global-memory variants (patch 0011).** The translator's corpus with
+  `--shared-in-global`: nine of nine forced runs launched their variant. With the build of 1.1.21,
+  one of nine.
+
 ## Hardware run of 1.1.19 [H]
 
 RX 9070 XT, driver 32.0.32015.7029, Windows 11, 14 December 2026: the application's own hardware
@@ -252,6 +309,50 @@ the translations of the plain runs. The same seven did the same here with the re
 against the mock HIP runtime; patch 0011 puts the limit in the key. NVIDIA's models, whose kernels
 ask for their shared memory at launch, were not affected: they launched their variants 81 times in
 the same test.
+
+## Hardware run of 1.1.21 [H]
+
+RX 9070 XT, driver 32.0.32015.7029, 15 December 2026, nothing recorded. Every model check passed
+again (the three audio models: SI-SDR 5.0 → 13.8, −11.3 → −10.3 and −12.6 → −10.9 dB; GreenScreen,
+Denoising, BackgroundBlur, both compositing calls, FaceBoxDetection, GazeRedirection), and so did
+the two combined chains. The six pictures in the export are the same bytes as 1.1.20's: the GPU
+gives the same answer twice.
+
+NVIDIA's SuperRes ran on the GPU for the first time (the test did not time it before):
+
+| what is switched on | 1280×720 | 1920×1080 | in the worker, ms a frame at 1080p |
+|---|---|---|---|
+| background blur | 82 fps | 73 fps | GreenScreen 10.3, BackgroundBlur 0.3, transfers 1.3 |
+| background removal | 79 fps | 72 fps | GreenScreen 9.8, transfers 1.9 |
+| eye contact | 126 fps | 105 fps | GazeRedirection 7.0, transfers 1.3 |
+| blur and eye contact | 54 fps | 43 fps | GreenScreen 10.7, GazeRedirection 6.3 |
+| noise removal | 25 fps | 12 fps | Denoising 78 |
+| noise removal and blur | 20 fps | 11 fps | Denoising 79, GreenScreen 9.7 |
+| super resolution to twice the size | 29 fps | 13 fps | SuperRes 68 (30 at 720p), transfers 3.4 |
+| a 10 ms block of noise and echo removal | 0.12 ms (1.7 ms at the 99th percentile) | | |
+
+Background blur and removal are a quarter faster than in 1.1.20's run and eye contact a fifth,
+with the same GPU code (the pictures are equal); nothing here says why, and one run each is not
+enough to. Noise removal is where it was: the one convolution.
+
+What was wrong was in use, and the application's log of the same morning has it six times:
+"the NVIDIA worker did not answer process within 0.5 s; stopping the worker", each within two
+seconds of another effect's model having loaded. A block of the microphone's noise removal had
+waited half a second behind the new model's first frames, in the same process; 1.1.21 excused a
+call that was behind a load and not one behind what follows a load. The worker was ended, started
+again, and every effect loaded its model again. Once a load that found an answer owed on its
+connection failed outright ("did not load after 0.0 s"), and the effect ran on OpenBroadcast's
+model for half a minute. And while SuperRes loaded, for 59 s the first time, noise removal and
+background blur were on their stand-ins: one process, one runtime busy. 1.1.22 changes all three
+(CHANGELOG).
+
+The camera in that log sends 12.4 to 12.6 frames a second at 1280×720 where it was opened at 30,
+and 25 at 1920×1080: the webcam's own rate in the light it had. The effects took 13 to 17 ms a
+frame for background blur. The application's warning that the effects could not keep up with the
+camera was wrong each time it appeared.
+
+The translator's stage: 89 of 103 as in 1.1.20, the same fourteen (this release has the same ZLUDA
+build as far as they are concerned).
 
 ## The original Broadcast application
 
