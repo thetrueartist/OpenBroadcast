@@ -284,6 +284,89 @@ def test_a_change_of_one_runtimes_worker_rebuilds_only_its_effects(tmp_path):
     assert done == ["audio reloaded", ("audio", catalog.MICROPHONE), "video"]
 
 
+def test_the_engine_is_paused_for_the_hardware_test_and_says_so(tmp_path):
+    """The hardware test times NVIDIA's models on this GPU. The application's own workers are ended
+    for it (in 1.1.22 their effects took 40% of the GPU meanwhile) and started again after; while
+    they are off, an effect is told why, not that the worker failed."""
+    from types import SimpleNamespace
+    from openbroadcast.core import modes
+    from openbroadcast.core.engine import Engine
+    from openbroadcast.nvidia.worker.service import NvidiaService
+    svc = NvidiaService(_spec, lambda: {"afx": "unused", "vfx": "unused", "ar": None}, log_path=tmp_path / "w.log")
+    changes = []
+    eng = SimpleNamespace(nvidia=svc, started=True, _nvidia_paused="",
+                          state=SimpleNamespace(settings=lambda: {"inference_mode": modes.NVIDIA_PREFERRED}),
+                          _on_nvidia_change=lambda kind=None: changes.append(svc.state))
+    eng._apply_nvidia = lambda: Engine._apply_nvidia(eng)
+    try:
+        Engine._apply_nvidia(eng)
+        deadline = time.monotonic() + 60
+        while svc.state != "ready" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert svc.state == "ready"
+        clients = list(svc.clients.values())
+        Engine.pause_nvidia(eng, "paused while the hardware test runs")
+        assert svc.state == "off" and svc.detail == "paused while the hardware test runs"
+        assert not any(c.alive() for c in clients) and changes == ["off"]
+        with pytest.raises(WorkerError, match="paused while the hardware test runs"):
+            svc.video()
+        with pytest.raises(WorkerError, match="paused while the hardware test runs"):
+            svc.audio("noise_removal")
+        Engine._apply_nvidia(eng)                          # a setting changed meanwhile: still paused
+        assert svc.state == "off"
+        Engine.resume_nvidia(eng)
+        while svc.state != "ready" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert svc.state == "ready" and svc.detail != "paused while the hardware test runs"
+        assert svc.video() is not None
+        Engine.resume_nvidia(eng)                          # once is enough
+    finally:
+        svc.stop()
+    # open models only: there is nothing to pause, and nothing is started afterwards
+    off = SimpleNamespace(nvidia=SimpleNamespace(stop=lambda why="": 1 / 0), _nvidia_paused="", started=True,
+                          state=SimpleNamespace(settings=lambda: {"inference_mode": modes.OPEN_ONLY}))
+    Engine.pause_nvidia(off, "x")
+    assert off._nvidia_paused == ""
+
+
+def test_the_translators_log_is_cut_when_it_has_grown(tmp_path):
+    """ZLUDA's hook adds to it with every module it loads and nothing took anything away: 33 MB
+    after a few days. Cut to its latest lines when the application starts."""
+    from openbroadcast.core import engine as eng
+    f = tmp_path / "translator.jsonl"
+    lines = [f'{{"n": {i}}}' for i in range(2000)]
+    f.write_text("\n".join(lines) + "\n")
+    assert eng._trim_log(f) is False                       # nowhere near the limit
+    assert eng._trim_log(f, limit=5000, keep=1000) is True
+    kept = f.read_text().splitlines()
+    assert kept[-1] == lines[-1] and kept[0] in lines and 50 < len(kept) < 120     # whole lines, the last ones
+    assert eng._trim_log(f, limit=5000, keep=1000) is False
+    assert eng._trim_log(tmp_path / "none.jsonl") is False
+    assert eng.LOG_KEEP < eng.LOG_LIMIT
+
+
+def test_a_session_that_did_not_end_is_said_in_the_log(tmp_path, monkeypatch, caplog):
+    """The computer went down with the application running, and nothing the application wrote
+    said so: the log of the next session simply began. A session leaves a note when it starts and
+    takes it away when it ends; one found at the start belongs to a session that did not end."""
+    import logging
+    from types import SimpleNamespace
+    from openbroadcast.core.engine import Engine
+    note = tmp_path / "session.json"
+    eng = SimpleNamespace(_session_file=lambda: note)
+    with caplog.at_level(logging.WARNING, logger="openbroadcast.engine"):
+        Engine._note_last_session(eng)                     # the first session: nothing to say
+    assert note.is_file() and not caplog.records
+    note.write_text('{"version": "0.9.0", "started": "2026-12-15 14:02:11", "pid": 4}')
+    with caplog.at_level(logging.WARNING, logger="openbroadcast.engine"):
+        Engine._note_last_session(eng)
+    said = caplog.records[-1].getMessage()
+    assert "0.9.0, started 2026-12-15 14:02:11) did not end" in said
+    assert '"version"' in note.read_text() and "0.9.0" not in note.read_text()     # this session's note now
+    note.write_text("not json")                            # a damaged note is no reason not to start
+    Engine._note_last_session(eng)
+
+
 def test_service_without_runtimes_fails_with_the_reason():
     from openbroadcast.nvidia.worker.service import NvidiaService
     svc = NvidiaService(_spec, lambda: {"afx": None, "vfx": None, "ar": None})

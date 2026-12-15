@@ -2,6 +2,7 @@
 file processing and the agent gateway. UI-agnostic (used headless too)."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -12,13 +13,40 @@ from typing import Any, Callable, Optional
 
 from . import catalog, inference, models, modes
 from .log import get_logger
-from .paths import pictures_dir, recordings_dir
+from .paths import data_dir, logs_dir, pictures_dir, recordings_dir
 from .state import StateStore
+from ..branding import APP_NAME, APP_VERSION
 from ..i18n import N_, tr
 
 log = get_logger("engine")
 
 EventFn = Callable[[str, Any], None]
+
+#: ZLUDA's hook adds a line to the translator's log for every module it loads, for good: 33 MB
+#: after a few days of 1.1.21. Past LOG_LIMIT the file is cut to its last LOG_KEEP when the
+#: application starts (no worker has it open then).
+LOG_LIMIT = 24 << 20
+LOG_KEEP = 4 << 20
+
+
+def _trim_log(path: Path, limit: int = 0, keep: int = 0) -> bool:
+    """Cut a log that has grown past `limit` to its last `keep` bytes, from the start of a line."""
+    limit, keep = limit or LOG_LIMIT, keep or LOG_KEEP
+    try:
+        size = path.stat().st_size
+        if size <= limit:
+            return False
+        with open(path, "rb") as f:
+            f.seek(size - keep)
+            f.readline()
+            tail = f.read()
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(tail)
+        os.replace(tmp, path)
+        log.info("%s was %d MB: kept its last %d MB", path.name, size >> 20, len(tail) >> 20)
+        return True
+    except OSError:
+        return False
 
 
 class Engine:
@@ -47,6 +75,7 @@ class Engine:
         self.started = False
         from ..nvidia.worker.service import NvidiaService
         from .paths import logs_dir
+        self._nvidia_paused = ""
         self.nvidia = NvidiaService(self._nvidia_launch, self._nvidia_runtimes, self._on_nvidia_change,
                                     logs_dir() / "nvidia-worker.log",
                                     separate=not self.state.settings().get("nvidia_single_worker"))
@@ -76,6 +105,8 @@ class Engine:
         if self.started:
             return
         self.started = True
+        self._note_last_session()
+        _trim_log(logs_dir() / "translator.jsonl")
         self._apply_nvidia()
         if self.enable_audio:
             self._start_audio()
@@ -129,6 +160,32 @@ class Engine:
         nvidia.set_factories()
         self.state.flush()
         self.started = False
+        try:
+            self._session_file().unlink(missing_ok=True)       # ended as it should
+        except OSError:
+            pass
+
+    # ------------------------------------------------- how the last session ended
+    def _session_file(self) -> Path:
+        return data_dir() / "session.json"
+
+    def _note_last_session(self) -> None:
+        """A session leaves a note when it starts and takes it away when it ends. One that is still
+        there was not ended: the application was killed or crashed, or the computer went down with
+        it running. Said in the log, where a hardware test's export carries it."""
+        f = self._session_file()
+        try:
+            if f.is_file():
+                last = json.loads(f.read_text(encoding="utf-8"))
+                log.warning("the last session (%s %s, started %s) did not end: the application or the computer "
+                            "stopped while it was running", APP_NAME, last.get("version", "?"), last.get("started", "?"))
+        except (OSError, ValueError):
+            pass
+        try:
+            f.write_text(json.dumps({"version": APP_VERSION, "pid": os.getpid(),
+                                     "started": time.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+        except OSError:
+            pass
 
     # ----------------------------------------------------------------- NVIDIA
     def _nvidia_launch(self):
@@ -149,10 +206,29 @@ class Engine:
         from .. import nvidia
         if modes.wants_nvidia(modes.mode(self.state.settings())):
             nvidia.set_factories(audio=self.nvidia.audio, video=self.nvidia.video, ar=self.nvidia.ar)
-            self.nvidia.ensure_started()
+            if not self._nvidia_paused:
+                self.nvidia.ensure_started()
         else:
             nvidia.set_factories()
             self.nvidia.stop()
+
+    def pause_nvidia(self, why: str) -> None:
+        """End NVIDIA's workers until resume_nvidia(). The hardware test measures this GPU with none
+        of the application's own work on it: in 1.1.22 the live effects took 40% of the GPU while
+        the test timed NVIDIA's models, and beside its own workers there were the application's
+        three, each with its models in GPU memory. The effects say why, and run as their mode says."""
+        if not modes.wants_nvidia(modes.mode(self.state.settings())):
+            return
+        self._nvidia_paused = why
+        self.nvidia.stop(why)
+        self._on_nvidia_change()
+
+    def resume_nvidia(self) -> None:
+        if self._nvidia_paused:
+            self._nvidia_paused = ""
+            if self.started:
+                self._apply_nvidia()
+                self._on_nvidia_change()
 
     def _on_nvidia_change(self, kind: Optional[str] = None) -> None:
         """A worker became ready, failed or restarted, or an audio model was loaded: rebuild the

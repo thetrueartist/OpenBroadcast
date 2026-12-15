@@ -167,7 +167,8 @@ class _RuntimeWorker:
             self.ensure_started()
         threading.Thread(target=again, name="nvidia-worker-lost", daemon=True).start()
 
-    def stop(self) -> None:
+    def stop(self, why: str = "") -> None:
+        """`why`: what its effects say while it is off (paused for the hardware test)."""
         with self._lock:
             for lst in self._audio.values():
                 for p in lst:
@@ -182,7 +183,7 @@ class _RuntimeWorker:
                 self.client.stop()
             self.client = None
             self._epoch += 1                      # a start in progress ends what it starts
-            self._set("off", "")
+            self._set("off", why)
 
     # -- factories (openbroadcast.nvidia.set_factories) ------------------------------------------
     def _check(self) -> WorkerClient:
@@ -283,6 +284,7 @@ class NvidiaService:
                  separate: bool = True):
         self._runtimes = runtimes
         self._wanted = False
+        self._off = ""                                 # why, when it was stopped for a reason
 
         def changed(kind: str) -> Optional[Callable[[], None]]:
             """`on_change` for one runtime's worker: told which runtime it was, if it takes that
@@ -313,13 +315,15 @@ class NvidiaService:
     # -- lifecycle ---------------------------------------------------------------------------------
     def ensure_started(self) -> None:
         self._wanted = True
+        self._off = ""
         for w in self._set_up():
             w.ensure_started()
 
-    def stop(self) -> None:
+    def stop(self, why: str = "") -> None:
         self._wanted = False
+        self._off = why
         for w in dict.fromkeys(self.workers.values()):
-            w.stop()
+            w.stop(why)
 
     # -- what the interface shows: one engine ------------------------------------------------------
     @property
@@ -333,7 +337,7 @@ class NvidiaService:
     def _summary(self) -> tuple:
         workers = self._set_up()
         if not self._wanted:
-            return "off", ""
+            return "off", self._off
         if not workers:
             return "failed", "NVIDIA's runtimes are not set up (run the setup in Settings)"
         failed = [w for w in workers if w.state == "failed"]
