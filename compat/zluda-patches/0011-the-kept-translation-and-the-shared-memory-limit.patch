@@ -1,0 +1,35 @@
+diff --git a/zluda/src/impl/sass_translator.rs b/zluda/src/impl/sass_translator.rs
+index 24d20bc..1976256 100644
+--- a/zluda/src/impl/sass_translator.rs
++++ b/zluda/src/impl/sass_translator.rs
+@@ -211,8 +211,14 @@ mod reuse {
+         if let Some(build) = program.parent().map(|d| d.join("BUILD.json")) {
+             let _ = hash_file(&mut h, &build);
+         }
++        // every setting the translator reads: its own, and the shared-memory limit it sizes the
++        // global-memory variants by (without it a translation made for the device's limit was
++        // reused when the limit was forced to 0, and the kernels it was forced for had no variant)
+         let mut vars: Vec<_> = settings
+-            .filter(|(k, _)| k.to_string_lossy().starts_with("SASSLIFT_"))
++            .filter(|(k, _)| {
++                let k = k.to_string_lossy();
++                k.starts_with("SASSLIFT_") || k == "ZLUDA_SHARED_MEMORY_LIMIT"
++            })
+             .collect();
+         vars.sort();
+         for (k, v) in &vars {
+@@ -479,6 +485,14 @@ mod tests {
+         assert_ne!(newer_nvd.1, with_nvd.1);
+         let setting = id_of(dir.path(), "translate".as_ref(), &exe, &[("SASSLIFT_POISON", "1".as_ref())]).unwrap();
+         assert_ne!(setting.1, id.1);
++        // the shared-memory limit changes what the translator returns (which kernels get a variant)
++        let limit = id_of(dir.path(), "translate".as_ref(), &exe, &[("ZLUDA_SHARED_MEMORY_LIMIT", "0".as_ref())]).unwrap();
++        let other_limit = id_of(dir.path(), "translate".as_ref(), &exe, &[("ZLUDA_SHARED_MEMORY_LIMIT", "65536".as_ref())]).unwrap();
++        assert_ne!(limit.1, id.1);
++        assert_ne!(limit.1, other_limit.1);
++        // and a setting of ZLUDA's own that the translator does not read changes nothing
++        let unrelated = id_of(dir.path(), "translate".as_ref(), &exe, &[("ZLUDA_CHECK_LAUNCHES", "1".as_ref())]).unwrap();
++        assert_eq!(unrelated.1, id.1);
+         let other = id_of(dir.path(), "translate".as_ref(), &exe, &[("ZLUDA_CC", "8.6".as_ref())]).unwrap();
+         assert_eq!(other.1, id.1);
+         let exe = translator_in(dir.path(), b"translator build 2");

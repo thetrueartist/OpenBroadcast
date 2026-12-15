@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Ten patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Eleven patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -15,9 +15,24 @@ git -C ZLUDA apply ../compat/zluda-patches/0007-captures-on-one-stream.patch
 git -C ZLUDA apply ../compat/zluda-patches/0008-translations-are-reused.patch
 git -C ZLUDA apply ../compat/zluda-patches/0009-launch-profile.patch
 git -C ZLUDA apply ../compat/zluda-patches/0010-compiled-modules-are-kept-for-their-compiler.patch
+git -C ZLUDA apply ../compat/zluda-patches/0011-the-kept-translation-and-the-shared-memory-limit.patch
 ```
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0011: a kept translation belongs to the shared-memory limit too
+
+The translator gives a kernel a global-memory variant when it can need more shared memory than a
+block has, and takes that limit from `ZLUDA_SHARED_MEMORY_LIMIT` when it is set (the hardware test
+sets it to 0 to launch every variant where the right answers are known). The key under which 0008
+keeps a translation covered the translator's own `SASSLIFT_` settings and not that one: a
+translation made for the device's limit was reused with the limit forced, so the kernels with
+shared arrays of their own had no variant to launch. On an RX 9070 XT (1.1.20) seven of the
+hardware test's nine forced runs gave right results on ordinary shared memory, which says nothing
+about a variant; the same seven did here, with the released build against the mock HIP runtime.
+The key now holds the limit. With the variable unset the key is what it was, so what 1.1.20 kept
+is still used. NVIDIA's models were not affected: their kernels ask for shared memory at launch,
+and the translator gives those a variant whatever the limit.
 
 ## 0010: a compiled module is kept for the compiler that made it
 
