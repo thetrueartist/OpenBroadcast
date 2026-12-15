@@ -121,3 +121,54 @@ def test_the_open_upscaler_gives_way_when_it_cannot_keep_up_with_a_camera():
     for _ in range(7):
         sr.process(frame, Ctx())
     assert sr.fast == 0
+
+
+def test_live_noise_removal_gives_nvidias_model_a_smaller_picture_when_it_cannot_keep_up():
+    """RX 9070 XT, 1.1.20: NVIDIA's Denoising took 82 ms a 1920x1080 frame, 12 frames a second for
+    the whole camera. Live, the effect steps down to the largest smaller picture that fits and says
+    so; a file is never hurried."""
+    from openbroadcast.core import engines
+    from openbroadcast.video import effects as fx
+
+    class Maxine:
+        sizes: list = []
+
+        def denoise(self, frame, strength):
+            self.sizes.append(frame.shape[:2])
+            return frame
+
+    class Hub:
+        nvidia_requested, strict = True, False
+        maxine = Maxine()
+
+    class Ctx:
+        hub = Hub()
+    nr = fx.create_effect("video_noise_removal")
+    nr.SLOW_FRAMES = 3
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    assert nr.chain_steps(1920, 1080)["steps"][0][0] == "denoise"
+    for _ in range(2):
+        nr.took(82.0, 1920, 1080)
+    nr.took(20.0, 1920, 1080)                              # one quick frame: the count starts again
+    for _ in range(2):
+        nr.took(82.0, 1920, 1080)
+    assert nr.height == 0
+    nr.took(82.0, 1920, 1080)                              # three slow frames running
+    assert nr.height == 540                                # 720 lines would still take 36 ms: 540
+    assert nr.chain_steps(1920, 1080) is None              # on its own from now on, resized here
+    out = nr.process(frame, Ctx())
+    assert out.shape == frame.shape and Hub.maxine.sizes[-1] == (540, 960)
+    detail = nr.last_engine["detail"]
+    assert nr.last_engine["engine"] == engines.NVIDIA and "960x540" in detail and "82 ms a frame at 1920x1080" in detail
+    nr.reset()                                             # switched on again: the frame's own size is tried again
+    assert nr.height == 0 and nr.chain_steps(1920, 1080) is not None
+    # a 1280x720 camera at 37 ms: 540 lines
+    for _ in range(3):
+        nr.took(37.0, 1280, 720)
+    assert nr.height == 540
+    # a file: never
+    nr.reset()
+    nr.realtime = False
+    for _ in range(10):
+        nr.took(500.0, 1920, 1080)
+    assert nr.height == 0

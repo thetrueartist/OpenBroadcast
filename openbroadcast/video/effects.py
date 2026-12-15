@@ -156,27 +156,72 @@ class VideoNoiseRemoval(VideoEffect):
     nvidia_none = None
 
     effect_id = "video_noise_removal"
+    #: Live: what a frame of NVIDIA's Denoising may take. Over it SLOW_FRAMES running, the effect
+    #: gives NVIDIA's model a smaller picture and resizes the result: on an RX 9070 XT (1.1.20)
+    #: the model took 37 ms a 1280x720 frame and 82 ms a 1920x1080 one, 12 frames a second for the
+    #: whole camera. The heights it steps down to, largest that fits first.
+    budget_ms = 33.0
+    SLOW_FRAMES = 30
+    HEIGHTS = (720, 540, 360)
+    realtime = True
 
     def __init__(self):
         self.prev: Optional[np.ndarray] = None
         self.strength = 0.6
+        self.height = 0          # of the picture NVIDIA's model gets; 0: the frame's own
+        self._slow = 0
+        self._full = (0.0, 0, 0)  # what it took at the frame's own size: ms, width, height
 
     def configure(self, params: dict) -> None:
         self.strength = float(params.get("strength", 0.6))
 
     def reset(self) -> None:
         self.prev = None
+        self.height, self._slow = 0, 0
 
     def chain_steps(self, w: int, h: int) -> Optional[dict]:
+        if self.height and self.height < h:
+            return None             # on a smaller picture: on its own, resized here
         return {"steps": [("denoise", {"strength": self.strength})], "detail": "Denoising"}
+
+    def took(self, ms: float, w: int, h: int) -> None:
+        """How long this effect's frame took on NVIDIA's engine: its own call, or the GPU pass it
+        shared with other effects. The time goes with the number of pixels."""
+        if not self.realtime:
+            return
+        now = min(self.height or h, h)
+        self._slow = self._slow + 1 if ms > self.budget_ms else 0
+        if self._slow < self.SLOW_FRAMES:
+            return
+        self._slow = 0
+        smaller = [x for x in self.HEIGHTS if x < now]
+        if not smaller:
+            return
+        fits = [x for x in smaller if ms * (x / now) ** 2 <= 0.85 * self.budget_ms]
+        if now == h:
+            self._full = (ms, w, h)
+        self.height = fits[0] if fits else smaller[-1]
+        log.info("NVIDIA's Denoising takes %.0f ms a frame at %d lines; giving it %d lines for live video",
+                 ms, now, self.height)
 
     def process(self, frame, ctx):
         maxine = self.nvidia(getattr(ctx.hub, "maxine", None))
         err = None
         if maxine is not None:
+            h, w = frame.shape[:2]
             try:
-                out = maxine.denoise(frame, self.strength)
-                self.used(engines.NVIDIA, "Denoising")
+                t0 = time.perf_counter()
+                if self.realtime and self.height and self.height < h:
+                    sw = int(round(w * self.height / h / 2)) * 2
+                    small = cv2.resize(frame, (sw, self.height), interpolation=cv2.INTER_AREA)
+                    out = cv2.resize(maxine.denoise(small, self.strength), (w, h), interpolation=cv2.INTER_CUBIC)
+                    detail = (f"Denoising at {sw}x{self.height}, resized by OpenBroadcast (it took "
+                              f"{self._full[0]:.0f} ms a frame at {self._full[1]}x{self._full[2]})")
+                else:
+                    out = maxine.denoise(frame, self.strength)
+                    detail = "Denoising"
+                self.took((time.perf_counter() - t0) * 1000, w, h)
+                self.used(engines.NVIDIA, detail)
                 return out
             except Exception as e:  # noqa: BLE001
                 err = self.nvidia_failed(maxine, "Denoising", e)

@@ -43,7 +43,7 @@ class EffectRunner:
                 eff = self._effects.get(eid)
                 if eff is None:
                     eff = fx.create_effect(eid)
-                    if isinstance(eff, fx.SuperResolution):
+                    if hasattr(eff, "realtime"):       # effects that give way to a live camera
                         eff.realtime = self.realtime
                     self._effects[eid] = eff
                     eff.reset()
@@ -176,8 +176,11 @@ class EffectRunner:
         if resize is not None:
             out = cv2.resize(out, resize, interpolation=cv2.INTER_LANCZOS4)
         names = ", ".join(p["detail"].split(",")[0] for _, _, p in plan)
-        ms = (time.perf_counter() - t0) * 1000 / len(plan)
+        whole = (time.perf_counter() - t0) * 1000
+        ms = whole / len(plan)
         for eid, eff, p in plan:
+            if hasattr(eff, "took"):             # an effect that steps down when the pass is slow
+                eff.took(whole, w, h)
             # with other effects: which ones shared the pass; alone, its own steps did
             eff.last_engine = engines.info(engines.NVIDIA, f"{p['detail']}; one GPU pass"
                                            + (f": {names}" if len(plan) > 1 else ""))

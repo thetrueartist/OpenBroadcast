@@ -148,6 +148,22 @@ def translator_version() -> bytes:
     return _TRANSLATOR_VERSION
 
 
+_COMPILER_VERSION: bytes | None = None
+
+
+def compiler_version() -> bytes:
+    """A digest of ZLUDA's compiler (zoc): a cached build is only good for the compiler that made
+    it. Without this a rebuilt compiler went on being judged by what the one before it had built."""
+    global _COMPILER_VERSION
+    if _COMPILER_VERSION is None:
+        h = hashlib.sha256()
+        with open(common.zoc(), "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        _COMPILER_VERSION = h.digest()
+    return _COMPILER_VERSION
+
+
 def sh(cmd: list[str], log: list[str], **kw) -> subprocess.CompletedProcess:
     p = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if p.returncode:
@@ -161,7 +177,7 @@ def build(image: bytes, only: str | None, prefix: Path, nvcuda: Path) -> list[st
     log: list[str] = []
     key = hashlib.sha256(image + b"\0" + (only or "").encode() + b"\0" + (LIMIT or "").encode() + b"\0" + translator_version()
                          + os.environ.get("EXEC_FAST_MMA", "").encode() + b"\0"
-                         + IR_HOST_SOURCE).hexdigest()
+                         + IR_HOST_SOURCE + compiler_version()).hexdigest()
     cached = CACHE / key[:2] / key
     if (cached / "k.dll").exists():
         shutil.copy2(cached / "k.dll", f"{prefix}.dll")
