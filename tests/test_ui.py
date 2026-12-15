@@ -243,7 +243,8 @@ def test_the_hardware_test_pauses_nvidias_effects_and_exports_in_the_background(
     assert "Exported (home folder, user and computer names removed)" in d.out.toPlainText()
     assert opened == []                                                    # no window opens by itself
     d.show_export.click()
-    assert opened == [str(d.root)]
+    from pathlib import Path
+    assert [Path(p) for p in opened] == [d.root]
     d.reject()
 
 
@@ -257,7 +258,7 @@ def test_preview_pictures_do_not_queue_up_behind_a_busy_interface(app):
     import numpy as np
     from openbroadcast.ui.bridge import EngineBridge
     b = EngineBridge(SimpleNamespace(subscribe=lambda fn: None, files=None, video=None))
-    b.max_fps = 1e9
+    b.max_fps = float("inf")                               # every frame: Windows' clock ticks 64 times a second
     shown = []
     b.frame.connect(lambda img, raw: shown.append(img.pixelColor(0, 0).red()))
 
