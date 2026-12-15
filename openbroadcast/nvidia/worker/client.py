@@ -59,6 +59,9 @@ OPEN_TIMEOUT = 900.0
 #: carries on as its mode says, and the answer is dropped when it comes.
 FRAME_TIMEOUT = 3.0
 BLOCK_TIMEOUT = 0.5
+#: and how long a frame of the live camera waits: the camera stands still for as long as its frame
+#: does, and a second of that is already a camera that looks stuck
+LIVE_FRAME_TIMEOUT = 1.0
 #: A worker is taken to be stuck in a GPU call, and ended, when it has owed an answer for this long
 #: and no model was loaded in that time. It is ended with every model in it, and loading them all
 #: again takes a minute, so this is for a worker that is really stuck. On an RX 9070 XT (1.1.21) a

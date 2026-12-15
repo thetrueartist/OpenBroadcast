@@ -408,6 +408,7 @@ def main() -> int:
     from openbroadcast.nvidia.worker import client as worker_client
     # nothing here is as fast as a GPU: no call is taken for a stuck worker
     worker_client.OPEN_TIMEOUT = worker_client.FRAME_TIMEOUT = worker_client.BLOCK_TIMEOUT = a.load_timeout
+    worker_client.LIVE_FRAME_TIMEOUT = a.load_timeout
     a.only = set(filter(None, a.only.split(",")))
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

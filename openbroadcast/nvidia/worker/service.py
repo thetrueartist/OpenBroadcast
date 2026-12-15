@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ...core.log import get_logger
+from . import client as _client
 from .client import ARProxy, AudioProxy, LaunchSpec, Loading, VideoProxy, WorkerClient, WorkerError
 
 log = get_logger("nvidia.service")
@@ -119,9 +120,11 @@ class _RuntimeWorker:
                 self.client = client
             # the live camera never waits for a model: its proxies load in the background
             if runtimes.get("vfx"):
-                self._video = VideoProxy(client, runtimes["vfx"], wait_for_loads=False)
+                self._video = VideoProxy(client, runtimes["vfx"], wait_for_loads=False,
+                                         frame_timeout=_client.LIVE_FRAME_TIMEOUT)
             if runtimes.get("ar"):
-                self._ar = ARProxy(client, runtimes["ar"], wait_for_loads=False)
+                self._ar = ARProxy(client, runtimes["ar"], wait_for_loads=False,
+                                   frame_timeout=_client.LIVE_FRAME_TIMEOUT)
             self._set("ready", f"running ({spec.via})")
         except Exception as e:  # noqa: BLE001
             reason = str(e) if isinstance(e, WorkerError) else f"{type(e).__name__}: {e}"

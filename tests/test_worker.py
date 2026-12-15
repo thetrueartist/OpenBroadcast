@@ -159,6 +159,7 @@ def test_service_loads_on_demand_and_restarts_after_a_crash(tmp_path):
     assert svc.state == "ready", svc.detail
     video = svc.video()                                  # there without waiting for any audio model
     assert video.wait_for_loads is False                 # and the live camera's proxy never waits for a load
+    assert video.frame_timeout == 1.0                    # nor more than a second for a frame
     seen = len(changes)
     with pytest.raises(Loading, match="noise removal"):
         svc.audio("noise_removal")
