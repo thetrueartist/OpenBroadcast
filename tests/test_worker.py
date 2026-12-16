@@ -419,16 +419,23 @@ def test_the_log_has_the_applications_and_the_computers_memory(caplog):
         except StopIteration:
             eng.started = False
             return {}
-    real = sysinfo.memory
+    real, real_gpu = sysinfo.memory, sysinfo.gpu_memory
     sysinfo.memory = read
+    # (Windows' own counters are not what is tested here: on a machine that has them the line
+    # would have the GPU's memory too, and typeperf takes a second or two each time)
+    gpu = [{}, {}, {}, {"gpu_dedicated_mb": 9120, "gpu_shared_mb": 410}, {}]
+    sysinfo.gpu_memory = lambda: gpu.pop(0)
     try:
         with caplog.at_level(logging.INFO, logger="openbroadcast.engine"):
             Engine._watch_memory(eng)
     finally:
-        sysinfo.memory = real
+        sysinfo.memory, sysinfo.gpu_memory = real, real_gpu
+    said = [r.getMessage() for r in caplog.records if "memory:" in r.getMessage()]
     levels = [(r.levelname, r.getMessage().split(",")[0]) for r in caplog.records if "memory:" in r.getMessage()]
     assert levels == [("INFO", "memory: the application 800 MB"), ("WARNING", "memory: the application 9000 MB"),
                       ("INFO", "memory: the application 9500 MB"), ("INFO", "memory: the application 700 MB")]
+    assert said[3].endswith("the GPU 9120 MB of its own memory in use and 410 MB of the computer's")
+    assert "GPU" not in said[0]
 
 
 def test_service_without_runtimes_fails_with_the_reason():
