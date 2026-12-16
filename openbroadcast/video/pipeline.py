@@ -102,6 +102,7 @@ class EffectRunner:
             if hasattr(e, "frame_budget_ms"):
                 e.frame_budget_ms = self.frame_budget_ms
         ctx = self.hub.context(frame)
+        ctx.mode = next((e.mode for _eid, e in effs if isinstance(e, fx.Background)), None)
         out = frame
         strict = bool(getattr(self.hub, "strict", False) and getattr(self.hub, "nvidia_requested", False))
         groups = self._chain_groups(effs) if getattr(self.hub, "nvidia_requested", False) else {}
@@ -109,9 +110,10 @@ class EffectRunner:
         for eid, eff in effs:
             if eid in chained:
                 continue
-            # a run of NVIDIA effects, in one GPU pass; a lone background effect only while no other
-            # effect has made the matte for this frame already (it then needs one call, not two)
-            if eid in groups and (len(groups[eid]) > 1 or not ctx._mask_done):
+            # a run of NVIDIA effects, in one GPU pass. When another effect has had this frame's
+            # matte made already, the pass takes NVIDIA's from where its runtime kept it; a lone
+            # background effect is left to itself only when that matte is not NVIDIA's.
+            if eid in groups and (len(groups[eid]) > 1 or not ctx._mask_done or ctx.has_matte8()):
                 ctx.frame = out
                 done = self._run_chain(groups[eid], ctx)
                 if done:
@@ -185,8 +187,20 @@ class EffectRunner:
         want_matte = any(p.get("want_matte") for _, _, p in plan)
         resize = next((p["resize"] for _, _, p in plan if p.get("resize")), None)
         t0 = time.perf_counter()
+        # an effect before this group had the frame's matte made (the key light): NVIDIA's runtime
+        # still holds it on the GPU, and GreenScreen does not run a second time for one frame
+        kept = ctx.matte8() if ctx.has_matte8() and any(op == "matte" for op, _ in steps) else None
         try:
-            out, matte = maxine.chain(frame, steps, background=background, want_matte=want_matte)
+            out = None
+            if kept is not None:
+                try:
+                    out, matte = maxine.chain(frame, [(op, {**p, "kept": True} if op == "matte" else p)
+                                                      for op, p in steps], background=background, matte=kept)
+                    matte = kept
+                except engines.MatteGone:            # not held any more: GreenScreen runs again
+                    pass
+            if out is None:
+                out, matte = maxine.chain(frame, steps, background=background, want_matte=want_matte)
         except engines.NotReady:
             return set()            # a model is loading: each effect says so on its own, this frame
         except Exception as e:  # noqa: BLE001

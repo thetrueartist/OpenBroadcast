@@ -233,8 +233,9 @@ class MaxineAR:
         if f is None or (f.width, f.height) != (w, h):
             if f is not None:
                 f.close()
+            t0 = time.perf_counter()
             f = self._f[name] = NvArFeature(self.api, name, self.model_dir, w, h)
-            log.info("NVIDIA %s loaded at %dx%d", name, w, h)
+            log.info("NVIDIA %s loaded at %dx%d in %.1f s", name, w, h, time.perf_counter() - t0)
         return f
 
     def face_boxes(self, frame: np.ndarray) -> list[tuple[float, float, float, float]]:

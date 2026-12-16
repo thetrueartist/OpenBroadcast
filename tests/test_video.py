@@ -257,3 +257,49 @@ def test_live_noise_removal_gives_nvidias_model_a_smaller_picture_when_it_cannot
     for _ in range(10):
         nf.took(500.0, 1920, 1080)
     assert nf.height == 0 and nf.chain_steps(1920, 1080) is not None
+
+
+def test_the_key_light_relights_the_subject_and_nothing_else():
+    """The key light changes the picture where the matte is and nowhere else, gives the same
+    picture (to a level) from NVIDIA's matte in bytes as from the float one, and does not write
+    into the frame it is given."""
+    from openbroadcast.video.vision import Face
+    h, w = 360, 640
+    rng = np.random.default_rng(5)
+    f = cv2.GaussianBlur(rng.integers(20, 120, (h, w, 3), dtype=np.uint8), (0, 0), 2)
+    m8 = np.zeros((h, w), np.uint8)
+    cv2.ellipse(m8, (w // 2, h // 2), (w // 6, h // 3), 0, 0, 360, 255, -1)
+    face = Face(np.array([w * 0.42, h * 0.25, w * 0.16, h * 0.3], np.float32), np.zeros((5, 2), np.float32), 0.9)
+
+    class Ctx:
+        def __init__(self, bytes_matte, a_face=face):
+            self.bytes_matte, self.face = bytes_matte, a_face
+
+        def matte8(self):
+            return m8 if self.bytes_matte else None
+
+        def mask(self):
+            return m8.astype(np.float32) / 255.0
+
+        def primary_face(self):
+            return self.face
+    kl = fx.create_effect("virtual_key_light")
+    kl.configure({"strength": 1.0, "warmth": 0.8})
+    before = f.copy()
+    out = kl.process(f, Ctx(False))
+    np.testing.assert_array_equal(f, before)
+    far = cv2.erode(255 - m8, np.ones((31, 31), np.uint8)) > 0           # well outside the subject
+    inside = cv2.erode(m8, np.ones((31, 31), np.uint8)) > 0
+    np.testing.assert_array_equal(out[far], f[far])
+    assert out[inside].astype(float).mean() > f[inside].astype(float).mean() + 5      # a dim face is lit
+    for a_face in (face, None):
+        a = kl.process(f, Ctx(False, a_face)).astype(int)
+        b = kl.process(f, Ctx(True, a_face)).astype(int)
+        assert np.abs(a - b).max() <= 1
+    # a highlight one pixel wide on a dim subject is too fine for the working picture to see: the
+    # gain there takes it past white, where the product saturates (one that wrapped would turn it dark)
+    spot = f.copy()
+    spot[h // 2 + 40:h // 2 + 90, w // 2] = 252
+    lit = kl.process(spot, Ctx(True))
+    line = lit[h // 2 + 45:h // 2 + 85, w // 2]
+    assert line[..., 2].min() == 255 and line.min() >= 200               # (the light is warm: red leads)

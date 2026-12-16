@@ -27,11 +27,13 @@ import ctypes
 import logging
 import sys
 import time
+import weakref
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
+from ..core import engines
 from . import ENGINE, prepare_dll_search
 
 log = logging.getLogger("openbroadcast.nvidia.vfx")
@@ -58,6 +60,10 @@ assert ctypes.sizeof(NvCVImage) == 64, "NvCVImage layout differs from nvCVImage.
 
 class NvVFXError(RuntimeError):
     pass
+
+
+class MatteGone(NvVFXError, engines.MatteGone):
+    """A call named a matte kept on the GPU (MaxineVideo.matte_u8) that is not there any more."""
 
 
 class NvVFX:
@@ -214,11 +220,16 @@ class NvCompositor(_GpuFrames):
         #: whether `bg` holds a picture (MaxineVideo.chain keeps it between frames)
         self.has_background = False
 
-    def run(self, frame_bgr: np.ndarray, matte_u8: np.ndarray, background: Optional[np.ndarray] = None,
-            color_bgr: Optional[tuple] = None) -> np.ndarray:
+    def run(self, frame_bgr: np.ndarray, matte_u8: Optional[np.ndarray], background: Optional[np.ndarray] = None,
+            color_bgr: Optional[tuple] = None, gpu_matte=None) -> np.ndarray:
+        """`gpu_matte`: a function that copies a matte already in GPU memory into the image it is
+        given (MaxineVideo's kept matte), in place of `matte_u8`."""
         api = self.api
         self._up(self._frame(frame_bgr), NVCV_BGR, self.fg)
-        self._up(np.ascontiguousarray(matte_u8, np.uint8), NVCV_A, self.mat)
+        if gpu_matte is not None:
+            gpu_matte(self.mat)
+        else:
+            self._up(np.ascontiguousarray(matte_u8, np.uint8), NVCV_A, self.mat)
         if background is not None:
             self._up(self._frame(background), NVCV_BGR, self.bg)
             self.has_background = True
@@ -308,9 +319,11 @@ class NvVfxEffect(_GpuFrames):
         c(self.api.Load(self.handle), "NvVFX_Load")
         self.strength = float(strength)
 
-    def run(self, frame_bgr: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
+    def run(self, frame_bgr: np.ndarray, mask: Optional[np.ndarray] = None, gpu_matte=None) -> np.ndarray:
         self._up(self._frame(frame_bgr), NVCV_BGR, self.src, 1.0 / 255.0 if self.planar_f32 else 1.0)
-        if self.effect == "BackgroundBlur":
+        if self.effect == "BackgroundBlur" and gpu_matte is not None:
+            gpu_matte(self.mask)                       # as NvCompositor.run
+        elif self.effect == "BackgroundBlur":
             self._up(np.ascontiguousarray(mask, np.uint8), NVCV_A, self.mask)
         self.run_gpu()
         return self._down(self.dst, 1 if self.effect == "GreenScreen" else 3, 255.0 if self.planar_f32 else 1.0,
@@ -352,6 +365,9 @@ class MaxineVideo:
         self._fx: dict[tuple, NvVfxEffect] = {}
         self._comp: Optional[NvCompositor] = None
         self._car: Optional[_Carrier] = None
+        #: (GreenScreen effect, mark) while its output image holds the matte matte_u8 last made:
+        #: the mark is the caller's tag, or a weak reference to the array it was given
+        self._kept: Optional[tuple] = None
         #: {step: [calls, seconds]} since the last stats()
         self.clock: dict = {}
         self.frames = 0
@@ -384,7 +400,10 @@ class MaxineVideo:
                 fx = None
         if fx is None:
             for old in [k for k in self._fx if k[0] == name and k[1:3] != (w, h)]:
-                self._fx.pop(old).close()
+                gone = self._fx.pop(old)
+                if self._kept is not None and self._kept[0] is gone:
+                    self._kept = None
+                gone.close()
             out = params.pop("out", None)
             t0 = time.perf_counter()
             if strength is not None:
@@ -396,14 +415,47 @@ class MaxineVideo:
 
     def matte(self, frame: np.ndarray, mode: int = 0) -> np.ndarray:
         """Person matte in [0, 1] at the frame's size (GreenScreen; mode 0 quality, 1 performance)."""
-        h, w = frame.shape[:2]
-        self.frames += 1
-        return self._effect("GreenScreen", w, h, mode=mode).run(frame).astype(np.float32) / 255.0
+        return self.matte_u8(frame, mode).astype(np.float32) / 255.0
 
-    def blur(self, frame: np.ndarray, matte: np.ndarray, strength: float) -> np.ndarray:
+    def matte_u8(self, frame: np.ndarray, mode: int = 0, tag: Optional[int] = None) -> np.ndarray:
+        """The matte as GreenScreen makes it (uint8, 0 to 255), which also stays in GPU memory
+        until GreenScreen runs again: blur, composite, remove and a chain's matte step given this
+        very array, or the `tag` it was made with (the worker's callers, whose array is in another
+        process), take it from there. That is one upload of a frame's matte less, and nothing
+        converted to float and back (20 ms of a 1080p frame for the two)."""
         h, w = frame.shape[:2]
         self.frames += 1
-        return self._effect("BackgroundBlur", w, h, strength=round(float(strength), 2)).run(frame, _matte_u8(matte))
+        self._kept = None
+        fx = self._effect("GreenScreen", w, h, mode=mode)
+        out = fx.run(frame)
+        self._kept = (fx, int(tag) if tag is not None else weakref.ref(out))
+        return out
+
+    def _held(self, matte, kept, w: int, h: int):
+        """A function that copies the kept matte into a GPU image, if `matte` is the array
+        matte_u8 returned last or `kept` the tag it was made with, at this frame size; None for a
+        matte that is not held (it is uploaded), MatteGone for a tag that is not."""
+        k = self._kept
+        held = None
+        if k is not None and (k[0].width, k[0].height) == (w, h):
+            fx, mark = k
+            if kept is not None:
+                held = fx if mark == int(kept) and not isinstance(mark, weakref.ref) else None
+            elif matte is not None and isinstance(mark, weakref.ref) and mark() is matte:
+                held = fx
+        if held is None:
+            if kept is not None or matte is None:
+                raise MatteGone("the matte this call names is not on the GPU any more")
+            return None
+        return lambda dst, fx=held: self._gpu_copy(fx, fx.dst, dst)
+
+    def blur(self, frame: np.ndarray, matte: Optional[np.ndarray] = None, strength: float = 0.5,
+             kept: Optional[int] = None) -> np.ndarray:
+        h, w = frame.shape[:2]
+        self.frames += 1
+        held = self._held(matte, kept, w, h)
+        return self._effect("BackgroundBlur", w, h, strength=round(float(strength), 2)).run(
+            frame, None if held else _matte_u8(matte), gpu_matte=held)
 
     #: the upscaling factors NVIDIA's SuperRes model supports
     SUPERRES_SCALES = (4 / 3, 1.5, 2.0, 3.0, 4.0)
@@ -432,17 +484,23 @@ class MaxineVideo:
             comp = self._comp = NvCompositor(self.api, w, h, self.stream, self.clock)
         return comp
 
-    def composite(self, frame: np.ndarray, matte: np.ndarray, background: np.ndarray) -> np.ndarray:
+    def composite(self, frame: np.ndarray, matte: Optional[np.ndarray], background: np.ndarray,
+                  kept: Optional[int] = None) -> np.ndarray:
         """Background replacement: the frame over a picture of the same size, through the matte."""
         h, w = frame.shape[:2]
         self.frames += 1
-        return self._compositor(w, h).run(frame, _matte_u8(matte), background=background)
+        held = self._held(matte, kept, w, h)
+        return self._compositor(w, h).run(frame, None if held else _matte_u8(matte), background=background,
+                                          gpu_matte=held)
 
-    def remove(self, frame: np.ndarray, matte: np.ndarray, color_bgr: tuple) -> np.ndarray:
+    def remove(self, frame: np.ndarray, matte: Optional[np.ndarray], color_bgr: tuple,
+               kept: Optional[int] = None) -> np.ndarray:
         """Background removal: the frame over a constant colour, through the matte."""
         h, w = frame.shape[:2]
         self.frames += 1
-        return self._compositor(w, h).run(frame, _matte_u8(matte), color_bgr=color_bgr)
+        held = self._held(matte, kept, w, h)
+        return self._compositor(w, h).run(frame, None if held else _matte_u8(matte), color_bgr=color_bgr,
+                                          gpu_matte=held)
 
     # -- several effects in one pass, the frame staying on the GPU -------------------------------
     def _carrier(self, w: int, h: int) -> "_Carrier":
@@ -463,7 +521,8 @@ class MaxineVideo:
         owner._spent("gpu_copy", t0)
 
     def chain(self, frame: np.ndarray, steps: list, background: Optional[np.ndarray] = None,
-              want_matte: bool = False, keep_background: bool = False, matte_u8: bool = False) -> tuple:
+              want_matte: bool = False, keep_background: bool = False, matte_u8: bool = False,
+              matte: Optional[np.ndarray] = None) -> tuple:
         """Run NVIDIA effects one after another on one frame with a single upload and a single
         download: every intermediate image stays in GPU memory. steps, in pipeline order:
 
@@ -471,6 +530,8 @@ class MaxineVideo:
             ("composite", {}), ("remove", {"color"}), ("superres", {"scale", "mode"})
 
         blur, composite and remove use the matte of an earlier "matte" step; superres must be last.
+        A matte step with "kept" (a tag, or True with `matte` the array) takes the matte matte_u8
+        made for this frame instead of running GreenScreen again; MatteGone if it is not held.
         `keep_background`: composite over the picture the last chain uploaded (a still picture is
         sent and uploaded once, not with every frame). Returns (frame, matte in [0, 1] or None);
         with `matte_u8` the matte is as GreenScreen made it, uint8 0 to 255, with no conversion (a
@@ -484,6 +545,11 @@ class MaxineVideo:
         for i, (op, p) in enumerate(steps):
             if op == "denoise":
                 plan.append(self._effect("Denoising", w, h, strength=1.0 if p.get("strength", 1.0) >= 0.5 else 0.0))
+            elif op == "matte" and p.get("kept") is not None:
+                kept = p["kept"]
+                plan.append(self._held(matte if kept is True else None, None if kept is True else kept, w, h))
+                if plan[-1] is None:
+                    raise MatteGone("the matte this chain names is not on the GPU any more")
             elif op == "matte":
                 plan.append(self._effect("GreenScreen", w, h, mode=int(p.get("mode", 0))))
             elif op == "blur":
@@ -507,10 +573,12 @@ class MaxineVideo:
             first = next(i for i, (op, _) in enumerate(steps) if op in ("blur", "composite", "remove"))
             if not any(op == "matte" for op, _ in steps[:first]):
                 raise NvVFXError(f"{steps[first][0]} needs a matte step before it")
+        if any(op == "matte" and p.get("kept") is None for op, p in steps):
+            self._kept = None                       # GreenScreen runs: its image gets this chain's matte
         car = self._carrier(w, h)
         car._up(frame, NVCV_BGR, car.cur)
-        matte: Optional[NvCVImage] = None
-        matte_owner: Optional[_GpuFrames] = None
+        to_gpu = None                               # copies this frame's matte into a GPU image
+        gs: Optional[NvVfxEffect] = None            # GreenScreen, when this chain ran it
         result = None
         api = self.api
         for (op, p), fx in zip(steps, plan):
@@ -518,19 +586,22 @@ class MaxineVideo:
                 self._gpu_copy(car, car.cur, fx.src, 1.0 / 255.0)
                 fx.run_gpu()
                 self._gpu_copy(fx, fx.dst, car.cur, 255.0)
+            elif op == "matte" and p.get("kept") is not None:
+                to_gpu = fx
             elif op == "matte":
                 self._gpu_copy(car, car.cur, fx.src)
                 fx.run_gpu()
-                matte, matte_owner = fx.dst, fx
+                gs = fx
+                to_gpu = lambda dst, fx=fx: self._gpu_copy(fx, fx.dst, dst)   # noqa: E731
             elif op == "blur":
                 self._gpu_copy(car, car.cur, fx.src)
-                self._gpu_copy(matte_owner, matte, fx.mask)
+                to_gpu(fx.mask)
                 fx.run_gpu()
                 self._gpu_copy(fx, fx.dst, car.cur)
             elif op in ("composite", "remove"):
                 comp = fx
                 self._gpu_copy(car, car.cur, comp.fg)
-                self._gpu_copy(matte_owner, matte, comp.mat)
+                to_gpu(comp.mat)
                 t0 = time.perf_counter()
                 if op == "composite":
                     if background is not None:
@@ -556,13 +627,14 @@ class MaxineVideo:
         if result is None:
             result = car._down(car.cur, 3)
         m = None
-        if want_matte and matte is not None:
-            m = matte_owner._down(matte, 1)
+        if want_matte and gs is not None:           # a kept matte is the caller's already
+            m = gs._down(gs.dst, 1)
             if not matte_u8:
                 m = m.astype(np.float32) / 255.0
         return result, m
 
     def close(self) -> None:
+        self._kept = None
         for fx in self._fx.values():
             fx.close()
         self._fx = {}

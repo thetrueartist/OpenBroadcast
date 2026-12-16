@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import logging
 import os
 import sys
 import threading
@@ -26,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ...core import engines
 from . import protocol
 
 FAKE_ENV = "OPENBROADCAST_WORKER_FAKE"
@@ -35,7 +37,7 @@ STACK_BYTES = 128 << 20          # Python on Windows accepts less than 256 MiB
 #: what each kind of object may be asked to do
 METHODS = {
     "afx": {"configure", "process", "reset"},
-    "vfx": {"matte", "blur", "denoise", "composite", "remove", "superres", "chain", "stats"},
+    "vfx": {"matte", "matte_u8", "blur", "denoise", "composite", "remove", "superres", "chain", "stats"},
     "ar": {"face_boxes", "eye_contact", "stats"},
 }
 
@@ -143,19 +145,42 @@ class _FakeVideo:
 
     def matte(self, frame, mode=0):
         self._load("matte", frame.shape[:2], int(mode))
+        self._kept_matte = None
         return np.full(frame.shape[:2], 0.5, np.float32)
 
-    def blur(self, frame, matte, strength):
+    #: (tag, frame size) of the matte matte_u8 made last, as MaxineVideo keeps it on the GPU
+    _kept_matte = None
+    #: how many mattes were made, and how many calls took the kept one (tests read them: stats)
+    _mattes = _took_kept = 0
+
+    def matte_u8(self, frame, mode=0, tag=None):
+        self.matte(frame, mode)
+        self._mattes += 1
+        self._kept_matte = (None if tag is None else int(tag), tuple(frame.shape[:2]))
+        return np.full(frame.shape[:2], 128, np.uint8)
+
+    def _held(self, frame, matte, kept) -> None:
+        """As MaxineVideo._held: a call that names a kept matte is refused when it is not held."""
+        if kept is None and matte is not None:
+            return
+        if kept is None or self._kept_matte != (int(kept), tuple(frame.shape[:2])):
+            raise engines.MatteGone("the matte this call names is not on the GPU any more")
+        self._took_kept += 1
+
+    def blur(self, frame, matte=None, strength=0.5, kept=None):
+        self._held(frame, matte, kept)
         return (255 - frame).astype(np.uint8)
 
     def denoise(self, frame, strength):
         self._load("denoise", frame.shape[:2], float(strength) >= 0.5)
         return frame // 2
 
-    def composite(self, frame, matte, background):
+    def composite(self, frame, matte, background, kept=None):
+        self._held(frame, matte, kept)
         return background.copy()
 
-    def remove(self, frame, matte, color_bgr):
+    def remove(self, frame, matte, color_bgr, kept=None):
+        self._held(frame, matte, kept)
         out = np.empty_like(frame)
         out[:] = np.asarray(color_bgr, np.uint8)
         return out
@@ -167,7 +192,7 @@ class _FakeVideo:
 
     def stats(self):
         frames, self._frames = self._frames, 0
-        return {"frames": frames, "upload": 0.0}
+        return {"frames": frames, "upload": 0.0, "mattes": self._mattes, "kept_mattes": self._took_kept}
 
     def chain(self, frame, steps, background=None, want_matte=False, keep_background=False, matte_u8=False):
         if background is None and keep_background:
@@ -175,11 +200,16 @@ class _FakeVideo:
         else:                                    # its own copy: the caller's is in the shared block
             self._kept = background = None if background is None else np.array(background)
         out, m = frame, None
+        kept = False
         for op, p in steps:
             if op == "denoise":
                 out = self.denoise(out, p.get("strength", 1.0))
+            elif op == "matte" and p.get("kept") is not None:
+                self._held(out, None, p["kept"])
+                m, kept = np.full(out.shape[:2], 0.5, np.float32), True
             elif op == "matte":
                 m = self.matte(out, p.get("mode", 0))
+                self._mattes += 1
             elif op == "blur":
                 out = self.blur(out, m, p.get("strength", 0.5))
             elif op == "composite":
@@ -190,7 +220,7 @@ class _FakeVideo:
                 out = self.superres(out, p["scale"])
         if m is not None and matte_u8:
             m = np.clip(m * 255.0 + 0.5, 0, 255).astype(np.uint8)
-        return out, (m if want_matte else None)
+        return out, (m if want_matte and not kept else None)
 
     def face_boxes(self, frame):
         self._load("face_boxes", frame.shape[:2])
@@ -229,6 +259,21 @@ def _make(kind: str, params: dict):
 def say(msg: str) -> None:
     """A line in the worker's log (nvidia-worker.log): what it was asked and how long it took."""
     print(f"{time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+
+
+class _SayHandler(logging.Handler):
+    """What NVIDIA's bindings log in this process (a model loaded, and how long it took), in the
+    worker's own log with the time: the application's log has only how long its call waited."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            say(record.getMessage())
+        except Exception:  # noqa: BLE001  (a log line is never a reason for a call to fail)
+            pass
+
+
+#: a call that takes this long is written down (seconds): the first frames through a model, a load
+SLOW_CALL = 2.0
 
 
 def _describe(kind: str, params: dict) -> str:
@@ -331,6 +376,7 @@ def serve(conn) -> None:
                 args = msg.get("args") or {}
                 if not isinstance(args, dict):
                     raise ValueError("args must be an object")
+                began = time.perf_counter()
                 if method == "configure":
                     getattr(obj, method)(args)
                     res = None
@@ -340,8 +386,15 @@ def serve(conn) -> None:
                                     want_matte=bool(args.get("want_matte")),
                                     keep_background=bool(args.get("keep_background")),
                                     matte_u8=bool(args.get("matte_u8")))
+                elif method in ("blur", "composite", "remove") and "kept" in args:
+                    # the matte is the one the worker kept (matte_u8): it is not among the arrays
+                    res = getattr(obj, method)(arrays[0], None, *arrays[1:], **args)
                 else:
                     res = getattr(obj, method)(*arrays, **args)
+                took = time.perf_counter() - began
+                if took >= SLOW_CALL:                # in this process: not the wait for it outside
+                    sizes = ", ".join("x".join(str(d) for d in a.shape[1::-1]) for a in arrays[:1] if a.ndim >= 2)
+                    say(f"{method} on {kind} took {took:.1f} s" + (f" ({sizes})" if sizes else ""))
                 if isinstance(res, tuple):           # several images (chain: frame, matte or None)
                     outs = [r for r in res if isinstance(r, np.ndarray)]
                     protocol.send(conn, {"ok": True, "arrays": protocol.pack(buf, outs)})
@@ -371,8 +424,8 @@ def serve(conn) -> None:
             arrays = res = outs = None
             tb = traceback.extract_tb(e.__traceback__)
             where = f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""
-            if op == "call":                          # once per object and error, not per frame
-                key = (msg.get("id"), f"{type(e).__name__}: {e}")
+            if op == "call" and not isinstance(e, engines.MatteGone):   # (the caller sends its own)
+                key = (msg.get("id"), f"{type(e).__name__}: {e}")          # once per object and error
                 if key not in failed:
                     failed.add(key)
                     say(f"{msg.get('method')} on object {msg.get('id')} failed: {key[1]}{where}")
@@ -436,6 +489,10 @@ def main(argv=None) -> int:
     # combined noise and echo model overflowed the 1.9 MiB stack these threads had. The address
     # space is only reserved; pages are committed as they are used.
     large_stacks()
+    root = logging.getLogger("openbroadcast")
+    root.addHandler(_SayHandler())
+    root.setLevel(logging.INFO)
+    root.propagate = False
     print(f"worker {os.getpid()} listening", file=sys.stderr, flush=True)
     while True:
         try:

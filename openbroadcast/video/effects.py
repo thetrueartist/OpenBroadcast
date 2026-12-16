@@ -653,6 +653,7 @@ class VirtualKeyLight(VideoEffect):
         self.env_path = ""
         self._env = None
         self._face_s = None
+        self._grids: Optional[tuple] = None
 
     def configure(self, params: dict) -> None:
         self.warmth = float(params.get("warmth", 0.5))
@@ -669,38 +670,53 @@ class VirtualKeyLight(VideoEffect):
         k = 7200 - self.warmth * 4300  # 7200 K (cool) .. 2900 K (warm)
         return kelvin_to_rgb(k)
 
+    def _grid(self, w: int, h: int) -> tuple:
+        """Pixel coordinates of the working picture (made once for a size)."""
+        g = self._grids
+        if g is None or g[0] != (w, h):
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            g = self._grids = ((w, h), xx, yy)
+        return g[1], g[2]
+
     def _normals(self, mask: np.ndarray, face: Optional[Face]) -> np.ndarray:
         h, w = mask.shape
         m = cv2.GaussianBlur(mask, (0, 0), w / 40)
-        gx = cv2.Sobel(m, cv2.CV_32F, 1, 0, ksize=3)
-        gy = cv2.Sobel(m, cv2.CV_32F, 0, 1, ksize=3)
-        k = w / 12.0
-        n = np.dstack([-gx * k, -gy * k, np.ones_like(m)])
+        k = np.float32(w / 12.0)
+        nx = cv2.Sobel(m, cv2.CV_32F, 1, 0, ksize=3) * -k
+        ny = cv2.Sobel(m, cv2.CV_32F, 0, 1, ksize=3) * -k
+        nz = np.ones_like(m)
         if face is not None:
             fx, fy, fw, fh = face.box
             cx, cy = fx + fw / 2, fy + fh * 0.45
             a, b = fw * 0.62, fh * 0.7
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            xx, yy = self._grid(w, h)
             u = (xx - cx) / a
             v = (yy - cy) / b
             rr = u * u + v * v
-            nz = np.sqrt(np.clip(1 - rr, 0, 1))
-            fn = np.dstack([u, v, nz * 1.2])
-            wgt = smoothstep(1.15, 0.8, np.sqrt(rr))[..., None]
-            n = n * (1 - wgt) + fn * wgt
-        n /= np.linalg.norm(n, axis=2, keepdims=True) + 1e-6
-        return n
+            wgt = smoothstep(1.15, 0.8, np.sqrt(rr))
+            nx += (u - nx) * wgt
+            ny += (v - ny) * wgt
+            nz += (np.sqrt(np.clip(1 - rr, 0, 1)) * np.float32(1.2) - nz) * wgt
+        inv = 1.0 / (np.sqrt(nx * nx + ny * ny + nz * nz) + np.float32(1e-6))
+        return np.dstack([nx * inv, ny * inv, nz * inv])
 
     def process(self, frame, ctx):
         h, w = frame.shape[:2]
-        mask = ctx.mask()
-        face = ctx.primary_face()
-        if mask is None and face is None:
-            return frame
         sw = self.WORK_W
         sh = int(round(h * sw / w))
         s = sw / w
-        m_small = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA) if mask is not None else None
+        # the matte is only needed small: NVIDIA's is taken as its runtime made it (bytes), so
+        # that no float matte of the whole frame is made for this effect
+        m8 = ctx.matte8()
+        mask = ctx.mask() if m8 is None else None
+        face = ctx.primary_face()
+        if m8 is None and mask is None and face is None:
+            return frame
+        m_small = None
+        if m8 is not None:
+            m_small = cv2.resize(m8, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32) * np.float32(1 / 255)
+        elif mask is not None:
+            m_small = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA)
         sface = None
         if face is not None:
             sface = Face(face.box * s, face.landmarks5 * s, face.score)
@@ -737,14 +753,16 @@ class VirtualKeyLight(VideoEffect):
         gain = 1.0 + (gain - 1.0) * m_small[..., None]
         # highlight shoulder: limit gain where the (relit) image would clip
         relit = lin * gain
-        peak = relit.max(axis=2, keepdims=True)
+        peak = np.maximum(np.maximum(relit[..., 0], relit[..., 1]), relit[..., 2])[..., None]
         knee = 0.8
         target = np.where(peak > knee, knee + (1 - knee) * (1 - np.exp(-(peak - knee) / (1 - knee))), peak)
         gain = gain * (target / np.maximum(peak, 1e-6))
         # apply in display space: srgb_out ~= srgb_in * gain^(1/2.2)
         g = np.power(np.maximum(gain, 1e-4), 1 / 2.2).astype(np.float32)
         g = cv2.resize(g, (w, h), interpolation=cv2.INTER_LINEAR)
-        return cv2.convertScaleAbs(cv2.multiply(frame.astype(np.float32), g))
+        # (one pass over the frame, rounded and saturated as the float product was: a float copy
+        # of a 1080p frame and two more passes took 9 ms of this effect's 21)
+        return cv2.multiply(frame, g, dtype=cv2.CV_8U)
 
 
 # ------------------------------------------------------- virtual background
@@ -853,17 +871,24 @@ class Background(VideoEffect):
         return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
 
     def process(self, frame, ctx):
-        m = ctx.mask(self.mode)
+        # NVIDIA's matte as its runtime made it, when it is NVIDIA's: its blur and compositing take
+        # that back as it is (the float matte is made only if OpenBroadcast composites)
+        m = ctx.matte8(self.mode)
+        if m is None:
+            m = ctx.mask(self.mode)
         if m is None:
             return frame
         h, w = frame.shape[:2]
         self.last_alpha = m
-        a = np.ascontiguousarray(m, dtype=np.float32)
-        inv = 1.0 - a
         fg = frame
         maxine = self.nvidia(getattr(ctx.hub, "maxine", None))
         if ctx.mask_loading:                  # the matte's model is loading: NVIDIA's blur and
             self._nv_loading = ctx.mask_loading     # compositing wait for it with this frame
+            maxine = None
+        elif not ctx.mask_from_nvidia:
+            # the matte is OpenBroadcast's (GreenScreen failed, and is asked again after a while):
+            # NVIDIA's blur over it would be reported as NVIDIA's "GreenScreen matte, BackgroundBlur"
+            # for a frame an open model cut out. The whole frame is OpenBroadcast's, and says why.
             maxine = None
         err = None
         if self.effect_id == "background_blur" and maxine is not None:
@@ -896,6 +921,9 @@ class Background(VideoEffect):
         matte = "NVIDIA GreenScreen matte, " if ctx.mask_from_nvidia else f"{seg} matte, "
         self.used(engines.OPEN, matte + "OpenBroadcast compositing",
                   self._nv_loading or getattr(ctx.hub, "matte_failed", None) or self.why_not_nvidia(ctx.hub, err))
+        m = ctx.mask(self.mode)
+        a = np.ascontiguousarray(m, dtype=np.float32)
+        inv = 1.0 - a
         if self.effect_id == "background_blur":
             bg = np.clip(self._blur(frame, m), 0, 255).astype(np.uint8)
         elif self.effect_id == "background_replace":

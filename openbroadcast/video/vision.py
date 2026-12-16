@@ -239,6 +239,9 @@ class VisionContext:
         self.frame = frame
         self._mask = None
         self._mask_done = False
+        #: NVIDIA's matte as its runtime made it (uint8, 0 to 255): `_mask` is then made from it
+        #: only when an effect asks for the float one
+        self._mask8 = None
         self._faces = None
         self._mesh_done = False
         #: set by background removal, for the preview: float 0 to 1, or uint8 0 to 255
@@ -249,18 +252,22 @@ class VisionContext:
         self.mask_loading: Optional[str] = None
         #: NVIDIA only mode: why this frame has no matte, for every effect that asks for one
         self._mask_refused: Optional[Exception] = None
+        #: the matte's mode ("quality", "performance") for an effect that has none of its own: the
+        #: background effect's, when one is on. A frame has one matte, and the key light, which
+        #: asks first, would otherwise have it made in a mode the user did not choose
+        self.mode: Optional[str] = None
 
     def rebind(self, frame: np.ndarray) -> None:
         """The frame changed (e.g. after an effect); masks must be recomputed
         but face geometry stays valid unless remapped."""
         self.frame = frame
-        self._mask = None
+        self._mask = self._mask8 = None
         self._mask_done = False
         self._mask_refused = None
 
     def remap_faces(self, M: np.ndarray) -> None:
         """Apply a 2x3 affine (e.g. auto-frame crop) to cached face geometry."""
-        self._mask = None
+        self._mask = self._mask8 = None
         self._mask_done = False
         if self._faces is None:
             return
@@ -276,25 +283,49 @@ class VisionContext:
         self._mesh_done = all(f.mesh is not None for f in self._faces[:1])
 
     def mask(self, mode: Optional[str] = None) -> Optional[np.ndarray]:
+        """The person matte of this frame, float 0 to 1, made once for every effect that asks."""
+        self._made(mode)
+        if self._mask is None and self._mask8 is not None:
+            self._mask = self._mask8.astype(np.float32) / 255.0
+        return self._mask
+
+    def matte8(self, mode: Optional[str] = None) -> Optional[np.ndarray]:
+        """NVIDIA's matte of this frame as its runtime made it (uint8, 0 to 255), or None when the
+        matte is OpenBroadcast's. An effect that can use it does: the float matte of a 1080p frame
+        is 8 MB to make, and NVIDIA's blur and compositing take this very array back without a
+        copy (its runtime still holds it on the GPU)."""
+        self._made(mode)
+        return self._mask8
+
+    def has_matte8(self) -> bool:
+        """Whether NVIDIA's matte of this frame has been made already (nothing is made to answer)."""
+        return self._mask_done and self._mask8 is not None
+
+    def _made(self, mode: Optional[str]) -> None:
         if self._mask_refused is not None:
             raise self._mask_refused
         try:
-            return self._make_mask(mode)
+            self._make_mask(mode)
         except engines.StrictRefusal as e:
             self._mask_refused = e
             raise
 
-    def _make_mask(self, mode: Optional[str]) -> Optional[np.ndarray]:
+    def _make_mask(self, mode: Optional[str]) -> None:
         if not self._mask_done:
             self._mask_done = True
+            mode = mode or self.mode
             hub = self.hub
             maxine = hub.maxine if time.monotonic() >= hub.matte_retry_at else None
             if maxine is not None:
                 try:   # NVIDIA's matte is full resolution and already refined
-                    self._mask = maxine.matte(self.frame, 1 if mode == "performance" else 0)
+                    m = 1 if mode == "performance" else 0
+                    if hasattr(maxine, "matte_u8"):
+                        self._mask8 = maxine.matte_u8(self.frame, m)
+                    else:
+                        self._mask = maxine.matte(self.frame, m)
                     self.mask_from_nvidia = True
                     hub.matte_failed = None
-                    return self._mask
+                    return
                 except engines.NotReady as e:        # its model is loading: not a failure
                     self.mask_loading = str(e)
                     if engines.strict(hub):
@@ -315,7 +346,6 @@ class VisionContext:
                 raise engines.StrictRefusal(hub.matte_failed or "NVIDIA GreenScreen failed")
             low = hub.segment(self.frame, mode)
             self._mask = refine_mask(self.frame, low) if low is not None else None
-        return self._mask
 
     def faces(self) -> list[Face]:
         if self._faces is None:

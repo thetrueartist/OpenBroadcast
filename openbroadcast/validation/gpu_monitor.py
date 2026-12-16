@@ -86,7 +86,7 @@ class GpuSampler:
 
 def _num(v: str) -> float | None:
     try:
-        return float(v)
+        return float(v.strip().replace(",", "."))          # typeperf writes numbers as the user's region does
     except (TypeError, ValueError):
         return None
 

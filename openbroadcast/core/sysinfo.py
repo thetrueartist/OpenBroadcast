@@ -84,6 +84,54 @@ def _proc() -> dict:
     return out
 
 
+GPU_COUNTERS = (r"\GPU Adapter Memory(*)\Dedicated Usage", r"\GPU Adapter Memory(*)\Shared Usage")
+
+
+def gpu_memory(timeout: float = 10.0) -> dict:
+    """{"gpu_dedicated_mb", "gpu_shared_mb"}: what is in use of the GPU's own memory and of the
+    computer's memory it borrows when its own runs out, for the adapter using the most (every
+    program's use, not only this one's). One sample of Windows' counters through typeperf, which
+    takes a second or two: for a thread with nothing else to do. {} elsewhere, and where the
+    counters cannot be read (their names are English: a Windows in another language has others)."""
+    if os.name != "nt":
+        return {}
+    try:
+        import subprocess
+        from pathlib import Path
+        exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "typeperf.exe"
+        r = subprocess.run([str(exe) if exe.is_file() else "typeperf", *GPU_COUNTERS, "-sc", "1"],
+                           capture_output=True, timeout=timeout, creationflags=0x08000000)   # no console window
+        return parse_gpu_memory(r.stdout.decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001  (a diagnostic: never a reason for anything to fail)
+        return {}
+
+
+def parse_gpu_memory(text: str) -> dict:
+    """typeperf's CSV for GPU_COUNTERS (a row of counter names, a row of values) as gpu_memory gives it."""
+    import csv
+    import re
+    rows = [r for r in csv.reader(text.splitlines()) if len(r) > 1]
+    head = next((r for r in rows if any("GPU Adapter Memory" in c for c in r)), None)
+    if head is None:
+        return {}
+    values = next((r for r in rows[rows.index(head) + 1:] if len(r) == len(head)), None)
+    if values is None:
+        return {}
+    used: dict = {}
+    for name, v in zip(head, values):
+        m = re.search(r"GPU Adapter Memory\((?P<adapter>[^)]*)\)\\(?P<what>Dedicated|Shared) Usage", name, re.I)
+        try:
+            if m:
+                # (typeperf writes numbers as the user's region does: "10969088000,000000")
+                used.setdefault(m["adapter"], {})[m["what"].lower()] = float(v.strip().replace(",", "."))
+        except ValueError:
+            pass
+    if not used:
+        return {}
+    busiest = max(used.values(), key=lambda u: u.get("dedicated", 0.0))
+    return {f"gpu_{k}_mb": int(v // MB) for k, v in busiest.items()}
+
+
 def line(m: dict) -> str:
     """As the log says it; "" when nothing could be read."""
     parts = []
@@ -93,4 +141,7 @@ def line(m: dict) -> str:
         parts.append(f"the computer {m['available_mb']} MB free" + (f" of {m['total_mb']}" if "total_mb" in m else ""))
     if "commit_percent" in m:
         parts.append(f"{m['commit_percent']}% of what it can commit in use")
+    if "gpu_dedicated_mb" in m:
+        parts.append(f"the GPU {m['gpu_dedicated_mb']} MB of its own memory in use"
+                     + (f" and {m['gpu_shared_mb']} MB of the computer's" if "gpu_shared_mb" in m else ""))
     return "memory: " + ", ".join(parts) if parts else ""

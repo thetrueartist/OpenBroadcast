@@ -45,6 +45,10 @@ class Loading(WorkerError, engines.NotReady):
     same connection. Not a failure: the same call works once the load is done."""
 
 
+class MatteGone(WorkerError, engines.MatteGone):
+    """The worker does not hold the matte a call named any more (VideoProxy.matte_u8)."""
+
+
 class _BehindALoad(Exception):
     """A call waited its short while and a model is being loaded in the worker."""
 
@@ -182,7 +186,8 @@ class Channel:
                 took = time.monotonic() - sent
                 self._late = took if took > timeout else 0.0
             if not reply.get("ok"):
-                raise WorkerError(str(reply.get("error", "the worker refused the request")))
+                error = str(reply.get("error", "the worker refused the request"))
+                raise (MatteGone if error.startswith("MatteGone:") else WorkerError)(error)
             return self._result(reply) if before is not None else reply
         finally:
             self.lock.release()
@@ -346,6 +351,9 @@ class WorkerClient:
     #: the processes of every worker this process has started (the hardware test tells its own
     #: workers from other programs on the GPU by them)
     started_pids: set = set()
+    #: the same, in the order they were started and with repeats: Windows gives a process id out
+    #: again, and "started since then" is a place in this list, not a difference of two sets
+    started_log: list = []
 
     def start(self, timeout: float = 120.0) -> dict:
         """Start the worker and wait until it answers; its hello (process, CUDA device) is returned."""
@@ -373,7 +381,9 @@ class WorkerClient:
         self.hello = control.request({"op": "hello"}, timeout)
         control.close()
         try:        # the launcher's process and the worker's own, which is the one the GPU's counters name
-            WorkerClient.started_pids.update(int(x) for x in (self.proc.pid, self.hello.get("pid")) if x)
+            pids = [int(x) for x in (self.proc.pid, self.hello.get("pid")) if x]
+            WorkerClient.started_pids.update(pids)
+            WorkerClient.started_log.extend(pids)
         except (TypeError, ValueError):
             pass
         return self.hello
@@ -697,6 +707,9 @@ class VideoProxy(_FrameProxy):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._background = None                         # weak reference to the picture the worker holds
+        #: the matte the worker keeps on the GPU: (weak reference to our copy, its tag, frame size)
+        self._matte: Optional[tuple] = None
+        self._tag = int.from_bytes(os.urandom(6), "little")
 
     # what each call needs loaded: (effect, frame size, the settings that select a model)
     @staticmethod
@@ -709,29 +722,62 @@ class VideoProxy(_FrameProxy):
 
     def matte(self, frame, mode: int = 0):
         h, w = frame.shape[:2]
+        self._matte = None
         return self._call("matte", [frame], {"mode": int(mode)}, h * w * 4, (self._needs_matte(frame, mode),))
 
+    def matte_u8(self, frame, mode: int = 0):
+        """The matte as GreenScreen made it (uint8, 0 to 255: a quarter of the float one to move,
+        and nothing to convert), which the worker also keeps on the GPU. blur, composite, remove
+        and chain given this very array send the frame and the matte's tag, not the matte."""
+        h, w = frame.shape[:2]
+        self._matte = None
+        tag = self._tag = (self._tag + 1) % (1 << 52)
+        m = self._call("matte_u8", [frame], {"mode": int(mode), "tag": tag}, h * w,
+                       (self._needs_matte(frame, mode),))
+        self._matte = (weakref.ref(m), tag, _size(frame))
+        return m
+
+    def _held(self, frame, matte) -> Optional[int]:
+        """The tag of the matte the worker keeps, if `matte` is our copy of it and for this size."""
+        k = self._matte
+        return k[1] if k is not None and matte is not None and k[0]() is matte and k[2] == _size(frame) else None
+
+    def _through_matte(self, method: str, frame, matte, rest: list, args: dict, needs: tuple):
+        """blur, composite, remove: with the matte the worker kept when it is that one, and with
+        the matte itself (as bytes when it is NVIDIA's) when it is not, or is not kept any more."""
+        # (a model that has to be loaded is loaded by a call of its own, later: with the matte)
+        tag = self._held(frame, matte) if self.loaded(needs) else None
+        if tag is not None:
+            try:
+                return self._call(method, [frame, *rest], {**args, "kept": tag}, frame.nbytes, needs)
+            except MatteGone:                       # the worker started again, or made another matte
+                self._matte = None
+        m = np.asarray(matte)
+        return self._call(method, [frame, m if m.dtype == np.uint8 else np.asarray(m, np.float32), *rest],
+                          args, frame.nbytes, needs)
+
     def blur(self, frame, matte, strength: float):
-        return self._call("blur", [frame, np.asarray(matte, np.float32)], {"strength": float(strength)},
-                          frame.nbytes, (("BackgroundBlur", _size(frame)),))
+        return self._through_matte("blur", frame, matte, [], {"strength": float(strength)},
+                                   (("BackgroundBlur", _size(frame)),))
 
     def denoise(self, frame, strength: float):
         return self._call("denoise", [frame], {"strength": float(strength)}, frame.nbytes,
                           (self._needs_denoise(frame, strength),))
 
     def composite(self, frame, matte, background):
-        return self._call("composite", [frame, np.asarray(matte, np.float32), background], {}, frame.nbytes,
-                          (("compositing", _size(frame)),))
+        return self._through_matte("composite", frame, matte, [background], {}, (("compositing", _size(frame)),))
 
     def remove(self, frame, matte, color_bgr):
-        return self._call("remove", [frame, np.asarray(matte, np.float32)],
-                          {"color_bgr": [int(c) for c in color_bgr]}, frame.nbytes, (("compositing", _size(frame)),))
+        return self._through_matte("remove", frame, matte, [], {"color_bgr": [int(c) for c in color_bgr]},
+                                   (("compositing", _size(frame)),))
 
     SUPERRES_SCALES = (4 / 3, 1.5, 2.0, 3.0, 4.0)
 
     def chain_needs(self, frame, steps: list) -> tuple:
         needs = []
         for op, p in steps:
+            if op == "matte" and p.get("kept") is not None:
+                continue                # the worker holds it: GreenScreen does not run, in any mode
             if op == "matte":
                 needs.append(self._needs_matte(frame, p.get("mode", 0)))
             elif op == "denoise":
@@ -744,13 +790,26 @@ class VideoProxy(_FrameProxy):
                 needs.append(("SuperRes", _size(frame), round(float(p["scale"]), 3), int(p.get("mode", 1))))
         return tuple(dict.fromkeys(needs))
 
-    def chain(self, frame, steps: list, background=None, want_matte: bool = False):
+    def chain(self, frame, steps: list, background=None, want_matte: bool = False, matte=None):
         """Several NVIDIA effects in one call, the frame staying in GPU memory in the worker
         (MaxineVideo.chain): one round trip and one upload and download per frame. A background
         picture is sent when it changes, not with every frame: the worker keeps it on the GPU.
         The matte comes back as GreenScreen made it, uint8 0 to 255: it is for the preview, and a
-        float copy of it cost more than the effect (20 ms of a 1080p frame, here without a GPU)."""
+        float copy of it cost more than the effect (20 ms of a 1080p frame, here without a GPU).
+
+        A matte step with "kept" takes the matte of this frame that matte_u8 made (`matte`, the
+        array it returned) instead of running GreenScreen again; MatteGone when the worker does
+        not hold it, and the caller then runs the chain with an ordinary matte step."""
         h, w = frame.shape[:2]
+        if any(op == "matte" and p.get("kept") is not None for op, p in steps):
+            tag = self._held(frame, matte)
+            # (a model that has to be loaded is loaded by a call of its own, later: that call
+            # cannot name this frame's matte)
+            if tag is None or not self.loaded(self.chain_needs(frame, steps)):
+                raise MatteGone("MatteGone: this frame's matte is not one the worker can be asked for")
+            steps = [(op, {**p, "kept": tag} if op == "matte" else p) for op, p in steps]
+        elif any(op == "matte" for op, _ in steps):
+            self._matte = None                      # GreenScreen runs: the kept matte is replaced
         scale = next((float(p["scale"]) for op, p in steps if op == "superres"), 1.0)
         out_bytes = int(round(h * scale)) * int(round(w * scale)) * 3 + h * w + 64
         needs = self.chain_needs(frame, steps)
@@ -763,6 +822,9 @@ class VideoProxy(_FrameProxy):
                                                "matte_u8": True},
                              out_bytes, needs, all_arrays=True)
         except Loading:
+            raise
+        except MatteGone:
+            self._matte = None
             raise
         except WorkerError:
             self._background = None                     # whatever happened, send the picture again

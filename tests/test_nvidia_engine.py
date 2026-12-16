@@ -898,3 +898,151 @@ def test_a_failing_chain_falls_back_to_one_effect_at_a_time():
     info = runner.engine_info()
     assert info["video_noise_removal"]["detail"] == "Denoising"          # ran on its own, still NVIDIA
     assert info["background_blur"]["engine"] == engines.NVIDIA
+
+
+def test_the_matte_stays_on_the_gpu_for_the_calls_that_follow(vfx_runtime):
+    """matte_u8 gives the matte as GreenScreen made it and keeps it in GPU memory. blur, composite,
+    remove and a chain's kept matte step given that very array, or its tag, take it from there
+    with no upload, and give what the uploaded matte gives. A matte that is not held any more is
+    refused by name (MatteGone): another frame's matte is never used in its place."""
+    from openbroadcast.core import engines
+    from openbroadcast.nvidia.vfx import MatteGone, MaxineVideo
+    mv = MaxineVideo(vfx_runtime)
+    f = _frame(36, 64, 9)
+    relit = (f // 2 + 60).astype(np.uint8)          # what an effect made of the frame after its matte
+    m8 = mv.matte_u8(f)
+    assert m8.dtype == np.uint8
+    np.testing.assert_array_equal(m8, np.where(f[..., 1] > 100, 255, 0))
+    np.testing.assert_array_equal(mv.matte(f), m8.astype(np.float32) / 255.0)
+    other = mv.matte_u8(relit)
+    assert not np.array_equal(other, m8)            # (the two frames have different mattes)
+
+    def uploads() -> int:
+        return mv.clock.get("upload", [0])[0]
+    m8 = mv.matte_u8(f)
+    want = np.where(m8[..., None] > 127, relit, 0)  # the stand-in's blur of the later frame through f's matte
+    n = uploads()
+    np.testing.assert_array_equal(mv.blur(relit, m8, 0.5), want)
+    assert uploads() - n == 1                       # the frame: the matte was on the GPU
+    bg = _frame(36, 64, 11)
+    n = uploads()
+    np.testing.assert_array_equal(mv.composite(relit, m8, bg), mv.composite(relit, m8.copy(), bg))
+    np.testing.assert_array_equal(mv.remove(relit, m8, (0, 255, 0)), mv.remove(relit, m8.copy(), (0, 255, 0)))
+    assert uploads() - n == (2 + 3) + (2 + 2)       # frame and picture, then with the matte; frame
+    #                                                 and colour, then frame and matte (colour kept)
+    n = uploads()
+    np.testing.assert_array_equal(mv.blur(relit, m8.copy(), 0.5), want)
+    assert uploads() - n == 2                       # an array that is not the kept one is uploaded
+    # a chain takes the kept matte in place of running GreenScreen on the frame it is given
+    runs = mv.clock["GreenScreen"][0]
+    out, m = mv.chain(relit, [("matte", {"mode": 0, "kept": True}), ("blur", {"strength": 0.5})],
+                      want_matte=True, matte=m8)
+    np.testing.assert_array_equal(out, want)
+    assert m is None and mv.clock["GreenScreen"][0] == runs
+    fresh, _ = mv.chain(relit, [("matte", {"mode": 0}), ("blur", {"strength": 0.5})])
+    assert not np.array_equal(fresh, want)          # (GreenScreen on the later frame gives another matte)
+    # ... and that chain's GreenScreen replaced the kept matte: it is refused, not used
+    with pytest.raises(MatteGone):
+        mv.chain(relit, [("matte", {"mode": 0, "kept": True}), ("blur", {"strength": 0.5})], matte=m8)
+    np.testing.assert_array_equal(mv.blur(relit, m8, 0.5), want)        # the array itself still works: uploaded
+    # by tag, as the worker's callers name it
+    mv.matte_u8(f, tag=7)
+    np.testing.assert_array_equal(mv.blur(relit, None, 0.5, kept=7), want)
+    np.testing.assert_array_equal(mv.chain(relit, [("matte", {"kept": 7}), ("blur", {"strength": 0.5})])[0], want)
+    with pytest.raises(MatteGone):
+        mv.blur(relit, None, 0.5, kept=8)
+    mv.matte_u8(relit, tag=8)
+    with pytest.raises(engines.MatteGone):
+        mv.blur(relit, None, 0.5, kept=7)
+    with pytest.raises(MatteGone):
+        mv.remove(relit, None, (0, 0, 0), kept=7)
+    mv.matte(relit)                                 # the float matte runs GreenScreen too
+    with pytest.raises(MatteGone):
+        mv.composite(relit, None, bg, kept=8)
+    # a matte kept at another frame size is not this frame's
+    small = _frame(20, 30, 5)
+    mv.matte_u8(f, tag=9)
+    with pytest.raises(MatteGone):
+        mv.blur(small, None, 0.5, kept=9)
+    mv.matte_u8(small, tag=10)                      # GreenScreen at the new size closes the old one
+    with pytest.raises(MatteGone):
+        mv.blur(f, None, 0.5, kept=9)
+    np.testing.assert_array_equal(mv.blur(small, None, 0.5, kept=10),
+                                  np.where((small[..., 1] > 100)[..., None], small, 0))
+    mv.close()
+
+
+def test_the_key_light_and_a_background_effect_make_one_matte_a_frame(vfx_runtime, monkeypatch):
+    """The key light has the frame's matte made, and changes the frame; the background effect
+    after it runs in NVIDIA's runtime with that matte, taken from where the runtime kept it:
+    GreenScreen runs once a frame, and the result is the blur of the relit frame through the
+    matte of the frame as it was."""
+    from openbroadcast.core import engines
+    from openbroadcast.nvidia.vfx import MaxineVideo
+    from openbroadcast.video.pipeline import EffectRunner
+    mv = MaxineVideo(vfx_runtime)
+
+    def runner_for(effects: dict) -> EffectRunner:
+        r = EffectRunner(realtime=True)
+        monkeypatch.setattr(r.hub, "faces", lambda frame: [])
+        r.hub.nvidia_requested = True
+        r.hub.maxine = mv
+        r.update(effects)
+        return r
+    f = _frame(72, 128, 3)
+    relit, _ = runner_for({"virtual_key_light": {"strength": 1.0}}).process(f.copy())
+    assert not np.array_equal(relit, f)
+    m8 = mv.matte_u8(f)
+    for effect, want in (("background_blur", np.where(m8[..., None] > 127, relit, 0)),
+                         ("background_remove", mv.remove(relit, m8.copy(), (0, 0, 0)))):
+        runner = runner_for({"virtual_key_light": {"strength": 1.0}, effect: {"strength": 0.5}})
+        runs = mv.clock["GreenScreen"][0]
+        out, alpha = runner.process(f.copy())
+        assert mv.clock["GreenScreen"][0] - runs == 1, effect
+        np.testing.assert_array_equal(out, want)
+        info = runner.engine_info()
+        assert info[effect]["engine"] == engines.NVIDIA and "one GPU pass" in info[effect]["detail"], info
+        assert info["virtual_key_light"]["engine"] == engines.OPEN
+        if effect == "background_remove":           # the preview's matte is the one that was kept
+            np.testing.assert_array_equal(alpha, m8)
+    mv.close()
+
+
+def test_nvidias_matte_is_bytes_until_an_effect_asks_for_floats():
+    """The frame context keeps NVIDIA's matte as its runtime made it; the float one (8 MB of a
+    1080p frame) is made once, and only when an effect asks for it."""
+    from openbroadcast.video.vision import VisionHub
+    m8 = np.random.default_rng(2).integers(0, 256, (36, 64), dtype=np.uint8)
+
+    class Maxine:
+        calls = 0
+
+        def matte_u8(self, frame, mode=0):
+            self.calls += 1
+            return m8
+
+        def close(self):
+            pass
+    hub = VisionHub()
+    hub.nvidia_requested, hub.maxine = True, Maxine()
+    f = _frame()
+    ctx = hub.context(f)
+    assert not ctx.has_matte8() and hub.maxine.calls == 0
+    assert ctx.matte8() is m8 and ctx.has_matte8() and ctx.mask_from_nvidia
+    assert ctx._mask is None                         # nothing converted yet
+    got = ctx.mask()
+    assert got.dtype == np.float32 and ctx.mask() is got
+    np.testing.assert_array_equal(got, m8.astype(np.float32) / 255.0)
+    assert hub.maxine.calls == 1
+    ctx.rebind(f)                                    # another picture: its own matte
+    assert not ctx.has_matte8() and ctx.matte8() is m8 and hub.maxine.calls == 2
+
+    class Older:                                     # an engine with the float matte alone
+        def matte(self, frame, mode=0):
+            return np.ones(frame.shape[:2], np.float32)
+
+        def close(self):
+            pass
+    hub.maxine = Older()
+    ctx = hub.context(f)
+    assert ctx.matte8() is None and not ctx.has_matte8() and ctx.mask().dtype == np.float32

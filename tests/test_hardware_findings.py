@@ -129,7 +129,11 @@ def test_a_failing_nvidia_call_is_made_once_not_on_every_frame(effect_id, runtim
     broken = _Failing()
     (hub.set_maxine_ar if runtime == "ar" else hub.set_maxine)(broken)
     if runtime == "vfx":                                                 # the matte is not under test
-        monkeypatch.setattr(vision.VisionContext, "mask", lambda self, mode=None: np.ones(self.frame.shape[:2], np.float32))
+        def nvidias(self, mode=None):                                    # (NVIDIA's blur is only given NVIDIA's matte)
+            self.mask_from_nvidia = True
+            return np.ones(self.frame.shape[:2], np.float32)
+        monkeypatch.setattr(vision.VisionContext, "mask", nvidias)
+        monkeypatch.setattr(vision.VisionContext, "matte8", lambda self, mode=None: None)
     for _ in range(10):
         f = _frame()
         eff.process(f, hub.context(f))
@@ -402,3 +406,41 @@ def test_a_run_from_another_version_is_not_continued(tmp_path, monkeypatch):
     assert (tmp_path / "latest-1.1.6" / "state.json").is_file()         # kept aside, not lost
     r._save()
     assert runner.Run(root, {}, said.append).state["app"] == r.state["app"]   # the same version resumes
+
+
+def test_nvidias_blur_is_not_reported_over_a_matte_of_openbroadcasts(monkeypatch):
+    """GreenScreen fails, and for a while the matte is OpenBroadcast's. NVIDIA's blur over that matte
+    was reported as NVIDIA's "GreenScreen matte, BackgroundBlur": a frame an open model cut out,
+    under NVIDIA's name. The whole frame is OpenBroadcast's now, and its card says why."""
+    from openbroadcast.core import engines
+    from openbroadcast.video import effects as fx
+    from openbroadcast.video import vision
+    from openbroadcast.video.vision import VisionHub
+
+    class Maxine:
+        blurs = 0
+
+        def matte(self, f, mode=0):
+            raise RuntimeError("NVCV_ERR_CUDA")
+
+        def blur(self, f, m, s):
+            self.blurs += 1
+            return f
+
+        composite = remove = blur
+
+        def close(self):
+            pass
+    hub = VisionHub()
+    monkeypatch.setattr(hub, "segment", lambda frame, mode=None: np.ones(frame.shape[:2], np.float32))
+    monkeypatch.setattr(vision, "refine_mask", lambda frame, m: m)
+    hub.nvidia_requested = True
+    hub.set_maxine(Maxine())
+    for effect_id in ("background_blur", "background_remove"):
+        eff = fx.create_effect(effect_id)
+        eff.configure({"strength": 0.5})
+        f = _frame()
+        eff.process(f, hub.context(f))
+        info = eff.engine_info(hub)
+        assert info["engine"] == engines.OPEN and "GreenScreen failed" in info["fallback"], info
+    assert hub.maxine.blurs == 0

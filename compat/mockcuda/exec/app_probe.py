@@ -124,14 +124,16 @@ def case_performance(out: Path, a) -> dict:
     # the report as the application writes it, to read how the stage's tables come out
     runner.write_report(out / "performance", {"app": "offline", "started": "", "stages": {"performance": res}})
     d = res.get("details") or {}
+    info = ("matrix_instructions",)              # written down, never the stage's result (no GPU here: skipped)
     for k, v in d.items():
-        print(json.dumps({"case": "performance", "step": k, "ok": v.get("status") == "pass",
+        print(json.dumps({"case": "performance", "step": k, "ok": k in info or v.get("status") == "pass",
                           **{x: v.get(x) for x in ("status", "fps", "first_frame_ms", "worker_ms_per_frame", "why", "timing",
                                                    "launches_per_frame", "wait_ms_per_frame", "call_ms_per_frame", "shapes")
                              if v.get(x) is not None},
                           **({"longest": [f"{r['kernel'][:60]} x{r['launches']:g}" for r in v["kernels"][:3]]}
                              if v.get("kernels") else {})}), flush=True)
-    return {"ok": bool(d) and all(v.get("status") == "pass" for v in d.values()), "summary": res.get("summary")}
+    return {"ok": bool(d) and all(v.get("status") == "pass" for k, v in d.items() if k not in info),
+            "summary": res.get("summary")}
 
 
 def case_effects(out: Path, a) -> dict:
@@ -144,12 +146,19 @@ def case_effects(out: Path, a) -> dict:
     client.start(timeout=600)
     pics = out / "effects"
 
-    def one(name: str, fn, keep=None):
+    shown: dict = {}
+
+    def one(name: str, fn, keep=None, same_as: str = ""):
+        """`same_as`: the step whose picture this one must give, byte for byte."""
         if a.only and name not in a.only:
             return
         try:
             r, ms = timed(fn, n)
             info = {"ok": True, "ms": ms}
+            shown[name] = np.asarray(r[0] if isinstance(r, tuple) else r) if not isinstance(r, list) else None
+            if same_as and shown.get(same_as) is not None:
+                info["same_as"] = same_as
+                info["ok"] = info["equal"] = bool(np.array_equal(shown[name], shown[same_as]))
             if isinstance(r, list):
                 info["value"] = [[round(float(x), 1) for x in b] for b in r]
             elif isinstance(r, tuple):
@@ -190,6 +199,17 @@ def case_effects(out: Path, a) -> dict:
                                                want_matte=True))
             one("chain_denoise_blur", lambda: v.chain(frame, [("denoise", {"strength": 1.0}), ("matte", {"mode": 0}),
                                                                ("blur", {"strength": 0.8})]))
+            # the matte NVIDIA's runtime keeps on the GPU (matte_u8), handed back to the calls after
+            # it: the pictures must be those of the calls above, which were sent the matte
+            def kept_then(fn):
+                return lambda: fn(v.matte_u8(frame))
+            one("matte_u8", lambda: v.matte_u8(frame), same_as="matte")
+            one("blur_kept", kept_then(lambda m8: v.blur(frame, m8, 0.8)), same_as="blur")
+            one("composite_kept", kept_then(lambda m8: v.composite(frame, m8, bg)), same_as="composite")
+            one("remove_kept", kept_then(lambda m8: v.remove(frame, m8, (0, 255, 0))), same_as="remove")
+            one("chain_blur_kept", kept_then(lambda m8: v.chain(
+                frame, [("matte", {"mode": 0, "kept": True}), ("blur", {"strength": 0.8})], matte=m8)),
+                same_as="chain_blur")
             if a.superres:
                 small = np.ascontiguousarray(frame[::2, ::2])
                 one("superres", lambda: v.superres(small, 2.0, 1))
@@ -257,7 +277,13 @@ PIPELINES = {
     "eye_contact": {"eye_contact": {}},
     "auto_frame": {"auto_frame": {}},
     "blur_eye_contact": {"background_blur": {"strength": 0.7}, "eye_contact": {}},
+    # the key light is OpenBroadcast's own: it has the frame's matte made, changes the frame, and
+    # the background effect after it takes NVIDIA's matte from where its runtime kept it
+    "key_light_blur": {"virtual_key_light": {"strength": 0.8}, "background_blur": {"strength": 0.7}},
+    "key_light_remove": {"virtual_key_light": {"strength": 0.8}, "background_remove": {"fillColor": "#00ff00"}},
 }
+#: effects NVIDIA has no model for: they run as OpenBroadcast's, in NVIDIA preferred mode
+OWN = ("virtual_key_light",)
 
 
 def case_pipeline(out: Path, a) -> dict:
@@ -278,10 +304,14 @@ def case_pipeline(out: Path, a) -> dict:
             needs_vfx = any(k not in ("eye_contact", "auto_frame") for k in enabled)
             if (needs_ar and ar is None) or (needs_vfx and video is None):
                 continue
+            own = [k for k in enabled if k in OWN]
             runner = EffectRunner(realtime=True)
             hub = runner.hub
-            hub.nvidia_requested = hub.strict = True
+            hub.nvidia_requested = True
+            hub.strict = not own                     # NVIDIA only, unless an effect of our own is in it
             hub.maxine, hub.maxine_ar = video, ar
+            if own:
+                hub.faces = lambda frame: []         # (the open face model is not what is run here)
             try:
                 runner.update(enabled)
                 (frame_out, _alpha), ms = timed(lambda: runner.process(frame.copy()), n)
@@ -289,10 +319,25 @@ def case_pipeline(out: Path, a) -> dict:
                 save(out / "pipeline", name, frame_out)
                 changed = float(np.abs(frame_out.astype(np.int16) - frame.astype(np.int16)).mean()) \
                     if frame_out.shape == frame.shape else -1.0
-                r = {"ok": all(v["engine"] == engines.NVIDIA for v in info.values()), "ms": ms,
+                r = {"ok": all(v["engine"] == (engines.OPEN if k in OWN else engines.NVIDIA) for k, v in info.items()),
+                     "ms": ms,
                      "engines": {k: {x: v.get(x) for x in ("engine", "detail", "error") if v.get(x)}
                                  for k, v in info.items()},
                      "mean_change": round(changed, 2), "errors": list(runner.errors)}
+                if own:
+                    # the same picture from the steps one at a time, the matte sent with the frame
+                    alone = EffectRunner(realtime=True)
+                    alone.hub.faces = hub.faces
+                    alone.hub.nvidia_requested, alone.hub.maxine = True, video
+                    alone.update({k: enabled[k] for k in own})
+                    relit, _ = alone.process(frame.copy())
+                    m = video.matte(frame)
+                    want = video.remove(relit, m, (0, 255, 0)) if "background_remove" in enabled \
+                        else video.blur(relit, m, enabled["background_blur"]["strength"])
+                    alone.hub.maxine = None
+                    r["equal_to_steps"] = bool(np.array_equal(frame_out, want))
+                    r["passes"] = sorted(v.get("detail", "") for k, v in info.items() if k not in OWN)
+                    r["ok"] = r["ok"] and r["equal_to_steps"] and all("one GPU pass" in d for d in r["passes"])
             except Exception as e:  # noqa: BLE001
                 r = {"ok": False, "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-600:]}
             res[name] = r

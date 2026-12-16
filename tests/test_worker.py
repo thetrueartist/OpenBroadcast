@@ -545,3 +545,211 @@ def test_video_chain_is_one_round_trip(client):
     bg = np.zeros_like(f)
     out, m = v.chain(f, [("matte", {}), ("composite", {})], background=bg)
     assert m is None and np.array_equal(out, bg)
+
+
+def _sent(v, calls: list):
+    """Record what each call to the worker carries: (method, the sizes of its arrays, its arguments)."""
+    real = v.ch.call
+
+    def call(oid, method, arrays=(), args=None, *a, **k):
+        if method != "stats":
+            calls.append((method, [np.asarray(x).nbytes for x in arrays], dict(args or {})))
+        return real(oid, method, arrays, args, *a, **k)
+    v.ch.call = call
+
+
+def test_the_matte_crosses_once_as_bytes_and_stays_in_the_worker(client):
+    """matte_u8: the matte comes back a byte a pixel, and the worker keeps it. The blur and the
+    compositing that follow send the frame and the matte's tag. A matte the worker does not hold
+    any more is sent after all: the call still gives its result."""
+    from openbroadcast.nvidia.worker.client import MatteGone
+    v = VideoProxy(client, "unused")
+    f = np.random.default_rng(1).integers(0, 255, (90, 160, 3), dtype=np.uint8)
+    bg = np.full_like(f, 7)
+    m = v.matte_u8(f)
+    assert m.dtype == np.uint8 and m.shape == f.shape[:2]
+    calls: list = []
+    _sent(v, calls)
+    np.testing.assert_array_equal(v.blur(f, m, 0.5), 255 - f)
+    # the first blur loads the filter: a load is a call of its own, and carries the matte (as bytes)
+    assert [(c[0], c[1]) for c in calls] == [("blur", [f.nbytes, m.nbytes])] and "kept" not in calls[0][2]
+    calls.clear()
+    np.testing.assert_array_equal(v.blur(f, m, 0.5), 255 - f)
+    assert [(c[0], c[1]) for c in calls] == [("blur", [f.nbytes])] and "kept" in calls[0][2]
+    v.composite(f, m, bg)                                                # (loads the compositing)
+    assert v.stats()["kept_mattes"] == 1                                 # the second blur, so far
+    calls.clear()
+    np.testing.assert_array_equal(v.composite(f, m, bg), bg)
+    assert np.all(v.remove(f, m, (0, 255, 0)) == (0, 255, 0))
+    assert [(c[0], c[1]) for c in calls] == [("composite", [f.nbytes, bg.nbytes]), ("remove", [f.nbytes])]
+    assert v.stats()["kept_mattes"] == 3
+    # a matte that is not the kept array is sent: bytes as bytes, floats as floats
+    calls.clear()
+    v.blur(f, m.copy(), 0.5), v.blur(f, np.ones(f.shape[:2], np.float32), 0.5)
+    assert [c[1] for c in calls] == [[f.nbytes, m.nbytes], [f.nbytes, 4 * m.nbytes]]
+    # at another frame size it is not this frame's matte
+    calls.clear()
+    small = f[:45, :80].copy()
+    v.blur(small, m[:45, :80].copy(), 0.5)
+    v.blur(small, m, 0.5)                                                # (even the kept array itself)
+    assert not any("kept" in c[2] for c in calls) and calls[1][1] == [small.nbytes, m.nbytes]
+    v.blur(f, m.copy(), 0.5)                                             # (the filter, at this size again)
+    # the worker made another matte behind this one (another thread of the application, a load):
+    # the call that names the old one is answered MatteGone, and the matte is sent
+    m = v.matte_u8(f)
+    v.ch.call(v.id, "matte_u8", [f], {"mode": 0, "tag": 1}, 5.0, m.nbytes)
+    calls.clear()
+    np.testing.assert_array_equal(v.blur(f, m, 0.5), 255 - f)
+    assert [(c[0], c[1], "kept" in c[2]) for c in calls] == [("blur", [f.nbytes], True),
+                                                             ("blur", [f.nbytes, m.nbytes], False)]
+    calls.clear()
+    v.blur(f, m, 0.5)                                                    # and is not asked for again
+    assert [c[1] for c in calls] == [[f.nbytes, m.nbytes]]
+    assert "MatteGone" not in (client.log_path.read_text() if hasattr(client, "log_path") else "")
+    # a chain: the kept matte in place of a GreenScreen run, and nothing to send back
+    m = v.matte_u8(f)
+    before = v.stats()
+    out, got = v.chain(f, [("matte", {"mode": 0, "kept": True}), ("blur", {"strength": 0.5})],
+                       want_matte=True, matte=m)
+    np.testing.assert_array_equal(out, 255 - f)
+    after = v.stats()
+    assert got is None and after["mattes"] == before["mattes"] and after["kept_mattes"] == before["kept_mattes"] + 1
+    with pytest.raises(MatteGone):                                       # not the kept array
+        v.chain(f, [("matte", {"mode": 0, "kept": True}), ("blur", {"strength": 0.5})], matte=m.copy())
+    with pytest.raises(MatteGone):                                       # SuperRes has to be loaded first
+        v.chain(f, [("matte", {"mode": 0, "kept": True}), ("blur", {"strength": 0.5}),
+                    ("superres", {"scale": 2.0})], matte=m)
+    # a chain that runs GreenScreen replaces the kept matte, and the proxy knows
+    v.chain(f, [("matte", {"mode": 0}), ("blur", {"strength": 0.5})])
+    calls.clear()
+    v.blur(f, m, 0.5)
+    assert [c[1] for c in calls] == [[f.nbytes, m.nbytes]]
+    v.close()
+
+
+def test_key_light_then_blur_is_one_matte_and_two_lean_calls_a_frame(client, monkeypatch):
+    """The camera's pipeline with the key light before a background effect, through the worker:
+    a frame is one matte (bytes), and one chain that names it. Before, the matte crossed as floats
+    and went back with the frame, and with a second effect in the pass GreenScreen ran twice."""
+    from openbroadcast.core import engines
+    from openbroadcast.video.pipeline import EffectRunner
+    v = VideoProxy(client, "unused")
+    runner = EffectRunner(realtime=True)
+    monkeypatch.setattr(runner.hub, "faces", lambda frame: [])
+    runner.hub.nvidia_requested = True
+    runner.hub.maxine = v
+    runner.update({"virtual_key_light": {"strength": 1.0}, "background_blur": {"strength": 0.5}})
+    f = np.random.default_rng(1).integers(0, 255, (90, 160, 3), dtype=np.uint8)
+    runner.process(f.copy())                                             # (loads)
+    calls: list = []
+    _sent(v, calls)
+
+    def made() -> tuple:                                                 # (the stand-in counts from its start)
+        st = v.stats()
+        return st["mattes"], st["kept_mattes"]
+    m0, k0 = made()
+    for _ in range(3):
+        out, _ = runner.process(f.copy())
+    assert [c[0] for c in calls] == ["matte_u8", "chain"] * 3
+    assert all(c[1] == [f.nbytes] for c in calls)                        # the frame alone, both times
+    assert all("kept" in dict(c[2]["steps"])["matte"] for c in calls if c[0] == "chain")
+    assert made() == (m0 + 3, k0 + 3)
+    info = runner.engine_info()
+    assert info["background_blur"]["engine"] == engines.NVIDIA and "one GPU pass" in info["background_blur"]["detail"]
+    relit = 255 - out                                                    # the stand-in's blur inverts
+    assert not np.array_equal(relit, f) and np.abs(relit.astype(int) - f).max() > 3   # the key light ran before it
+    # with super resolution after the blur the pass has two effects: still one matte a frame
+    runner.update({"virtual_key_light": {"strength": 1.0}, "background_blur": {"strength": 0.5},
+                   "video_super_resolution": {"outputHeight": 180}})
+    runner.process(f.copy())
+    calls.clear()
+    m0, k0 = made()
+    out, _ = runner.process(f.copy())
+    assert [c[0] for c in calls] == ["matte_u8", "chain"] and out.shape[:2] == (180, 320)
+    assert made() == (m0 + 1, k0 + 1)
+    # the worker lost the matte between the two calls: GreenScreen runs in the pass, and the frame is NVIDIA's
+    real = v.ch.call
+
+    def lose(oid, method, arrays=(), args=None, *a, **k):
+        if method == "chain" and any("kept" in p for op, p in args["steps"] if op == "matte"):
+            real(v.id, "matte_u8", [f], {"mode": 0, "tag": 1}, 5.0, f.shape[0] * f.shape[1])
+        return real(oid, method, arrays, args, *a, **k)
+    v.ch.call = lose
+    m0, k0 = made()
+    out, _ = runner.process(f.copy())
+    assert out.shape[:2] == (180, 320) and runner.engine_info()["background_blur"]["engine"] == engines.NVIDIA
+    assert made() == (m0 + 3, k0)                                        # ours, the thief's, the pass's own
+    v.close()
+
+
+def test_the_memory_line_has_the_gpus_memory():
+    """Windows' counters for the GPU's memory, as one typeperf sample prints them: the adapter
+    using the most, its own memory and what it borrows of the computer's."""
+    from openbroadcast.core import sysinfo
+    text = ('\r\n"(PDH-CSV 4.0)","\\\\PC\\GPU Adapter Memory(luid_0x00000000_0x0001AB8C_phys_0)\\Dedicated Usage",'
+            '"\\\\PC\\GPU Adapter Memory(luid_0x00000000_0x0001CEB1_phys_0)\\Dedicated Usage",'
+            '"\\\\PC\\GPU Adapter Memory(luid_0x00000000_0x0001AB8C_phys_0)\\Shared Usage",'
+            '"\\\\PC\\GPU Adapter Memory(luid_0x00000000_0x0001CEB1_phys_0)\\Shared Usage"\r\n'
+            '"12/15/2026 23:42:32.123","10969088000.000000","0.000000","497025024.000000","1048576.000000"\r\n'
+            'Exiting, please wait...\r\nThe command completed successfully.\r\n')
+    assert sysinfo.parse_gpu_memory(text) == {"gpu_dedicated_mb": 10460, "gpu_shared_mb": 474}
+    assert sysinfo.parse_gpu_memory("") == {} and sysinfo.parse_gpu_memory("Error: No valid counters.\r\n") == {}
+    # a Windows whose region writes a decimal comma
+    assert sysinfo.parse_gpu_memory(text.replace(".000000", ",000000")) == {"gpu_dedicated_mb": 10460, "gpu_shared_mb": 474}
+    from openbroadcast.validation import gpu_monitor
+    assert gpu_monitor._num("10969088000,500000") == 10969088000.5 and gpu_monitor._num(" ") is None
+    assert sysinfo.parse_gpu_memory('"(PDH-CSV 4.0)","\\\\PC\\GPU Adapter Memory(a)\\Dedicated Usage"\r\n'
+                                    '"12/15/2026 23:42:32.123"," "\r\n') == {}          # a sample with no value
+    assert sysinfo.line({"process_mb": 812, "gpu_dedicated_mb": 10460, "gpu_shared_mb": 474}) == (
+        "memory: the application 812 MB, the GPU 10460 MB of its own memory in use and 474 MB of the computer's")
+    if os.name != "nt":
+        assert sysinfo.gpu_memory() == {}
+
+
+def test_the_workers_log_says_which_call_was_slow(tmp_path):
+    """A call that takes seconds inside the worker (a model's load, its first frames) is a line in
+    the worker's own log, with the frame's size: the application's log has only how long it waited,
+    and 1.1.25's export could not say where the 54 s of an eye contact load went."""
+    spec = LaunchSpec(default_command(), {"OPENBROADCAST_WORKER_FAKE": "1", "PYTHONPATH": str(ROOT),
+                                          "OPENBROADCAST_WORKER_FAKE_LOAD": "2.1"}, str(ROOT))
+    c = WorkerClient(spec, tmp_path / "worker.log")
+    c.start(timeout=60)
+    try:
+        v = VideoProxy(c, "unused")
+        f = np.zeros((90, 160, 3), np.uint8)
+        v.matte_u8(f)                                     # loads: 2.1 s in the stand-in
+        v.matte_u8(f)                                     # loaded: at once, and not a line
+        v.close()
+    finally:
+        c.stop()
+    lines = [x for x in (tmp_path / "worker.log").read_text().splitlines() if " took " in x]
+    assert len(lines) == 1 and "matte_u8 on vfx took 2." in lines[0] and "(160x90)" in lines[0], lines
+
+
+def test_a_background_effect_on_performance_behind_the_key_light_loads_one_person_model(client, monkeypatch):
+    """The frame has one matte, in the mode the background effect is set to, whichever effect asks
+    first; and a chain that takes the kept matte needs no GreenScreen model at all. Before, the
+    key light had the matte made in the quality mode, and the chain behind it loaded the
+    performance model, which then never ran."""
+    from openbroadcast.video.pipeline import EffectRunner
+    v = VideoProxy(client, "unused")
+    f = np.random.default_rng(1).integers(0, 255, (90, 160, 3), dtype=np.uint8)
+    assert v.chain_needs(f, [("matte", {"mode": 1, "kept": 5}), ("blur", {"strength": 0.5})]) == (
+        ("BackgroundBlur", (90, 160)),)
+    runner = EffectRunner(realtime=True)
+    monkeypatch.setattr(runner.hub, "faces", lambda frame: [])
+    runner.hub.nvidia_requested = True
+    runner.hub.maxine = v
+    runner.update({"virtual_key_light": {"strength": 1.0}, "background_blur": {"strength": 0.5, "mode": "performance"}})
+    runner.process(f.copy())                                             # (loads)
+    calls: list = []
+    _sent(v, calls)
+    runner.process(f.copy())
+    assert [c[0] for c in calls] == ["matte_u8", "chain"] and calls[0][2]["mode"] == 1
+    assert sorted(n for n in v._seen if n[0] == "GreenScreen") == [("GreenScreen", (90, 160), 1)]
+    # a matte kept in another mode than the step names is the frame's matte all the same
+    m = v.matte_u8(f, 0)
+    calls.clear()
+    v.chain(f, [("matte", {"mode": 1, "kept": True}), ("blur", {"strength": 0.5})], matte=m)
+    assert [c[0] for c in calls] == ["chain"]
+    v.close()

@@ -34,6 +34,12 @@ class NotReady(Exception):
     not a reason to stop asking NVIDIA's engine."""
 
 
+class MatteGone(Exception):
+    """A call named the matte NVIDIA's runtime kept on the GPU for a frame, and it is not there any
+    more (the worker started again, or another caller's matte replaced it). Not a failure of the
+    effect: the caller makes the matte again, or sends its own copy."""
+
+
 class StrictLoading(StrictRefusal):
     """NVIDIA only mode while NVIDIA's model is being loaded: nothing processes the frame yet."""
 

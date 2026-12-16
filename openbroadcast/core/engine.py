@@ -179,6 +179,9 @@ class Engine:
         warned = False
         while self.started:
             m = sysinfo.memory()
+            # every program's use of the GPU's memory: a model that takes a minute to load where it
+            # took ten seconds (eye contact, 1.1.25) is explained by it or it is not
+            m.update(sysinfo.gpu_memory())
             text = sysinfo.line(m)
             if text:
                 low = (m.get("process_mb", 0) > self.MEMORY_WARN_PROCESS_MB
