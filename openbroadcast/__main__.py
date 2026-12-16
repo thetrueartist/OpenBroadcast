@@ -131,6 +131,10 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["--worker-selftest"]:
         return _worker_selftest()
+    if argv[:1] == ["--matrix-probe"]:
+        # the hardware test's reading of RDNA4's matrix instruction layout, in a process of its own
+        from .validation.matrix_probe import main as probe_main
+        return probe_main(argv[1:])
     if argv[:1] == ["--nvidia-worker"]:
         # the NVIDIA worker process (openbroadcast/nvidia/worker), started by the app itself
         from .nvidia.worker.server import main as worker_main

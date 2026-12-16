@@ -699,9 +699,21 @@ def test_the_tests_own_workers_are_not_other_programs_on_the_gpu(tmp_path, setup
         return {"status": "pass"}
     try:
         r._sampled("x", stage)
+        assert seen["own"] == seen["worker"] and 4242 not in seen["own"]
+        # the next stage uses the worker this one started: it is still the test's own (1.1.25's
+        # report said of it "other programs used 12.1% of the GPU's compute engine")
+        seen.pop("own")
+        r._sampled("y", lambda: {"status": "pass"})
+        assert seen["own"] == seen["worker"]
     finally:
         r.client.stop()
-    assert seen["own"] == seen["worker"] and 4242 not in seen["own"]
+    # Windows hands a process id out again: a worker of the test with the id a worker of the
+    # application had before the test began is the test's
+    earlier = sorted(seen["worker"])
+    r2 = runner.Run(tmp_path / "run2", setup, lambda m: None, launch=_spec)
+    WorkerClient.started_log.extend(earlier)               # (as WorkerClient.start records them)
+    r2._sampled("z", lambda: {"status": "pass"})
+    assert seen["own"] == set(earlier)
 
 
 def test_the_profile_says_which_kernels_a_frame_goes_to(tmp_path, setup, monkeypatch):

@@ -150,6 +150,11 @@ class Run:
         self.state_path = self.root / "state.json"
         self.state = self._load()
         self.client = None
+        from ..nvidia.worker.client import WorkerClient
+        #: how many worker processes had been started before this run: the application's own. Every
+        #: one started after is the test's, in whichever stage it was started (a place in the list,
+        #: so that a process id Windows hands out a second time still counts as the test's)
+        self._started_before = len(WorkerClient.started_log)
 
     # -- state -------------------------------------------------------------------------------------
     def _load(self) -> dict:
@@ -335,10 +340,11 @@ class Run:
     def _sampled(self, name: str, fn):
         from ..nvidia.worker.client import WorkerClient
         from .gpu_monitor import GpuSampler
-        before = set(WorkerClient.started_pids)
         with GpuSampler(self.root / "gpu" / f"{name}.csv") as s:
             res = fn()
-        res.setdefault("details", {})["gpu"] = s.summary(own_pids=set(WorkerClient.started_pids) - before)
+        # the test's own workers are not "other programs", and one of them is used by several
+        # stages: 1.1.25's report named the worker the stage before had started
+        res.setdefault("details", {})["gpu"] = s.summary(own_pids=set(WorkerClient.started_log[self._started_before:]))
         return res
 
     def _stage_inference(self) -> dict:
@@ -720,8 +726,52 @@ class Run:
         status = ("not_hardware" if fake else "fail" if not ran or any(r["status"] == "fail" for r in ran) else "pass")
         first = f"_{PERFORMANCE_SIZES[0][1]}p"
         fps = ", ".join(f"{k} {v['fps']:g} fps" for k, v in out.items() if "fps" in v and k.endswith(first))
-        return {"status": status, "summary": fps or ", ".join(f"{k}: {v['status']}" for k, v in out.items()),
-                "details": out}
+        summary = fps or ", ".join(f"{k}: {v['status']}" for k, v in out.items())
+        out["matrix_instructions"] = self._matrix_probe(fake)        # information: never the stage's result
+        return {"status": status, "summary": summary, "details": out}
+
+    #: how long the matrix probe's process may take (it launches a thousand tiny kernels: a second or two)
+    MATRIX_PROBE_TIMEOUT = 120.0
+
+    @staticmethod
+    def _probe_command() -> list:
+        """The matrix probe as a process of its own: the installed application's console
+        executable, or this Python from a checkout."""
+        if getattr(sys, "frozen", False):
+            cli = Path(sys.executable).with_name("OpenBroadcastCLI.exe" if sys.platform == "win32" else "OpenBroadcastCLI")
+            return [str(cli if cli.is_file() else sys.executable), "--matrix-probe"]
+        return [sys.executable, "-m", "openbroadcast.validation.matrix_probe"]
+
+    def _matrix_probe(self, fake: bool) -> dict:
+        """What RDNA4's matrix instructions do with their registers (matrix_probe.py): what the
+        next step for noise removal's and super resolution's speed needs to know, and AMD does not
+        publish. With AMD's runtime alone, in a process of its own, after everything else of the
+        stage; whatever happens to it is written down and changes no result."""
+        from ..nvidia import runtime_env
+        if fake:
+            return {"status": "skipped", "summary": "the stand-in worker has no GPU"}
+        hip = runtime_env.hip_dir(self.settings)
+        if hip is None:
+            return {"status": "skipped", "summary": "AMD's HIP runtime is not set up"}
+        result = self.root / "matrix-probe.json"
+        result.unlink(missing_ok=True)
+        try:
+            p = subprocess.run([*self._probe_command(), "--hip", str(hip), "--out", str(result)],
+                               capture_output=True, timeout=self.MATRIX_PROBE_TIMEOUT,
+                               creationflags=0x08000000 if sys.platform == "win32" else 0)
+        except subprocess.TimeoutExpired:
+            return {"status": "fail", "summary": f"the probe did not finish in {self.MATRIX_PROBE_TIMEOUT:g} s"}
+        except OSError as e:
+            return {"status": "fail", "summary": f"the probe did not start: {e}"}
+        try:
+            res = json.loads(result.read_text(encoding="utf-8"))
+            if not isinstance(res, dict) or "status" not in res:
+                raise ValueError("not a result")
+            return res
+        except (OSError, ValueError):
+            tail = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+            return {"status": "fail", "summary": f"the probe ended with exit code {p.returncode} and no result"
+                    + (": " + " | ".join(tail) if tail else "")}
 
     def _stage_report(self) -> dict:
         write_report(self.root, self.state)
@@ -927,7 +977,7 @@ def write_report(root: Path, state: dict) -> Path:
                   "frame; the worker's figures say where it spent them (download includes the wait for the GPU).", "",
                   "| Case | Result | Frames a second | p50 ms | p99 ms | First frame ms | In the worker |", "|---|---|---|---|---|---|---|"]
         for k, v in perf.items():
-            if k == "gpu" or k.startswith("profile_"):
+            if k in ("gpu", "matrix_instructions") or k.startswith("profile_"):
                 continue
             t = v.get("timing") or {}
             where = "; ".join(f"{who}: " + ", ".join(f"{a} {b:g}" for a, b in d.items() if a != "frames")
@@ -941,6 +991,18 @@ def write_report(root: Path, state: dict) -> Path:
         if g:
             lines += ["", f"GPU counters: `{json.dumps(g, default=str)[:600]}`"] + _counter_notes(g)
         lines.append("")
+        m = perf.get("matrix_instructions")
+        if m:
+            lines += ["### The GPU's matrix instructions", "",
+                      "Information for the compatibility layer's next step, not a test of anything in use: which "
+                      "element of a 16x16 matrix RDNA4's matrix instructions keep in which lane's register. "
+                      f"{STATUS_TEXT.get(m.get('status'), m.get('status'))}: {m.get('summary', '')}.", ""]
+            for kind, r in (m.get("kinds") or {}).items():
+                lines.append(f"* `{kind}`: " + (r.get("error") or
+                             f"{'confirmed by a multiply of random matrices' if r.get('verified') else 'NOT confirmed'}; "
+                             f"{r.get('plain', '')}"
+                             + ("" if r.get("lanes_in_thread_order", True) else "; threads are not in lane order")))
+            lines.append("")
         for k, v in perf.items():
             if not k.startswith("profile_"):
                 continue

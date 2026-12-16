@@ -45,6 +45,8 @@ for sub in ("zluda", "sasslift"):
         raise SystemExit(f"{src} is missing: the installer must carry the compatibility layer")
 # the hardware test's clean speech reference (CC BY 4.0, attribution in LICENSE)
 datas.append((os.path.join("compat", "testdata", "vctk_clean_48k.wav"), "testdata"))
+# the hardware test's matrix instruction probe (this project's own kernels, compat/matrix_probe)
+datas.append((os.path.join("compat", "matrix_probe", "matrix_probe_gfx1201.co"), "testdata"))
 # licences: ours, the notices, and each bundled package's metadata folder, which holds its licence files
 datas += [("LICENSE", "."), ("THIRD_PARTY_NOTICES.md", ".")]
 for dist in ("numpy", "scipy", "PySide6", "PySide6-Essentials", "PySide6-Addons", "shiboken6", "pyvirtualcam",
