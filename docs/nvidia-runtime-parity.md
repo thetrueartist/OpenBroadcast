@@ -468,6 +468,80 @@ workers.
   camera's 25 frames a second became 9. The preview is at most 1600 pixels wide and showed the 4K
   picture smaller than the camera's own. The effect's line now gives both sizes.
 
+## Hardware run of 1.1.25 [H]
+
+RX 9070 XT, driver 32.0.32015.7029, 15 December 2026, nothing recorded. Every stage passed,
+the performance stage among them for the first time; the export was whole with the camera on, and
+Windows recorded no restart after it.
+
+* **The translator's stage**: 100 of 103 with the three corpus errors named, nine of nine forced
+  variants.
+* **Every model check passed with the same numbers, and the six pictures are the same bytes as
+  1.1.21's** once more.
+* **The GPU was the test's alone, as far as the compute engine goes.** Every effect was paused
+  ("paused while the hardware test runs", 0.0 ms a frame in the camera's lines), and no process
+  that existed before the stage used the compute engine. The 3D engine was at 13% on average
+  through the performance stage: the desktop, the preview and whatever else draws.
+* The report said of the combined stage that "other programs used 12.1% of the GPU's compute
+  engine (process 3928)". Process 3928 was the test's own worker, started by the stage before
+  (`worker 3928 listening` in its log). 1.1.26 counts a worker the test started as the test's in
+  every stage.
+
+| what is switched on | 1280×720 | 1920×1080 | in the worker, ms a frame at 1080p |
+|---|---|---|---|
+| background blur | 80 fps | 68 fps | GreenScreen 10.8, BackgroundBlur 0.3 |
+| background removal | 76 fps | 60 fps | GreenScreen 11.1 |
+| eye contact | 135 fps | 103 fps | GazeRedirection 6.1 |
+| blur and eye contact, a worker process each | 50 fps | 42 fps | GreenScreen 10.7, GazeRedirection 6.0 |
+| noise removal (Balanced) | 22 fps at its own size | 23 fps, Denoising given 1280×720 | Denoising 39 (90 at the frame's own size) |
+| noise removal and blur | 18 fps | 15 fps | |
+| super resolution to twice the size | 25 fps | 12 fps | SuperRes 75 (34 at 720p) |
+
+Noise removal is slower than in 1.1.24's table and that is the point of 1.1.25: it is given 720
+lines where it was given 540 and 360. The microphone's models: 0.23 ms a block at the median,
+4.9 ms at the 99th percentile of five hundred.
+
+**In use** (the same evening's log; a 1920×1080 camera delivering 25 frames a second):
+
+* *Auto frame and background blur: 25 frames a second, 18 ms a frame* (GreenScreen 12.4,
+  FaceBoxDetection 2.9).
+* *With the key light as well: 21 to 22 frames a second, 46 ms a frame*, 33 of them under the key
+  light's name. The key light is OpenBroadcast's own effect and asks for the person matte: the
+  worker ran GreenScreen for it (11.8 ms), converted the matte to floats and sent 8 MB back; the
+  key light took about 18 ms of its own; and the blur was a second call that carried the frame
+  and the 8 MB matte to the worker again (9 ms for 1.5 ms of BackgroundBlur). 1.1.26 keeps the
+  matte on the GPU, sends it once as bytes, and makes the key light's own work less than half.
+* *Video noise removal at Full, and super resolution to 4K, are 7 to 11 frames a second* of a
+  1080p camera, as their cards say they would be (Denoising 92 ms, SuperRes 75 ms).
+* *Eye contact took 54 s to load* (23:32:08 to 23:33:02), with auto frame's face detection
+  waiting in the same worker meanwhile; in the test, alone, it is ready in 9 to 11 s. The effect
+  was not on in any of the camera's lines of that minute: it was switched on and off again, and
+  the load went on. The export cannot say where the 54 s went: the worker's log had no line for
+  a load, and nothing recorded the GPU's memory outside the test. Since 1.1.26 the worker's log
+  has every model's load time and every call that takes over two seconds, and the application's
+  once-a-minute memory line has the GPU's own memory and what it borrows of the computer's.
+
+## Offline runs of 1.1.26 [X] [Z]
+
+What 1.1.26 changes in NVIDIA's path is where the matte is between two calls: GreenScreen's
+output image keeps it, and BackgroundBlur, NVCVImage's compositing or a chain take it from there
+(`MaxineVideo.matte_u8`). Run through the application's worker on the drawn portrait at 1280×720:
+
+* **[X]** `matte_u8`, then `blur`, `composite`, `remove` and a chain with the kept matte: each
+  picture the same bytes as the one 1.1.22 made by sending the matte with the frame. The camera's
+  pipeline with the key light and background blur: the same bytes as the relit frame blurred with
+  the matte sent, and the worker's log has the pass that takes the kept matte under two seconds
+  where one that runs GreenScreen is five minutes on a CPU.
+* **[Z]** the released ZLUDA of 1.1.25 with the same calls, the key light pipelines with blur and
+  with removal, and every case of 1.1.25's run: the same steps with the same outcomes, 65 in all.
+* The matrix probe's calls into AMD's runtime, against the model of hipamd 7.1: the code object
+  loads, its four kernels are found and launched with a block of 32. The model executes nothing,
+  and the probe says so of its result ("left values in D that no single element of B explains").
+
+No stage of the hardware test reaches the kept matte: the stages run in NVIDIA only mode, where
+the key light does not run. On a GPU it is first run by everyday use, in NVIDIA preferred mode,
+with the key light and a background effect on.
+
 ## The original Broadcast application
 
 The application itself cannot be used on an AMD GPU, and this project does not try to make it:

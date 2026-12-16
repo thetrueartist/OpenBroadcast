@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.1.26 (experimental)
+
+1.1.25 on the RX 9070 XT: every stage passed, "performance: pass" among them, the export was
+whole and the computer stayed up. The model checks gave the same numbers and the six pictures
+are the same bytes as 1.1.21's (`docs/nvidia-runtime-parity.md`, "Hardware run of 1.1.25"). What
+the evening's log shows is a camera at 25 frames a second coming out at 21 to 22 with auto frame,
+the key light and background blur on: 46 ms a frame, 33 of them under the key light's name. This
+release is about those 46 ms.
+
+* **The matte crossed between the application and NVIDIA's worker three times a frame.** The key
+  light is OpenBroadcast's own effect and needs the person matte, which NVIDIA's GreenScreen
+  makes in the worker. The matte came back as floats (8 MB of a 1080p frame, converted from the
+  bytes GreenScreen writes), and went to the worker again with the frame for the blur, where it
+  was converted back. Now it comes back once, as the bytes it is (2 MB), and NVIDIA's runtime
+  keeps it in GPU memory: the background effect after the key light runs as one pass in the
+  worker that is sent the frame and the matte's tag. A matte the worker no longer holds (it
+  started again, another caller's matte replaced it) is refused by name and made again; another
+  frame's matte is never used in its place. With super resolution or another NVIDIA effect in
+  the same pass, GreenScreen no longer runs twice for one frame.
+* **A frame has one matte, in the mode the background effect is set to.** The key light asks for
+  the matte before the background effect does and has no mode of its own, so with the background
+  on *Performance* the matte was made in the quality mode all the same. It is made in the
+  background's mode now, whichever effect asks first.
+* **NVIDIA's blur is no longer reported over a matte that is not NVIDIA's.** When GreenScreen
+  fails, the matte is OpenBroadcast's until NVIDIA's is asked again; NVIDIA's blur or compositing
+  over it was shown as NVIDIA's "GreenScreen matte, BackgroundBlur". Such a frame is
+  OpenBroadcast's throughout, and its card says why.
+* **The key light's own work is less than half of what it was** (29 to 12 ms a frame at 1080p on
+  the build machine, a slower CPU than the tester's): the last step made a float copy of the
+  whole frame and went over it twice more, where one saturating multiply does. The picture is
+  the same to one level in 255.
+* The hardware test's report said of one stage that "other programs used 12.1% of the GPU's
+  compute engine": the program was the test's own worker, started by the stage before. A worker
+  the test started is the test's in every stage, also when Windows gives it a process id an
+  earlier worker had. GPU counters are read on a Windows whose region writes a decimal comma.
+* **A slow model load can be explained next time.** Eye contact took 54 s to load that evening
+  where it takes ten in the test, and the export could not say why. Each worker's own log now
+  has every model's load time and every call that takes more than two seconds inside it, and
+  the application's once-a-minute memory line has the GPU's memory: its own in use, and what it
+  borrows of the computer's.
+
+* **The hardware test reads how this GPU's matrix instructions lay out their data.** 34 of the
+  42 ms of a Denoising frame at 720p are one kernel, NVIDIA's int8 convolution, whose tensor-core
+  instructions ZLUDA runs through a software stand-in on RDNA4 (it uses AMD's hardware matrix
+  instruction on RDNA3 only). RDNA4 has matrix instructions of its own; which element of a matrix
+  they keep in which lane's register is not published. The performance stage ends with a probe
+  that finds out (`openbroadcast/validation/matrix_probe.py`, `compat/matrix_probe`): a kernel of
+  one instruction, fed one element at a time, then a multiply of random matrices that has to come
+  out as the tables say. It runs in a process of its own with AMD's runtime alone, changes no
+  result of the test, and nothing in use depends on it: it is what the next step for noise
+  removal's and super resolution's speed needs to know.
+
+Nothing in NVIDIA's models, the translator or ZLUDA changes, and no model is compiled again.
+
 ## 1.1.25 (experimental)
 
 1.1.24 on the RX 9070 XT: the test ran, the export was written with the camera on, and the
