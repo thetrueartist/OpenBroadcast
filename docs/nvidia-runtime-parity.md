@@ -534,6 +534,7 @@ output image keeps it, and BackgroundBlur, NVCVImage's compositing or a chain ta
   where one that runs GreenScreen is five minutes on a CPU.
 * **[Z]** the released ZLUDA of 1.1.25 with the same calls, the key light pipelines with blur and
   with removal, and every case of 1.1.25's run: the same steps with the same outcomes, 65 in all.
+  The ZLUDA that 1.1.26's release built: the same again.
 * The matrix probe's calls into AMD's runtime, against the model of hipamd 7.1: the code object
   loads, its four kernels are found and launched with a block of 32. The model executes nothing,
   and the probe says so of its result ("left values in D that no single element of B explains").
