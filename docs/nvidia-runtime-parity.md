@@ -521,6 +521,28 @@ lines where it was given 540 and 360. The microphone's models: 0.23 ms a block a
   has every model's load time and every call that takes over two seconds, and the application's
   once-a-minute memory line has the GPU's own memory and what it borrows of the computer's.
 
+## Hardware run of 1.1.26 [H]
+
+RX 9070 XT, 18 December 2026, nothing recorded. Every stage passed; the six pictures are the same
+bytes as 1.1.25's (and so 1.1.21's); the figures are 1.1.25's within a few percent either way.
+
+* **In use, the key light with a background effect keeps up now.** Auto frame, the key light and
+  background blur on a 1920×1080 camera delivering 25 frames a second: 25 out, 30 ms a frame
+  (1.1.25: 21 to 22 out, 46 ms). Background blur's line is 3.9 ms where it was 8 to 9, the key
+  light's 23 ms where it was 33 (its own work and the matte's one call to the worker, GreenScreen
+  5.5 ms in it).
+* **The matrix probe read RDNA4's layout and a multiply of random matrices confirmed it**, for
+  `v_wmma_i32_16x16x16_iu8`, `_f32_16x16x16_f16` and `_bf16`: A's row is the lane modulo 16 and
+  its k is 8 × (lane ÷ 16) plus the element's place in the lane; B the same with the column; C
+  and D have the column in the lane modulo 16 and the row 8 × (lane ÷ 16) plus the register.
+  Threads ran in lane order, and the sign operands mean what LLVM's description says.
+* The new lines are there: each model's load time in its worker's log (eye contact 4.0 to 4.8 s,
+  GreenScreen 2.0 s at 1080p), and the GPU's memory in the application's (4.5 to 10.1 GB of its
+  own during the test, 1.0 to 1.2 GB of the computer's).
+* Windows recorded a restart without a shutdown on 16 December at 23:04; OpenBroadcast's log has
+  nothing from 16 or 17 December, so it was not running. The forty error reports dated 18
+  December are Windows sending again the GPU watchdog reports of 3 to 11 December.
+
 ## Offline runs of 1.1.26 [X] [Z]
 
 What 1.1.26 changes in NVIDIA's path is where the matte is between two calls: GreenScreen's
