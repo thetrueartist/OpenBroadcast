@@ -85,6 +85,53 @@ def test_the_builder_reads_images_as_the_patched_loader_does():
     assert not builder.is_lazy(bytes(elf))
 
 
+def test_each_module_is_built_with_the_loading_process_s_matrix_switch(tmp_path, monkeypatch):
+    """The driver sends the loading process's ZLUDA_WMMA with each request. A module with NVIDIA's
+    int8 multiply is built once per setting, with the setting given to zoc (not the builder's own);
+    any other module has one build for both settings, which the switch cannot change."""
+    import builder
+    zoc_envs: list[str | None] = []
+
+    def sh(cmd, log, env=None, **kw):
+        out = Path(next(a for a in cmd if a.startswith("--output-dir=")).split("=", 1)[1]) if "--arch=gfx1201" in cmd else None
+        if out is not None:
+            out.mkdir(parents=True)
+            zoc_envs.append((env or {}).get("ZLUDA_WMMA"))
+            mark = f"wmma={(env or {}).get('ZLUDA_WMMA', '')}"
+            (out / "m.opt.ll").write_text("opt " + mark)
+            (out / "m.linked.ll").write_text("linked " + mark)
+        elif cmd[0] == "clang-20":
+            Path(cmd[-1]).write_text(Path(cmd[-3]).read_text())
+        else:
+            Path(cmd[cmd.index("-o") + 1]).write_text(Path(cmd[cmd.index("-o") + 2]).read_text())
+
+    images = {b"int8": f"\t{builder.INT8_MMA} {{%r1}};", b"other": "\tadd.s32 %r1, %r2, %r3;"}
+    monkeypatch.setattr(builder, "CACHE", tmp_path / "cache")
+    monkeypatch.setattr(builder, "sh", sh)
+    monkeypatch.setattr(builder, "choose_ptx", lambda image, only, log: images[image])
+    monkeypatch.setattr(builder, "translator_version", lambda: b"t")
+    monkeypatch.setattr(builder, "compiler_version", lambda: b"c")
+    monkeypatch.setattr(builder.common, "zoc", lambda: "zoc")
+    monkeypatch.setattr(builder.ir_host, "convert", lambda text: (text, ["K"]))
+    monkeypatch.setenv("EXEC_IR", "opt")
+    monkeypatch.setenv("ZLUDA_WMMA", "1")          # the builder's own: never what a request is built with
+
+    def build(image, wmma, name):
+        log = builder.build(image, None, tmp_path / name, tmp_path / "nvcuda.dll", wmma)
+        return (tmp_path / f"{name}.dll").read_text(), log
+
+    assert build(b"other", "", "o1")[0] == "linked wmma="
+    assert build(b"other", "1", "o2") == ("linked wmma=", build(b"other", "1", "o2")[1])
+    assert zoc_envs == [None], "a module without the multiply is built once"
+
+    assert build(b"int8", "1", "i1")[0] == "opt wmma=1"
+    assert build(b"int8", "", "i2")[0] == "opt wmma="
+    assert build(b"int8", "1", "i3")[0] == "opt wmma=1"
+    assert build(b"int8", "", "i4")[0] == "opt wmma="
+    assert zoc_envs == [None, "1", None], "one build per setting, each with its own switch"
+    assert build(b"int8", None, "i5")[0] == "opt wmma=1", "without the field the builder's own setting"
+
+
 def toolchain() -> dict | None:
     zoc = os.environ.get("ZOC", "")
     if not (zoc and Path(zoc).is_file()):

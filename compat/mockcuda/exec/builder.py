@@ -22,7 +22,7 @@ EXEC_IR=opt runs zoc's optimized IR (after the AMDGPU target's IR passes, ZLUDA'
 them) instead of its linked IR for the modules with NVIDIA's int8 m16n8k32 multiply: what a
 ZLUDA_WMMA=1 build makes of those multiplies on gfx12 is only there. The other modules keep the linked
 IR, in which this driver has its own textures and surfaces (in optimized IR they are AMD's image
-instructions).
+instructions). ZLUDA_WMMA is the loading process's (the driver sends it with each request).
 """
 from __future__ import annotations
 
@@ -179,27 +179,59 @@ def sh(cmd: list[str], log: list[str], **kw) -> subprocess.CompletedProcess:
     return p
 
 
-def build(image: bytes, only: str | None, prefix: Path, nvcuda: Path) -> list[str]:
-    """Writes prefix.dll and prefix.meta; returns the log. Raises BuildError."""
+def build(image: bytes, only: str | None, prefix: Path, nvcuda: Path, wmma: str | None = None) -> list[str]:
+    """Writes prefix.dll and prefix.meta; returns the log. Raises BuildError.
+
+    wmma: the calling process's ZLUDA_WMMA ("1" or ""), as the driver reports it; None takes the
+    builder's own environment."""
     log: list[str] = []
-    key = hashlib.sha256(image + b"\0" + (only or "").encode() + b"\0" + (LIMIT or "").encode() + b"\0" + translator_version()
-                         + os.environ.get("EXEC_FAST_MMA", "").encode() + b"\0"
-                         + os.environ.get("EXEC_IR", "").encode() + b"\0" + os.environ.get("ZLUDA_WMMA", "").encode() + b"\0"
-                         + IR_HOST_SOURCE + compiler_version()).hexdigest()
-    cached = CACHE / key[:2] / key
-    if (cached / "k.dll").exists():
-        shutil.copy2(cached / "k.dll", f"{prefix}.dll")
-        shutil.copy2(cached / "k.meta", f"{prefix}.meta")
-        return ["cached " + key]
-    if (cached / "error").exists():
-        raise BuildError((cached / "error").read_text())
+    if wmma is None:
+        wmma = os.environ.get("ZLUDA_WMMA", "")
+    wmma = "1" if wmma == "1" else ""
+    # The switch changes only modules with the int8 multiply: the others share one build, found
+    # under the key without it (whose folder records "int8" once a build has seen the multiply).
+    base = hashlib.sha256(image + b"\0" + (only or "").encode() + b"\0" + (LIMIT or "").encode() + b"\0" + translator_version()
+                          + os.environ.get("EXEC_FAST_MMA", "").encode() + b"\0"
+                          + os.environ.get("EXEC_IR", "").encode() + b"\0" + b"\0"
+                          + IR_HOST_SOURCE + compiler_version()).hexdigest()
+    with_wmma = hashlib.sha256(base.encode() + b"\0wmma").hexdigest()
+    key = with_wmma if wmma and (CACHE / base[:2] / base / "int8").exists() else base
+    ptx = None
+    for _ in range(2):
+        cached = CACHE / key[:2] / key
+        if (cached / "k.dll").exists():
+            shutil.copy2(cached / "k.dll", f"{prefix}.dll")
+            shutil.copy2(cached / "k.meta", f"{prefix}.meta")
+            return ["cached " + key]
+        if (cached / "error").exists():
+            raise BuildError((cached / "error").read_text())
+        if ptx is not None or key == with_wmma:
+            break
+        try:
+            ptx = choose_ptx(image, only, log)
+        except BuildError as e:
+            cached.mkdir(parents=True, exist_ok=True)
+            (cached / "error").write_text(str(e))
+            (cached / "log").write_text("\n".join(log))
+            raise
+        if INT8_MMA not in ptx:
+            break
+        (CACHE / base[:2] / base).mkdir(parents=True, exist_ok=True)
+        (CACHE / base[:2] / base / "int8").write_text("")
+        if not wmma:
+            break
+        key = with_wmma
     cached.mkdir(parents=True, exist_ok=True)
     try:
-        ptx = choose_ptx(image, only, log)
+        if ptx is None:
+            ptx = choose_ptx(image, only, log)
         with tempfile.TemporaryDirectory(dir=CACHE) as d:
             d = Path(d)
             (d / "m.ptx").write_text(ptx)
-            sh([common.zoc(), "--arch=gfx1201", f"--output-dir={d}/z", str(d / "m.ptx")], log)
+            env = {k: v for k, v in os.environ.items() if k != "ZLUDA_WMMA"}
+            if wmma:
+                env["ZLUDA_WMMA"] = wmma
+            sh([common.zoc(), "--arch=gfx1201", f"--output-dir={d}/z", str(d / "m.ptx")], log, env=env)
             ir = "m.opt.ll" if os.environ.get("EXEC_IR") == "opt" and INT8_MMA in ptx else "m.linked.ll"
             text, meta = ir_host.convert((d / "z" / ir).read_text())
             (d / "m.host.ll").write_text(text)
@@ -251,7 +283,7 @@ def serve(dump: Path, nvcuda: Path) -> None:
                 if fields.get("probe"):
                     status = "lazy" if is_lazy(image) else "whole"
                 else:
-                    log = build(image, fields.get("only") or None, prefix, nvcuda)
+                    log = build(image, fields.get("only") or None, prefix, nvcuda, fields.get("wmma"))
                     Path(f"{prefix}.log").write_text("\n".join(log))
                     status = "ok"
             except BuildError as e:

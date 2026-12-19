@@ -140,8 +140,9 @@ def case_performance(out: Path, a) -> dict:
 def case_matrix(out: Path, a) -> dict:
     """The hardware test's matrix stage: each model in a worker without ZLUDA_WMMA and in one with
     it, outputs compared byte for byte. Under the mock HIP runtime (compat/mockhip) the second
-    worker's ZLUDA compiles NVIDIA's int8 modules with RDNA4's matrix instructions; the executing
-    driver builds kernels itself, so there both ways run the same code."""
+    worker's ZLUDA compiles NVIDIA's int8 modules with RDNA4's matrix instructions. The executing
+    driver builds each module with the loading worker's ZLUDA_WMMA; run it with EXEC_IR=opt, or
+    both workers run the linked IR, which the switch does not change."""
     from openbroadcast.validation import runner
     runner.MATRIX_CALLS = max(1, a.frames)
     run = runner.Run(out / "matrix", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)

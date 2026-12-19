@@ -67,6 +67,9 @@ static int builder_ask(struct module *m, const char *only, int probe, char *pref
     if (only) fprintf(f, "only=%s\n", only);
     char limit[64];
     if (GetEnvironmentVariableA("ZLUDA_SHARED_MEMORY_LIMIT", limit, sizeof limit)) fprintf(f, "limit=%s\n", limit);
+    /* the calling process's matrix switch (ZLUDA patch 0014), so two workers can differ in it */
+    char wmma[16];
+    fprintf(f, "wmma=%s\n", GetEnvironmentVariableA("ZLUDA_WMMA", wmma, sizeof wmma) && wmma[0] == '1' && !wmma[1] ? "1" : "");
     if (probe) fprintf(f, "probe=1\n");
     fclose(f);
     MoveFileA(tmp, req);

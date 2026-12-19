@@ -147,7 +147,9 @@ module's PTX and IR).
 that multiply on RDNA4 is only there. The driver then also needs RDNA4's `v_wmma` (by the matrix
 probe's tables), `readlane` and AMD's hidden kernel arguments, and the converter keeps private
 addresses, which that IR holds in 32 bits, as offsets from the function's frame. The other modules
-keep the linked IR, in which the driver has its own textures and surfaces.
+keep the linked IR, in which the driver has its own textures and surfaces. Each module is built
+with the `ZLUDA_WMMA` of the process that loads it (the driver passes it with the request), so the
+hardware test's matrix stage, whose two workers differ only in it, compares the two paths here too.
 
 ### What a pass here means, and what it does not
 
