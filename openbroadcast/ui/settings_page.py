@@ -128,6 +128,11 @@ class SettingsPage(QWidget):
         su = QPushButton(tr("Run setup…"))
         su.clicked.connect(self.showSetup.emit)
         en.row("Compatibility setup", su, "Detects your GPU and drivers and prepares what NVIDIA's runtime needs.")
+        en.row("RDNA4 matrix instructions", self._switch(
+            s.get("zluda_rdna4_matrix", False), lambda on: engine.state.update_settings(zluda_rdna4_matrix=on)),
+            "Experimental, Radeon RX 9000 only: NVIDIA's int8 models (video noise removal first) use the GPU's "
+            "matrix instructions instead of emulating NVIDIA's. The first use compiles those models again, "
+            "which takes a few minutes. Applies after restart; the hardware test compares both ways.")
         tv = QPushButton(tr("Test on this GPU…"))
         tv.clicked.connect(self.showValidation.emit)
         en.row("Hardware test", tv, "Checks the compatibility layer, the translator and NVIDIA's models on this GPU, "

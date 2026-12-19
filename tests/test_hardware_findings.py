@@ -245,9 +245,12 @@ def test_the_worker_is_launched_with_nvidias_log_and_optionally_zludas_trace(mon
     assert spec.command[1:3] == ["--zluda-trace", "--"] and spec.env["ZLUDA_LOG_DIR"] == str(trace)
     assert spec.env["ZLUDA_CHECK_LAUNCHES"] == "1"
     assert trace.is_dir()
+    assert "ZLUDA_WMMA" not in spec.env                      # RDNA4's matrix instructions: off unless chosen
+    spec = runtime_env.launch_spec({"zluda_rdna4_matrix": True})
+    assert spec.env["ZLUDA_WMMA"] == "1"
     monkeypatch.setenv("OPENBROADCAST_GPU_VENDOR", "nvidia")             # NVIDIA GPUs: no ZLUDA, still the log
-    spec = runtime_env.launch_spec({"zluda_trace": str(trace)})
-    assert spec.via == "direct" and "OPENBROADCAST_NVAFX_LOG" in spec.env
+    spec = runtime_env.launch_spec({"zluda_trace": str(trace), "zluda_rdna4_matrix": True})
+    assert spec.via == "direct" and "OPENBROADCAST_NVAFX_LOG" in spec.env and "ZLUDA_WMMA" not in spec.env
 
 
 # -- ZLUDA's trace, summarised for sharing --------------------------------------------------------

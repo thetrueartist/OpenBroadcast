@@ -13,6 +13,9 @@ Stages, each recorded in <run>/state.json as soon as it finishes, so a run that 
   performance   how fast NVIDIA's effects run as the application uses them, at 720p and 1080p, in a
                 worker that records nothing: the checks above run with every launch waited for when
                 CUDA calls are recorded, which makes them several times slower than real use
+  matrix        NVIDIA's models with RDNA4's matrix instructions for their int8 multiplies (the
+                setting "RDNA4 matrix instructions", ZLUDA_WMMA) and without: the same output byte
+                for byte, and how long a call takes each way
   report        report.md and results.json, and an export with personal details removed
 
 GPU utilisation and VRAM are sampled during the GPU stages (Windows performance counters). Nothing
@@ -44,7 +47,7 @@ from ..core.paths import data_dir, logs_dir
 
 log = get_logger("validation")
 
-STAGES = ("environment", "gpu", "translator", "inference", "combined", "performance", "report")
+STAGES = ("environment", "gpu", "translator", "inference", "combined", "performance", "matrix", "report")
 #: Kernels of the translator's test corpus whose expected output is wrong, for the translator build
 #: (its commit) the corpus belongs to: {kernel: (how its difference reads, why the corpus is wrong)}.
 #: A kernel is put down to the corpus only when it differs in exactly that way; anything else it
@@ -95,6 +98,10 @@ _DIAGNOSTIC_ENV = ("ZLUDA_CHECK_LAUNCHES", "ZLUDA_LOG_DIR")
 PROFILE_FRAMES = 20
 PROFILE_SETTLE = 1.2
 _PROFILE_ENV = "ZLUDA_PROFILE_LAUNCHES"
+#: RDNA4's matrix instructions for NVIDIA's int8 multiplies (ZLUDA patch 0014), and the calls of each
+#: case the matrix stage times each way, after the one that loads the model
+_MATRIX_ENV = "ZLUDA_WMMA"
+MATRIX_CALLS = 10
 _PROFILE_LOG = "ZLUDA_SASS_TRANSLATOR_LOG"
 
 
@@ -773,6 +780,119 @@ class Run:
             return {"status": "fail", "summary": f"the probe ended with exit code {p.returncode} and no result"
                     + (": " + " | ".join(tail) if tail else "")}
 
+    def _stage_matrix(self) -> dict:
+        return self._sampled("matrix", self._matrix)
+
+    def _matrix(self) -> dict:
+        """NVIDIA's models in a worker with RDNA4's matrix instructions for their int8 multiplies
+        and in one without, each case the same input both ways: the output must be the same byte
+        for byte (the multiplies are of integers, exact either way), and the time a call takes says
+        what the instructions give. On a GPU that is not RDNA4 ZLUDA ignores the setting, and both
+        ways run the same code. The first call each way loads the model; with the instructions on,
+        the first time, that compiles NVIDIA's int8 models again (minutes) and is not timed."""
+        from ..nvidia import afx_runtime_dir, ar_runtime_dir, vfx_runtime_dir
+        from ..nvidia.worker.client import ARProxy, AudioProxy, VideoProxy, WorkerClient, WorkerError
+        from . import quality as q
+        s = self.settings
+        rts = {"afx": afx_runtime_dir(s.get("nvidia_afx_dir") or None),
+               "vfx": vfx_runtime_dir(s.get("nvidia_vfx_dir") or None),
+               "ar": ar_runtime_dir(s.get("nvidia_ar_dir") or None)}
+        frame = _test_frame()
+        large = _test_frame(*PERFORMANCE_SIZES[1])
+        small = _test_frame(640, 360)
+        clean = q.read(q.CLEAN)[:48000 * 3]
+        noisy = q.mix(clean, "pink", 5.0, seed=1)
+        cases = []
+        if rts["vfx"]:
+            cases += [("denoise_720p", "vfx", lambda p: p.denoise(frame, 1.0)),
+                      (f"denoise_{large.shape[0]}p", "vfx", lambda p: p.denoise(large, 1.0)),
+                      ("matte", "vfx", lambda p: p.matte(frame)),
+                      ("superres", "vfx", lambda p: p.superres(small, 2.0, 1))]
+        if rts["ar"]:
+            cases += [("face_boxes", "ar", lambda p: p.face_boxes(frame)),
+                      ("eye_contact", "ar", lambda p: p.eye_contact(frame))]
+        if rts["afx"]:
+            def audio(p):
+                return np.concatenate([_answered(lambda i=i: p.process(noisy[i:i + 480]))
+                                       for i in range(0, len(noisy) - 480 + 1, 480)])
+            cases.append(("audio_noise_removal", "afx", audio))
+        if not cases:
+            return {"status": "skipped", "summary": "none of NVIDIA's runtimes is set up", "details": {}}
+        if self.client is not None:
+            self.client.stop()
+            self.client = None
+        runs: dict = {"emulated": {}, "matrix": {}}
+        fake = False
+        for way in runs:
+            client = None
+            proxies: dict = {}
+            try:
+                spec = self._quiet_spec()
+                spec.env = {k: v for k, v in spec.env.items() if k != _MATRIX_ENV}
+                if way == "matrix":
+                    spec.env[_MATRIX_ENV] = "1"
+                client = WorkerClient(spec, self.root / f"worker-{way}.log")
+                client.start(timeout=300)
+                fake = fake or bool(client.hello.get("fake"))
+                for name, rt, call in cases:
+                    try:
+                        if rt not in proxies:
+                            proxies[rt] = (VideoProxy(client, str(rts["vfx"])) if rt == "vfx" else
+                                           ARProxy(client, str(rts["ar"])) if rt == "ar" else
+                                           AudioProxy(client, "noise_removal", str(rts["afx"])))
+                            if rt == "afx":
+                                proxies[rt].configure({"strength": 1.0})
+                        p = proxies[rt]
+                        t = time.perf_counter()
+                        out = call(p)
+                        first = (time.perf_counter() - t) * 1000
+                        ms = []
+                        for _ in range(1 if rt == "afx" else MATRIX_CALLS):
+                            t = time.perf_counter()
+                            again = call(p)
+                            ms.append((time.perf_counter() - t) * 1000)
+                        runs[way][name] = {"out": out, "again": again, "first_ms": round(first, 1),
+                                           "timing": _timings(ms)}
+                    except WorkerError as e:
+                        runs[way][name] = {"error": str(e)}
+                        if not client.alive():
+                            raise
+            except WorkerError as e:
+                for name, _, _ in cases:
+                    runs[way].setdefault(name, {"error": str(e)})
+            finally:
+                for p in proxies.values():
+                    try:
+                        p.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if client is not None:
+                    client.stop()
+        details: dict = {}
+        for name, _, _ in cases:
+            e, m = runs["emulated"].get(name, {}), runs["matrix"].get(name, {})
+            if "error" in e or "error" in m:
+                details[name] = {"status": "fail", "why": "; ".join(
+                    f"{way}: {r['error']}" for way, r in (("emulated", e), ("matrix", m)) if "error" in r)}
+                continue
+            same = _same_output(e["out"], m["out"])
+            steady = _same_output(e["out"], e["again"]) and _same_output(m["out"], m["again"])
+            pe, pm = e["timing"]["p50_ms"], m["timing"]["p50_ms"]
+            details[name] = {"status": "not_hardware" if fake else ("pass" if same else "fail"),
+                             "same_output": same, "repeatable": steady,
+                             "emulated": {"p50_ms": pe, "first_ms": e["first_ms"]},
+                             "matrix": {"p50_ms": pm, "first_ms": m["first_ms"]},
+                             "speedup": round(pe / pm, 2) if pm else None}
+        ran = list(details.values())
+        status = ("not_hardware" if fake else "fail" if any(r["status"] != "pass" for r in ran) else "pass")
+        n_same = sum(1 for r in ran if r.get("same_output"))
+        dn = details.get("denoise_720p") or {}
+        summary = f"{n_same}/{len(ran)} outputs the same byte for byte"
+        if dn.get("speedup"):
+            summary += (f"; video noise removal at 720p {dn['emulated']['p50_ms']} ms emulated, "
+                        f"{dn['matrix']['p50_ms']} ms with the matrix instructions")
+        return {"status": status, "summary": summary, "details": details}
+
     def _stage_report(self) -> dict:
         write_report(self.root, self.state)
         return {"status": "pass", "summary": str(self.root / "report.md")}
@@ -855,6 +975,16 @@ def _test_frame(w: int = 1280, h: int = 720) -> np.ndarray:
     rng = np.random.default_rng(5)
     f[m] = rng.integers(120, 230, (int(m.sum()), 3), dtype=np.uint8)
     return f
+
+
+def _same_output(a, b) -> bool:
+    """Two outputs of a model the same to the bit: arrays of the same shape, type and bytes, or the
+    same list (face boxes)."""
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and all(
+            _same_output(np.asarray(x), np.asarray(y)) for x, y in zip(a, b))
+    a, b = np.asarray(a), np.asarray(b)
+    return a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
 
 
 def _frame_case(fn, frame: np.ndarray, name: str, fake: bool, save: Optional[Path]) -> dict:
@@ -1020,6 +1150,28 @@ def write_report(root: Path, state: dict) -> Path:
                              f"{'x'.join(map(str, r.get('grid') or []))} | {'x'.join(map(str, r.get('block') or []))} | "
                              f"{r['launches']:g} | {r['wait_ms']:g} | {r['call_ms']:g} |")
             lines.append("")
+    mx = st.get("matrix") or {}
+    if mx.get("details"):
+        lines += ["## RDNA4 matrix instructions", "",
+                  "Each of NVIDIA's models with the setting \"RDNA4 matrix instructions\" off (ZLUDA emulates "
+                  "NVIDIA's int8 multiply) and on (the GPU's own matrix instructions do it), the same input both "
+                  "ways. The output must be the same byte for byte. On a GPU that is not RDNA4 both ways run the "
+                  f"same code. {STATUS_TEXT.get(mx.get('status'), mx.get('status'))}: {mx.get('summary', '')}.", "",
+                  "| Case | Result | Same output | Off p50 ms | On p50 ms | Speed-up | First call off / on ms |",
+                  "|---|---|---|---|---|---|---|"]
+        for k, v in mx["details"].items():
+            if k == "gpu":
+                continue
+            if "emulated" not in v:
+                lines.append(f"| {k} | {STATUS_TEXT.get(v.get('status'), v.get('status'))} | | | | | "
+                             f"{str(v.get('why', '')).replace('|', '/')[:300]} |")
+                continue
+            lines.append(f"| {k} | {STATUS_TEXT.get(v.get('status'), v.get('status'))} | "
+                         f"{'yes' if v.get('same_output') else 'NO'}"
+                         f"{'' if v.get('repeatable', True) else ' (a model gave two outputs for one input)'} | "
+                         f"{v['emulated']['p50_ms']} | {v['matrix']['p50_ms']} | {v.get('speedup', '')} | "
+                         f"{v['emulated']['first_ms']} / {v['matrix']['first_ms']} |")
+        lines.append("")
     for name in ("inference", "combined"):
         d = (st.get(name) or {}).get("details") or {}
         if d:

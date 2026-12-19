@@ -10,6 +10,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from openbroadcast.nvidia.worker.client import LaunchSpec, default_command
@@ -554,6 +555,80 @@ def test_the_performance_stage_times_what_a_user_switches_on(tmp_path, setup, mo
     state = {"app": "x", "started": "now", "stages": {"performance": res}}
     report = runner.write_report(tmp_path / "run", state).read_text()
     assert "## performance" in report and "| background_blur_180p | not hardware evidence" in report
+
+
+def _matrix_run(tmp_path, setup, monkeypatch, setting_on: bool):
+    """The matrix stage with the stand-in worker, recording each worker's environment."""
+    from openbroadcast.nvidia.worker import client as wc
+    monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((320, 180), (480, 270)))
+    monkeypatch.setattr(runner, "MATRIX_CALLS", 2)
+    monkeypatch.setattr(runner, "_test_frame", lambda w=320, h=180: np.zeros((h, w, 3), np.uint8) + 60)
+    envs = []
+    start = wc.WorkerClient.start
+
+    def recorded(self, *a, **k):
+        envs.append(dict(self.launch.env))
+        return start(self, *a, **k)
+    monkeypatch.setattr(wc.WorkerClient, "start", recorded)
+
+    def launch():
+        spec = _spec()
+        # the application's worker, as started with the setting on
+        env = {**spec.env, "ZLUDA_WMMA": "1"} if setting_on else spec.env
+        return LaunchSpec(spec.command, env, spec.cwd)
+    r = runner.Run(tmp_path / "run", setup, lambda m: None, launch=launch)
+    return r, r._matrix(), envs
+
+
+@pytest.mark.parametrize("setting_on", [False, True])
+def test_the_matrix_stage_runs_each_model_with_and_without_rdna4s_matrix_instructions(
+        tmp_path, setup, monkeypatch, setting_on):
+    """One worker without ZLUDA_WMMA and one with it, whatever the setting is; every case's output
+    compared byte for byte and timed both ways. The stand-in's figures are not hardware evidence."""
+    r, res, envs = _matrix_run(tmp_path, setup, monkeypatch, setting_on)
+    assert [e.get("ZLUDA_WMMA") for e in envs] == [None, "1"]
+    assert res["status"] == "not_hardware"
+    d = res["details"]
+    assert set(d) >= {"denoise_720p", "denoise_270p", "matte", "superres", "audio_noise_removal"}
+    assert "eye_contact" not in d                                  # no AR runtime in this set-up
+    for v in d.values():
+        assert v["status"] == "not_hardware" and v["same_output"] and v["repeatable"]
+        assert v["emulated"]["p50_ms"] >= 0 and v["matrix"]["p50_ms"] >= 0
+    assert res["summary"].startswith(f"{len(d)}/{len(d)} outputs the same byte for byte")
+    report = runner.write_report(tmp_path / "run", {"app": "x", "started": "now", "stages": {"matrix": res}}).read_text()
+    assert "## RDNA4 matrix instructions" in report and "| denoise_720p | not hardware evidence (test stand-in) | yes |" in report
+
+
+def test_a_model_whose_output_changes_with_the_matrix_instructions_fails_the_stage(tmp_path, setup, monkeypatch):
+    real = runner._same_output
+    calls = []
+
+    def differs_between_ways(a, b):
+        calls.append(1)
+        # the first comparison of each case is the two ways', the others each way with itself
+        return False if len(calls) % 3 == 1 else real(a, b)
+    monkeypatch.setattr(runner, "_same_output", differs_between_ways)
+    monkeypatch.setenv("OPENBROADCAST_WORKER_FAKE", "1")
+    r, res, _ = _matrix_run(tmp_path, setup, monkeypatch, False)
+    # the stand-in is never hardware evidence, so check the verdict the stage would give on a GPU
+    assert all(not v["same_output"] for v in res["details"].values())
+    report = runner.write_report(tmp_path / "run", {"app": "x", "started": "now", "stages": {"matrix": res}}).read_text()
+    assert "| denoise_720p | not hardware evidence (test stand-in) | NO |" in report
+
+
+def test_outputs_are_the_same_only_to_the_bit():
+    a = np.arange(12, dtype=np.float32).reshape(3, 4)
+    assert runner._same_output(a, a.copy())
+    b = a.copy()
+    b[1, 2] = np.nextafter(b[1, 2], np.float32(100))
+    assert not runner._same_output(a, b)                            # one unit in the last place
+    assert not runner._same_output(a, a.astype(np.float64))         # the same values in another type
+    assert not runner._same_output(a, a.reshape(4, 3))
+    assert runner._same_output([[1, 2, 3, 4]], [[1, 2, 3, 4]]) and not runner._same_output([[1, 2, 3, 4]], [])
+
+
+def test_the_matrix_stage_is_a_stage_of_its_own_before_the_report():
+    assert runner.STAGES[-2:] == ("matrix", "report")
 
 
 @pytest.mark.parametrize("single", [False, True])

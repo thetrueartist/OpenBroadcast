@@ -147,6 +147,10 @@ def launch_spec(settings: dict) -> LaunchSpec:
         "ZLUDA_SASS_TRANSLATOR_LOG": str(logs / "translator.jsonl"),
         "SASSLIFT_CACHE_DIR": str(cache),
     })
+    if settings.get("zluda_rdna4_matrix"):
+        # RDNA4's matrix instructions for NVIDIA's int8 multiplies (patch 0014); ZLUDA ignores it on
+        # other GPUs. Its compiled modules are kept apart from the others'.
+        env["ZLUDA_WMMA"] = "1"
     nvd = nvdisasm_path(settings)
     if nvd is not None:
         env["SASSLIFT_NVDISASM"] = str(nvd)

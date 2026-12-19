@@ -434,5 +434,7 @@
  "Only on an AMD GPU. The trace itself stays on this computer.": "Nur mit einer AMD-GPU. Der Trace selbst bleibt auf diesem Computer.",
  "LOADING": "LÄDT",
  "NVIDIA's model is loading ({reason}). The effect starts when it is ready.": "NVIDIAs Modell wird geladen ({reason}). Der Effekt startet, sobald es bereit ist.",
- "NVIDIA's model is loading ({reason}). Until it is ready: OpenBroadcast ({detail})": "NVIDIAs Modell wird geladen ({reason}). Bis dahin: OpenBroadcast ({detail})"
+ "NVIDIA's model is loading ({reason}). Until it is ready: OpenBroadcast ({detail})": "NVIDIAs Modell wird geladen ({reason}). Bis dahin: OpenBroadcast ({detail})",
+ "RDNA4 matrix instructions": "RDNA4-Matrixbefehle",
+ "Experimental, Radeon RX 9000 only: NVIDIA's int8 models (video noise removal first) use the GPU's matrix instructions instead of emulating NVIDIA's. The first use compiles those models again, which takes a few minutes. Applies after restart; the hardware test compares both ways.": "Experimentell, nur Radeon RX 9000: NVIDIAs int8-Modelle (vor allem die Video-Rauschentfernung) nutzen die Matrixbefehle der GPU, statt NVIDIAs nachzubilden. Beim ersten Mal werden diese Modelle neu kompiliert, was einige Minuten dauert. Gilt nach einem Neustart; der Hardwaretest vergleicht beide Wege."
 }

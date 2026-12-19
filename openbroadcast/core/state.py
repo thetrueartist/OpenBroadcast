@@ -64,6 +64,10 @@ DEFAULT_SETTINGS = {
     # loading a model for one does not hold up the others. True puts them back in one process (the
     # arrangement up to 1.1.21); read when the application starts. Not in the interface.
     "nvidia_single_worker": False,
+    # Radeon RX 9000 (RDNA4): NVIDIA's int8 tensor-core multiplies run on the GPU's own matrix
+    # instructions instead of ZLUDA's emulation of them (ZLUDA_WMMA, compat/zluda-patches 0014).
+    # Experimental; read when NVIDIA's workers start; no effect on other GPUs.
+    "zluda_rdna4_matrix": False,
 }
 
 
