@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Thirteen patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Fourteen patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -18,9 +18,56 @@ git -C ZLUDA apply ../compat/zluda-patches/0010-compiled-modules-are-kept-for-th
 git -C ZLUDA apply ../compat/zluda-patches/0011-the-kept-translation-and-the-shared-memory-limit.patch
 git -C ZLUDA apply ../compat/zluda-patches/0012-float-modes.patch
 git -C ZLUDA apply ../compat/zluda-patches/0013-the-cache-waits-for-another-process.patch
+git -C ZLUDA apply ../compat/zluda-patches/0014-rdna4-matrix-instructions.patch
 ```
 
+0014 also changes ZLUDA's LLVM (`ext/llvm-project`, a submodule); `git apply` in the ZLUDA checkout
+patches it, and the build script resets the submodules first.
+
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0014: RDNA4's matrix instructions for NVIDIA's int8 multiply (experimental, off by default)
+
+NVIDIA's int8 TensorRT kernels (video noise removal's convolutions above all: 34 of its 43 ms a
+720p frame on an RX 9070 XT) multiply with `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`.
+ZLUDA's GPU library emulates it lane by lane on RDNA4: four dot products and a gather of rows and
+columns from other lanes for every output, and the gathered values fill the registers. With
+`ZLUDA_WMMA=1`, on a gfx12 GPU and nowhere else, ZLUDA's compiler (llvm_zluda) replaces every call to
+that library function with a declaration that ZLUDA's LLVM lowers to `v_wmma_i32_16x16x16_iu8`
+(`CombineMMAGfx12.cpp`; the layouts in `LowerMatrixConversions.cpp`, as OpenBroadcast's matrix
+probe read them off an RX 9070 XT and confirmed with a multiply of random matrices):
+
+* two of NVIDIA's multiplies that share A are one pair of RDNA4's 16x16x16 multiplies, one over each
+  half of k. Pairs are found across basic blocks (NVIDIA's code puts bounds checks that trap between
+  its multiplies): the earlier is moved to the later when it dominates it, every path from it
+  reaches the later or traps, and what uses its result before then can wait;
+* a multiply whose accumulator is a pair's result pairs with the one that continues the pair's
+  other half, so the accumulator stays in RDNA4's layout from one pair to the next;
+* eight 32-bit phis that take the eight lanes of one 16x16 tile become one phi of the tile, also
+  where the code clears every lane against zero on one condition: a loop converts its accumulators
+  when it is entered and when it is left, not every iteration. A conversion back that only code
+  after the loop needs is made after the loop;
+* A's and B's conversions are made once for all the pairs that use them; a multiply without a
+  partner is made on its own with zero for the missing half.
+
+Off, nothing changes: the compiled code of the two Denoising modules with the most int8 multiplies
+is the same bytes as with 0013. The key of a kept module holds the setting only when it is on. The
+sources of ZLUDA's LLVM passes are now part of the compiler stamp (0010), so every model is
+compiled again once after the update.
+
+Checked without a GPU: test kernels shaped as NVIDIA's (pairs across trapping checks, a second
+k-step in another order, accumulators from two different pairs, cleared accumulators) executed lane
+by lane against `mma.sync` as the PTX ISA lays it out (`compat/matrix_probe/wmma_check.py`); thirteen
+deliberate errors in the pass each caught. NVIDIA's hot Denoising convolution, one launch of 3,600
+blocks at 720p, executed on a CPU from ZLUDA's optimized IR (`compat/mockcuda`, `EXEC_IR=opt`): every
+byte of memory after it the same with the setting on and off. All 44 modules of the three runtimes
+with the multiply compile with it on; in the hot kernel's main loop 4,036 instructions become 830
+(1,024 dot products and 480 lane permutes to 32 `v_wmma` and 176 permutes; spill accesses 907 to 1),
+and most kernels' loops are a fifth to a half of what they were.
+
+Not covered: the other integer forms (`m16n8k16`, `m8n8k16`, `.satfinite`) and the f16 multiplies,
+which keep the library's code. None of this is GPU evidence until the hardware test's matrix stage
+has run on an RDNA4 GPU: OpenBroadcast's setting "RDNA4 matrix instructions" sets the variable.
 
 ## 0013: the cache of compiled code waits for another process
 

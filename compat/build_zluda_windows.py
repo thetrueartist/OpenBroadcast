@@ -135,6 +135,9 @@ def main() -> int:
     run(["git", "reset", "--hard", ZLUDA_COMMIT], cwd=src)
     run(["git", "clean", "-fd"], cwd=src)  # files added by a previous patch application (target/ is ignored)
     run(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=src)
+    # and inside the submodules: 0014 patches ZLUDA's LLVM, and a checkout kept from an earlier
+    # build (the workflow's cache) still has that build's version of it
+    run(["git", "submodule", "foreach", "--recursive", "git reset --hard --quiet && git clean -fd --quiet"], cwd=src)
     run(["git", "lfs", "pull"], cwd=src)
     for patch in patches:
         run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=src)
