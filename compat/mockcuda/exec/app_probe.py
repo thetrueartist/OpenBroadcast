@@ -12,6 +12,7 @@ OPENBROADCAST_NVIDIA_AFX, _VFX and _AR; the CUDA driver is whatever nvcuda.dll t
 Cases:
     hwtest     the hardware test's gpu, inference and combined stages (openbroadcast.validation.runner)
     performance  the hardware test's performance stage: what a user switches on, at 720p and 1080p
+    matrix     the hardware test's matrix stage: each model with and without ZLUDA_WMMA, the same bytes
     audio      each audio model through its proxy: loaded, a second of noise processed, closed
     effects    every method of the video and AR proxies on a photo, each output saved as a PNG
     pipeline   the video runner in NVIDIA only mode with the effect sets a user can switch on, and
@@ -134,6 +135,26 @@ def case_performance(out: Path, a) -> dict:
                              if v.get("kernels") else {})}), flush=True)
     return {"ok": bool(d) and all(v.get("status") == "pass" for k, v in d.items() if k not in info),
             "summary": res.get("summary")}
+
+
+def case_matrix(out: Path, a) -> dict:
+    """The hardware test's matrix stage: each model in a worker without ZLUDA_WMMA and in one with
+    it, outputs compared byte for byte. Under the mock HIP runtime (compat/mockhip) the second
+    worker's ZLUDA compiles NVIDIA's int8 modules with RDNA4's matrix instructions; the executing
+    driver builds kernels itself, so there both ways run the same code."""
+    from openbroadcast.validation import runner
+    runner.MATRIX_CALLS = max(1, a.frames)
+    run = runner.Run(out / "matrix", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)
+    res = run._matrix()
+    (out / "matrix").mkdir(parents=True, exist_ok=True)
+    (out / "matrix" / "results.json").write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+    runner.write_report(out / "matrix", {"app": "offline", "started": "", "stages": {"matrix": res}})
+    d = res.get("details") or {}
+    for k, v in d.items():
+        print(json.dumps({"case": "matrix", "step": k, "ok": v.get("status") == "pass",
+                          **{x: v.get(x) for x in ("status", "same_output", "repeatable", "emulated", "matrix", "why")
+                             if v.get(x) is not None}}), flush=True)
+    return {"ok": bool(d) and all(v.get("status") == "pass" for v in d.values()), "summary": res.get("summary")}
 
 
 def case_effects(out: Path, a) -> dict:
@@ -449,7 +470,7 @@ def case_service(out: Path, a) -> dict:
     return res
 
 
-CASES = {"hwtest": case_hwtest, "performance": case_performance, "audio": case_audio, "effects": case_effects,
+CASES = {"hwtest": case_hwtest, "performance": case_performance, "matrix": case_matrix, "audio": case_audio, "effects": case_effects,
          "pipeline": case_pipeline, "service": case_service}
 
 

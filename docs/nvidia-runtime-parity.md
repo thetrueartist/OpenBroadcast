@@ -213,6 +213,35 @@ Every step as in the run of the previous build.
   `--shared-in-global`: nine of nine forced runs launched their variant. With the build of 1.1.21,
   one of nine.
 
+## Offline runs of 1.1.27 [X]
+
+ZLUDA patch 0014 adds a path for NVIDIA's int8 multiply (`mma.sync` m16n8k32) on RDNA4's matrix
+instructions, off unless the setting "RDNA4 matrix instructions" (`ZLUDA_WMMA=1`) is on. Two
+questions: with it off, is the compiled code what it was; with it on, do NVIDIA's models compute
+the same.
+
+**Off.** The 325 modules of the three runtimes that ZLUDA's hook keeps, as the translator gives
+them (the translator does not change), compiled for gfx1201 by ZLUDA without 0014 and with it: all
+compile; 324 give the same GPU code byte for byte; the other gives the same assembly, and its
+object code differs between two compiles by the compiler without 0014 too (LLVM's code generation
+is not the same every time for it). The translator's corpus on a CPU through the new compiler: 104
+of 104.
+
+**On.** The 44 modules with the multiply compile. NVIDIA's hot int8 convolution of Denoising
+(`..._tilesize256x32x64_stage4_warpsize4x1x1_g1_tensor16x8x32_t1r3s3_linkable...`), one launch of
+3,600 blocks on the 720p portrait, executed by the CPU driver from ZLUDA's optimized IR
+(`compat/mockcuda`, `EXEC_IR=opt`): every byte of the 479 MiB of memory after it is the same with
+the setting on and off, and the same as from the linked IR. Denoising end to end (38 launches, the
+int8 modules from optimized IR with the setting on): the picture is the same bytes as without it.
+The six test kernels of `compat/matrix_probe/wmma_check.py` give `mma.sync`'s results lane for lane,
+and thirteen deliberate errors in the pass each make one of them fail.
+
+What the compiled code holds (static counts, gfx1201): in the hot convolution's main loop 4,036
+instructions become 830, its 1,024 dot products and 480 lane permutes 32 `v_wmma` and 176 permutes,
+its 907 spill accesses 1. Of the other int8 kernels, most loops are a fifth to a half of what they
+were; the conversions into and out of RDNA4's layout happen once a tile, outside the loop. No
+timing: that needs the GPU, and the hardware test's matrix stage measures it both ways.
+
 ## Hardware run of 1.1.19 [H]
 
 RX 9070 XT, driver 32.0.32015.7029, Windows 11, 14 December 2026: the application's own hardware
