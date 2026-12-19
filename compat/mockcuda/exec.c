@@ -611,6 +611,20 @@ ZL unsigned long long zlrt_ockl_get_num_groups(unsigned d) { return d < 3 ? X.nc
 ZL unsigned long long zlrt_ockl_get_global_size(unsigned d) { return d < 3 ? (unsigned long long)X.nctaid[d] * X.ntid[d] : 1; }
 ZL unsigned long long zlrt_ockl_get_global_id(unsigned d) { return d < 3 ? (unsigned long long)X.ctaid[d] * X.ntid[d] + X.cur->tid[d] : 0; }
 ZL unsigned zlrt_ockl_lane_u32(void) { return X.cur->lin & 31; }
+/* llvm.amdgcn.implicitarg.ptr, in ZLUDA's optimized IR only (builder.py EXEC_IR=opt): AMD's hidden
+ * kernel arguments as code object v5 lays them out. The block counts and sizes of the launch, no
+ * remainders (a CUDA grid is whole blocks), and zero for the rest (printf, hostcall and heap buffers,
+ * which a kernel reaches only through calls this driver does not have). */
+ZL void *zlrt_amdgcn_implicitarg_ptr(void) {
+    static unsigned char hidden[256];
+    for (int d = 0; d < 3; d++) {
+        unsigned count = X.nctaid[d], size = X.ntid[d];
+        memcpy(hidden + 4 * d, &count, 4);
+        unsigned short s16 = (unsigned short)size;
+        memcpy(hidden + 12 + 2 * d, &s16, 2);
+    }
+    return hidden;
+}
 ZL unsigned zlrt_amdgcn_workitem_id_x(void) { return X.cur->tid[0]; }
 ZL unsigned zlrt_amdgcn_workitem_id_y(void) { return X.cur->tid[1]; }
 ZL unsigned zlrt_amdgcn_workitem_id_z(void) { return X.cur->tid[2]; }
@@ -662,6 +676,11 @@ static unsigned long long first_lane(unsigned long long v) {
     return v;
 }
 ZL unsigned zlrt_amdgcn_readfirstlane_i32(unsigned v) { return (unsigned)first_lane(v); }
+/* V_READLANE: lane `lane`'s value, for every lane (in optimized IR) */
+ZL unsigned zlrt_amdgcn_readlane_i32(unsigned v, unsigned lane) {
+    rendezvous(v);
+    return (unsigned)lane_value(lane);
+}
 ZL unsigned long long zlrt_amdgcn_readfirstlane_i64(unsigned long long v) { return first_lane(v); }
 /* mma.sync with 8-bit integers, in one exchange (MOCKCUDA fast path: the builder substitutes it for
  * ZLUDA's implementation, which does the same through fourteen lane exchanges; both were checked
@@ -688,6 +707,33 @@ ZL void zlrt_mma_s8(int shape, int sat, const unsigned *a, const unsigned *b, co
         }
         if (sat) acc = acc > 2147483647LL ? 2147483647LL : (acc < -2147483647LL - 1 ? -2147483647LL - 1 : acc);
         d[i] = (unsigned)acc;
+    }
+}
+
+/* V_WMMA_I32_16X16X16_IU8 as RDNA4 (gfx12) has it, wave32, as OpenBroadcast's matrix probe read it
+ * off an RX 9070 XT and confirmed with a multiply of random matrices: A's lane L holds row L % 16,
+ * k = 8 * (L / 16) + byte (two registers); B's lane L column L % 16, the same k; C and D lane L column
+ * L % 16, register j row 8 * (L / 16) + j. sa, sb: A, B signed; clamp saturates D. */
+ZL void zlrt_wmma_iu8(int sa, int sb, int clamp, const unsigned *a, const unsigned *b, const unsigned *c, unsigned *d) {
+    struct xthread *t = X.cur;
+    unsigned lane = t->lin & 31, col = lane & 15, half = lane >> 4;
+    memcpy(t->frag, a, 8);
+    memcpy(t->frag + 4, b, 8);
+    t->has_frag = 1;
+    rendezvous(0);
+    if (X.snap_mask != 0xFFFFFFFFu) X.inactive_reads++;
+    for (unsigned j = 0; j < 8; j++) {
+        unsigned row = 8 * half + j;
+        long long acc = (int)c[j];
+        for (unsigned k = 0; k < 16; k++) {
+            unsigned al = row + 16 * (k / 8), bl = col + 16 * (k / 8), byte = k % 8;
+            unsigned aw = X.fsnap[al][byte / 4] >> 8 * (byte % 4) & 0xFF;
+            unsigned bw = X.fsnap[bl][4 + byte / 4] >> 8 * (byte % 4) & 0xFF;
+            int av = sa ? (signed char)aw : (int)aw, bv = sb ? (signed char)bw : (int)bw;
+            acc += (long long)av * bv;
+        }
+        if (clamp) acc = acc > 2147483647LL ? 2147483647LL : (acc < -2147483647LL - 1 ? -2147483647LL - 1 : acc);
+        d[j] = (unsigned)acc;
     }
 }
 

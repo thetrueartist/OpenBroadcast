@@ -26,7 +26,7 @@ RUNTIME = re.compile(
 FAST_MMA = re.compile(r"__zluda_ptx_impl_mma_sync_aligned_((m8n8k16|m16n8k16|m16n8k32)_row_col_(satfinite_)?s32_s8_s8_s32"
                       r"|m16n8k16_row_col_(f32_f16_f16_f32|f16_f16_f16_f16))$")
 # runtime calls at which a thread waits for the other threads of its block or warp
-SYNC = re.compile(r"zlrt_(shared_access|mma_|amdgcn_(s_barrier|ds_bpermute|mov_dpp|update_dpp|ballot|readfirstlane|readlane|read_exec)"
+SYNC = re.compile(r"zlrt_(shared_access|mma_|wmma_|amdgcn_(s_barrier|ds_bpermute|mov_dpp|update_dpp|ballot|readfirstlane|readlane|read_exec)"
                   r"|ockl_(activelane|w[fg]red|wfany|wfall))")
 
 SHARED_BASE = 0x30000000          # exec.c maps this
@@ -51,6 +51,26 @@ define internal float @zlrt_amdgcn_fdot2(<2 x half> %a, <2 x half> %b, float %c,
   %s = fadd float %p0, %p1
   %r = fadd float %s, %c
   ret float %r
+}"""
+# V_WMMA_I32_16X16X16_IU8 as RDNA4 has it (two registers of A and B a lane): only in ZLUDA's optimized
+# IR (builder.py's EXEC_IR=opt) for gfx12 with ZLUDA_WMMA=1. The fragments go through memory to the
+# driver, which exchanges them across the wave (exec.c zlrt_wmma_iu8).
+SHIMS["zlrt_amdgcn_wmma_i32_16x16x16_iu8_v8i32_v2i32"] = """
+declare void @zlrt_wmma_iu8(i32, i32, i32, ptr, ptr, ptr, ptr)
+define internal <8 x i32> @zlrt_amdgcn_wmma_i32_16x16x16_iu8_v8i32_v2i32(i1 %sa, <2 x i32> %a, i1 %sb, <2 x i32> %b, <8 x i32> %c, i1 %clamp) {
+  %pa = alloca <2 x i32>, align 16
+  %pb = alloca <2 x i32>, align 16
+  %pc = alloca <8 x i32>, align 32
+  %pd = alloca <8 x i32>, align 32
+  store <2 x i32> %a, ptr %pa, align 16
+  store <2 x i32> %b, ptr %pb, align 16
+  store <8 x i32> %c, ptr %pc, align 32
+  %isa = zext i1 %sa to i32
+  %isb = zext i1 %sb to i32
+  %icl = zext i1 %clamp to i32
+  call void @zlrt_wmma_iu8(i32 %isa, i32 %isb, i32 %icl, ptr %pa, ptr %pb, ptr %pc, ptr %pd)
+  %d = load <8 x i32>, ptr %pd, align 32
+  ret <8 x i32> %d
 }"""
 # V_DIV_SCALE, V_DIV_FMAS and V_DIV_FIXUP together compute the correctly rounded quotient; the host's
 # division is that already, so the fixup divides and the two steps before it pass values through.
@@ -254,6 +274,55 @@ def kernel_params(line: str) -> list[tuple[int, int]]:
     return params
 
 
+PRIVATE_TO_INT = re.compile(r"^(\s*)(%[\w.$-]+) = ptrtoint ptr addrspace\(5\) (%[\w.$-]+) to i32$")
+INT_TO_PRIVATE = re.compile(r"^(\s*)(%[\w.$-]+) = inttoptr i32 (%[\w.$-]+|-?\d+) to ptr addrspace\(5\)$")
+PRIVATE_ALLOCA = re.compile(r"^\s*(%[\w.$-]+) = alloca .*addrspace\(5\)")
+
+
+def private_addresses(lines: list[str]) -> list[str]:
+    """ZLUDA's optimized IR (EXEC_IR=opt) keeps a private address in 32 bits, as the GPU's are: an
+    offset into the work-item's scratch. On the host a private object is on the fiber's stack, and
+    32 bits of its address are no address. Within a function the offsets go from its first private
+    object instead: ptrtoint gives the distance from it, inttoptr adds the offset to it."""
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("define "):
+            out.append(lines[i])
+            i += 1
+            continue
+        j = i
+        while not lines[j].startswith("}"):
+            j += 1
+        body = lines[i:j + 1]
+        i = j + 1
+        if not any(PRIVATE_TO_INT.match(l) or INT_TO_PRIVATE.match(l) for l in body):
+            out += body
+            continue
+        base = next((m.group(1) for l in body for m in [PRIVATE_ALLOCA.match(l)] if m), None)
+        if base is None:
+            raise ValueError("a private address in 32 bits in a function without private objects")
+        for l in body:
+            m = PRIVATE_TO_INT.match(l)
+            if m:
+                ind, r, p = m.groups()
+                t = "%zlp." + r[1:]                     # named: a numbered value cannot take a suffix
+                out += [f"{ind}{t}.p = ptrtoint ptr addrspace(5) {p} to i64",
+                        f"{ind}{t}.b = ptrtoint ptr addrspace(5) {base} to i64",
+                        f"{ind}{t}.d = sub i64 {t}.p, {t}.b",
+                        f"{ind}{r} = trunc i64 {t}.d to i32"]
+                continue
+            m = INT_TO_PRIVATE.match(l)
+            if m:
+                ind, r, x = m.groups()
+                t = "%zlp." + r[1:]
+                out += [f"{ind}{t}.x = sext i32 {x} to i64",
+                        f"{ind}{r} = getelementptr i8, ptr addrspace(5) {base}, i64 {t}.x"]
+                continue
+            out.append(l)
+    return out
+
+
 def convert(src: str) -> tuple[str, list[str]]:
     kernels: dict[str, list[tuple[int, int]]] = {}
     ftz: dict[str, int] = {}
@@ -262,7 +331,7 @@ def convert(src: str) -> tuple[str, list[str]]:
     shared_at: dict[str, int | None] = {}
     shared_top = 0
     out = []
-    lines = src.splitlines()
+    lines = private_addresses(src.splitlines())
     i = 0
     defined = set(re.findall(r"^define [^@]*@([\w.$]+)\(", src, re.M))
     fast = bool(os.environ.get("EXEC_FAST_MMA"))

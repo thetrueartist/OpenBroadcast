@@ -18,6 +18,11 @@ compiled to x86-64, so the driver can run the kernel on the CPU.
 Needs ZOC (the patched ZLUDA's offline compiler), clang 20, MinGW-w64 and NvidiaTranslator's Python
 package. EXEC_KEEP=<dir> keeps each module's PTX and LLVM IR; EXEC_FAST_MMA=1 runs tensor-core
 multiplies as one exchange per warp instead of ZLUDA's lane-by-lane code (mma_check.py compares them).
+EXEC_IR=opt runs zoc's optimized IR (after the AMDGPU target's IR passes, ZLUDA's matrix passes among
+them) instead of its linked IR for the modules with NVIDIA's int8 m16n8k32 multiply: what a
+ZLUDA_WMMA=1 build makes of those multiplies on gfx12 is only there. The other modules keep the linked
+IR, in which this driver has its own textures and surfaces (in optimized IR they are AMD's image
+instructions).
 """
 from __future__ import annotations
 
@@ -40,6 +45,8 @@ import ir_host  # noqa: E402
 
 CACHE = Path(os.environ.get("EXEC_CACHE") or common.work_dir() / "cache")
 LAZY_SASS_BYTES = 1 << 20
+#: the multiply that ZLUDA_WMMA changes (ZLUDA patch 0014)
+INT8_MMA = "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"
 FATBIN_MAGIC = 0xBA55ED50
 
 
@@ -177,6 +184,7 @@ def build(image: bytes, only: str | None, prefix: Path, nvcuda: Path) -> list[st
     log: list[str] = []
     key = hashlib.sha256(image + b"\0" + (only or "").encode() + b"\0" + (LIMIT or "").encode() + b"\0" + translator_version()
                          + os.environ.get("EXEC_FAST_MMA", "").encode() + b"\0"
+                         + os.environ.get("EXEC_IR", "").encode() + b"\0" + os.environ.get("ZLUDA_WMMA", "").encode() + b"\0"
                          + IR_HOST_SOURCE + compiler_version()).hexdigest()
     cached = CACHE / key[:2] / key
     if (cached / "k.dll").exists():
@@ -192,7 +200,8 @@ def build(image: bytes, only: str | None, prefix: Path, nvcuda: Path) -> list[st
             d = Path(d)
             (d / "m.ptx").write_text(ptx)
             sh([common.zoc(), "--arch=gfx1201", f"--output-dir={d}/z", str(d / "m.ptx")], log)
-            text, meta = ir_host.convert((d / "z" / "m.linked.ll").read_text())
+            ir = "m.opt.ll" if os.environ.get("EXEC_IR") == "opt" and INT8_MMA in ptx else "m.linked.ll"
+            text, meta = ir_host.convert((d / "z" / ir).read_text())
             (d / "m.host.ll").write_text(text)
             sh(["clang-20", "--target=x86_64-w64-windows-gnu", "-O1", "-mavx2", "-mfma", "-mf16c",
                 "-Wno-override-module", "-c", str(d / "m.host.ll"), "-o", str(d / "m.obj")], log)
@@ -204,7 +213,7 @@ def build(image: bytes, only: str | None, prefix: Path, nvcuda: Path) -> list[st
                 keep.mkdir(parents=True, exist_ok=True)
                 for f in ("m.ptx", "m.host.ll", "k.meta"):
                     shutil.copy2(d / f, keep / f)
-                shutil.copy2(d / "z" / "m.linked.ll", keep / "m.linked.ll")
+                shutil.copy2(d / "z" / ir, keep / ir)
             shutil.copy2(d / "k.dll", cached / "k.dll")
             shutil.copy2(d / "k.meta", cached / "k.meta")
     except BuildError as e:

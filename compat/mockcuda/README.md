@@ -142,6 +142,13 @@ would do with more), `ZLUDA_SHARED_MEMORY_LIMIT` (as in ZLUDA: the driver and th
 code: much faster, and `mma_check.py` shows the same results), `EXEC_KEEP=<dir>` (keep each
 module's PTX and IR).
 
+`EXEC_IR=opt` builds the modules that have NVIDIA's int8 `m16n8k32` multiply from ZLUDA's optimized IR
+(after the AMDGPU target's IR passes) instead of its linked IR: what a `ZLUDA_WMMA=1` build makes of
+that multiply on RDNA4 is only there. The driver then also needs RDNA4's `v_wmma` (by the matrix
+probe's tables), `readlane` and AMD's hidden kernel arguments, and the converter keeps private
+addresses, which that IR holds in 32 bits, as offsets from the function's frame. The other modules
+keep the linked IR, in which the driver has its own textures and surfaces.
+
 ### What a pass here means, and what it does not
 
 A run that passes here shows that NVIDIA's runtime, the translator, ZLUDA's front end and GPU
