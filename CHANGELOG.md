@@ -13,7 +13,7 @@ multiply of random matrices confirmed it. This release uses what it read.
   each output, and the gathered values filled the registers until they spilled. ZLUDA patch 0014
   makes it `v_wmma_i32_16x16x16_iu8`, two of NVIDIA's multiplies for one pair of RDNA4's, with the
   accumulators kept in RDNA4's layout from one iteration of the loop to the next. In that kernel's
-  main loop 4,036 instructions become 830 (1,024 dot products and 480 lane permutes to 32 matrix
+  main loop 4,036 instructions become 726 (1,024 dot products and 480 lane permutes to 32 matrix
   instructions and 176 permutes; spill accesses 907 to 1); in the 44 modules of NVIDIA's runtimes
   with that multiply, most kernels' loops are a fifth to a half of what they were. Settings ›
   Effects engine › **RDNA4 matrix instructions** switches it on (Radeon RX 9000 only; it applies
@@ -22,8 +22,10 @@ multiply of random matrices confirmed it. This release uses what it read.
   every byte of memory as without it, Denoising's whole picture is the same bytes, and test kernels
   shaped as NVIDIA's give `mma.sync`'s results lane for lane (`compat/matrix_probe/wmma_check.py`).
   Off, 324 of the runtimes' 325 modules compile to the same code as with 1.1.26's ZLUDA, and the
-  other to the same assembly (`docs/nvidia-runtime-parity.md`, "Offline runs of 1.1.27"). It stays
-  off by default until it has run on an RDNA4 GPU.
+  other to the same assembly (`docs/nvidia-runtime-parity.md`, "Offline runs of 1.1.27"). An
+  independent review of the new pass found five ways it could compute wrong results or fail, all
+  about code that only some lanes run or that is never reached; each is corrected and tested. It
+  stays off by default until it has run on an RDNA4 GPU.
 * **The hardware test has a matrix stage.** Each of NVIDIA's models runs in a worker with the
   instructions and in one without, the same input both ways: the output must be the same bytes
   (the multiply is of integers, exact either way), and the report puts the two times side by side.

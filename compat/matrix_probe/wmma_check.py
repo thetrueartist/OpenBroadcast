@@ -16,6 +16,11 @@ The kernels:
   loop4  every accumulator cleared (against zero) at the start of some iterations, one condition
   loop5  the two halves of a pair cleared on opposite conditions
   loop6  the two halves of a pair cleared on two different conditions
+  loop7  every accumulator cleared on a condition that differs from lane to lane
+  loop8  after the loop, only half the lanes store the accumulators (a branch by lane)
+  loop9  after the loop, half the lanes store and change an accumulator before all store them
+  loop10 after the loop, half the lanes store and change every accumulator (phis of a whole tile
+         where the lanes come from two ways)
 
 This is a check of the compiler pass and of nothing else: it is not GPU validation.
 """
@@ -51,22 +56,27 @@ def _tile(prefix: str, first: int, count: int = 4) -> str:
     return ", ".join(f"%{prefix}{first + i}" for i in range(count))
 
 
-def loop_ptx(name: str = "loop", clear: str = "") -> str:
+def loop_ptx(name: str = "loop", clear: str = "", after: str = "") -> str:
     """Two multiplies sharing A over n iterations; C 8 words a lane at c[lane * 32], D to d.
     clear: "", "uniform" (every accumulator cleared when i & mask == 0), "opposite" (the second
-    pair's when it is not), "other" (the second pair's when i & 2 * mask == 0)."""
+    pair's when it is not), "other" (the second pair's when i & 2 * mask == 0), "lane" (every
+    accumulator when (i + lane) & mask == 0). after: "", "store_half" (only lanes below 16 store),
+    "change_half" (lanes below 16 store their first accumulator and add 1 to it first)."""
     L = [HEAD, f".visible .entry {name}(.param .u64 p_a, .param .u64 p_b, .param .u64 p_c, .param .u64 p_d, "
                f".param .u32 p_n, .param .u32 p_mask)", ".maxntid 32, 1, 1", "{"]
     L += _regs("b32", [f"a{i}" for i in range(4)] + [f"b{i}" for i in range(4)] + [f"c{i}" for i in range(8)]
                + ["n", "i", "lane", "mask", "bits", "bits2"])
-    L += _regs("b64", ["pa", "pb", "pc", "pd", "t", "qa", "qb"]) + _regs("pred", ["p", "clr", "clr2"])
+    L += _regs("b64", ["pa", "pb", "pc", "pd", "t", "qa", "qb"]) + _regs("pred", ["p", "clr", "clr2", "low"])
     L += [f"  ld.param.u64 %p{x}, [p_{x}];" for x in "abcd"]
     L += ["  ld.param.u32 %n, [p_n];", "  ld.param.u32 %mask, [p_mask];", "  mov.u32 %lane, %laneid;",
           "  mul.wide.u32 %t, %lane, 32;", "  add.u64 %pc, %pc, %t;", "  add.u64 %pd, %pd, %t;",
           f"  ld.global.v4.b32 {{{_tile('c', 0)}}}, [%pc];", f"  ld.global.v4.b32 {{{_tile('c', 4)}}}, [%pc+16];",
           "  mul.wide.u32 %t, %lane, 16;", "  add.u64 %qa, %pa, %t;", "  mul.wide.u32 %t, %lane, 8;",
           "  add.u64 %qb, %pb, %t;", "  mov.u32 %i, 0;", "LOOP:"]
-    if clear:
+    if clear == "lane":
+        L += ["  add.u32 %bits, %i, %lane;", "  and.b32 %bits, %bits, %mask;", "  setp.eq.u32 %clr, %bits, 0;"]
+        L += [f"  selp.b32 %c{r}, 0, %c{r}, %clr;" for r in range(8)]
+    elif clear:
         L += ["  and.b32 %bits, %i, %mask;", "  setp.eq.u32 %clr, %bits, 0;", "  shl.b32 %bits2, %mask, 1;",
               "  and.b32 %bits2, %i, %bits2;", "  setp.eq.u32 %clr2, %bits2, 0;"]
         L += [f"  selp.b32 %c{r}, 0, %c{r}, %clr;" for r in range(4)]
@@ -78,9 +88,17 @@ def loop_ptx(name: str = "loop", clear: str = "") -> str:
           _mma(_tile("c", 0), _tile("a", 0), "%b0, %b1", _tile("c", 0)),
           _mma(_tile("c", 4), _tile("a", 0), "%b2, %b3", _tile("c", 4)),
           "  add.u64 %qa, %qa, 512;", "  add.u64 %qb, %qb, 512;", "  add.u32 %i, %i, 1;",
-          "  setp.lt.u32 %p, %i, %n;", "  @%p bra LOOP;",
-          f"  st.global.v4.b32 [%pd], {{{_tile('c', 0)}}};", f"  st.global.v4.b32 [%pd+16], {{{_tile('c', 4)}}};",
-          "  ret;", "}"]
+          "  setp.lt.u32 %p, %i, %n;", "  @%p bra LOOP;", "  setp.lt.u32 %low, %lane, 16;"]
+    if after == "store_half":
+        L += ["  @!%low bra DONE;"]
+    if after == "change_half":
+        # the store keeps it a branch (LLVM would make a select of a lone add)
+        L += ["  @!%low bra STORE;", "  st.global.b32 [%pd+64], %c0;", "  add.u32 %c0, %c0, 1;", "STORE:"]
+    if after == "change_all_half":
+        L += ["  @!%low bra STORE;", "  st.global.b32 [%pd+64], %c0;"]
+        L += [f"  add.u32 %c{r}, %c{r}, {r + 1};" for r in range(8)] + ["STORE:"]
+    L += [f"  st.global.v4.b32 [%pd], {{{_tile('c', 0)}}};", f"  st.global.v4.b32 [%pd+16], {{{_tile('c', 4)}}};",
+          "DONE:", "  ret;", "}"]
     return "\n".join(L) + "\n"
 
 
@@ -189,8 +207,10 @@ def check_loop(ir: str, kernel: str, seed: int, n: int, mask: int = 1, clear: st
         d = C[j]
         for i in range(iters):
             cleared = (i & mask) == 0
-            if clear and (cleared if (clear == "uniform" or j == 0) else
-                          (not cleared) if clear == "opposite" else (i & 2 * mask) == 0):
+            if clear == "lane":
+                d = [[0] * 4 if ((i + l) & mask) == 0 else d[l] for l in range(32)]
+            elif clear and (cleared if (clear == "uniform" or j == 0) else
+                            (not cleared) if clear == "opposite" else (i & 2 * mask) == 0):
                 d = zero
             d = s.mma_m16n8k32_s8(A[i], B[i][j], d)
         bad += [(j, l) for l in range(32) if list(struct.unpack_from("<4I", bufs["d"], l * 32 + 16 * j)) != d[l]]
@@ -282,6 +302,14 @@ def main_loop(asm: str, kernel: str) -> dict:
     return min((x for x in loops if 2 * x["wmma"] >= most), key=lambda x: x["instructions"])
 
 
+def permutes_in_block_of(ir: str, kernel: str, marker: str) -> int:
+    """Lane permutes in the block of the kernel's optimized IR whose code contains `marker`."""
+    body = ir[ir.index(f"@{kernel}("):]
+    body = body[:body.index("\n}\n")]
+    blocks = re.split(r"\n(?=[\w.$-]+:)", body)
+    return sum(b.count("llvm.amdgcn.ds.bpermute") for b in blocks if marker in b)
+
+
 #: kernel: (PTX, the runs as (check, arguments), what its main loop keeps at most: v_wmma and lane
 #: permutes, A's and B's conversions alone where the accumulators are carried)
 def cases():
@@ -295,6 +323,11 @@ def cases():
                                                   for s0, n, m in ((2, 3, 1), (3, 4, 2))], None),
         "loop6": (loop_ptx("loop6", "other"), [(check_loop, ("loop6", s0, n, m, "other"))
                                                for s0, n, m in ((2, 3, 1), (3, 4, 1))], None),
+        "loop7": (loop_ptx("loop7", "lane"), [(check_loop, ("loop7", s0, n, m, "lane"))
+                                              for s0, n, m in ((2, 3, 1), (3, 4, 3))], None),
+        "loop8": (loop_ptx("loop8", after="store_half"), [], (2, 16)),
+        "loop9": (loop_ptx("loop9", after="change_half"), [], (2, 16)),
+        "loop10": (loop_ptx("loop10", after="change_all_half"), [], (2, 16)),
     }
 
 
@@ -314,6 +347,12 @@ def run(zoc: str, keep: Path | None = None, log=print) -> bool:
                 continue
             ir, asm = (d / f"{kernel}.opt.ll").read_text(), (d / f"{kernel}.asm").read_text()
             loop = main_loop(asm, kernel)
+            if kernel in ("loop8", "loop9", "loop10"):
+                # what only some lanes run must not hold a lane permute: it reads 0 from the others
+                marker = "store <4 x i32>" if kernel == "loop8" else "store i32"
+                n = permutes_in_block_of(ir, kernel, marker)
+                log(f"{kernel}: {n} lane permutes in the block only lanes below 16 reach")
+                ok &= n == 0
             for check, a in runs:
                 bad = check(ir, *a)
                 log(f"{kernel} {a}: {'right' if not bad else f'WRONG {len(bad)}: {bad[:4]}'}")

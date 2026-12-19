@@ -233,11 +233,14 @@ of 104.
 (`compat/mockcuda`, `EXEC_IR=opt`): every byte of the 479 MiB of memory after it is the same with
 the setting on and off, and the same as from the linked IR. Denoising end to end (38 launches, the
 int8 modules from optimized IR with the setting on): the picture is the same bytes as without it.
-The six test kernels of `compat/matrix_probe/wmma_check.py` give `mma.sync`'s results lane for lane,
-and thirteen deliberate errors in the pass each make one of them fail.
+The ten test kernels of `compat/matrix_probe/wmma_check.py` give `mma.sync`'s results lane for lane
+and keep cross-lane permutes out of code only some lanes run; seventeen deliberate errors in the pass
+each make one of them fail. Both runs above are of the pass as corrected after an independent
+review (conversions where only some lanes run, a clearing condition that differs by lane, a block
+reached twice from one switch, a multiply in unreachable code).
 
 What the compiled code holds (static counts, gfx1201): in the hot convolution's main loop 4,036
-instructions become 830, its 1,024 dot products and 480 lane permutes 32 `v_wmma` and 176 permutes,
+instructions become 726, its 1,024 dot products and 480 lane permutes 32 `v_wmma` and 176 permutes,
 its 907 spill accesses 1. Of the other int8 kernels, most loops are a fifth to a half of what they
 were; the conversions into and out of RDNA4's layout happen once a tile, outside the loop. No
 timing: that needs the GPU, and the hardware test's matrix stage measures it both ways.

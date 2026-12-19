@@ -44,9 +44,12 @@ probe read them off an RX 9070 XT and confirmed with a multiply of random matric
 * a multiply whose accumulator is a pair's result pairs with the one that continues the pair's
   other half, so the accumulator stays in RDNA4's layout from one pair to the next;
 * eight 32-bit phis that take the eight lanes of one 16x16 tile become one phi of the tile, also
-  where the code clears every lane against zero on one condition: a loop converts its accumulators
-  when it is entered and when it is left, not every iteration. A conversion back that only code
-  after the loop needs is made after the loop;
+  where the code clears every lane against zero on one condition the whole wave shares: a loop
+  converts its accumulators when it is entered and when it is left, not every iteration. A
+  conversion back that only code after the loop needs is made once, where the loop is left;
+* a conversion is a cross-lane permute, right only where all 32 lanes run. It is only made in a
+  block that runs exactly when one of the multiplies does (mma.sync is executed by every lane), and
+  a tile phi only where each predecessor is such a block too: never after a branch by lane;
 * A's and B's conversions are made once for all the pairs that use them; a multiply without a
   partner is made on its own with zero for the missing half.
 
@@ -55,15 +58,21 @@ is the same bytes as with 0013. The key of a kept module holds the setting only 
 sources of ZLUDA's LLVM passes are now part of the compiler stamp (0010), so every model is
 compiled again once after the update.
 
-Checked without a GPU: test kernels shaped as NVIDIA's (pairs across trapping checks, a second
-k-step in another order, accumulators from two different pairs, cleared accumulators) executed lane
-by lane against `mma.sync` as the PTX ISA lays it out (`compat/matrix_probe/wmma_check.py`); thirteen
-deliberate errors in the pass each caught. NVIDIA's hot Denoising convolution, one launch of 3,600
-blocks at 720p, executed on a CPU from ZLUDA's optimized IR (`compat/mockcuda`, `EXEC_IR=opt`): every
-byte of memory after it the same with the setting on and off. All 44 modules of the three runtimes
-with the multiply compile with it on; in the hot kernel's main loop 4,036 instructions become 830
-(1,024 dot products and 480 lane permutes to 32 `v_wmma` and 176 permutes; spill accesses 907 to 1),
-and most kernels' loops are a fifth to a half of what they were.
+Checked without a GPU: ten test kernels shaped as NVIDIA's (pairs across trapping checks, a second
+k-step in another order, accumulators from two different pairs, accumulators cleared on one
+condition, on two, by lane, and code after the loop that only some lanes run) executed lane by lane
+against `mma.sync` as the PTX ISA lays it out, or checked to keep cross-lane permutes out of code
+that only some lanes run (`compat/matrix_probe/wmma_check.py`); seventeen deliberate errors in the
+pass each make it fail. An independent review of the pass found five ways it could go wrong
+(conversions after a loop or at a join that only some lanes reach, a clearing condition that differs
+by lane, a block reached twice from one switch, a multiply in a block that cannot be reached); each
+is corrected, and the first three have a test kernel that the uncorrected pass fails. NVIDIA's
+Denoising end to end on a CPU from ZLUDA's optimized IR (`compat/mockcuda`, `EXEC_IR=opt`): the
+picture is the same bytes with the setting on and off; earlier, one launch of its hot convolution
+(3,600 blocks at 720p) left every byte of memory the same. All 44 modules of the three runtimes with
+the multiply compile with it on; in the hot kernel's main loop 4,036 instructions become 726 (1,024
+dot products and 480 lane permutes to 32 `v_wmma` and 176 permutes; spill accesses 907 to 1), and
+most kernels' loops are a fifth to a half of what they were.
 
 Not covered: the other integer forms (`m16n8k16`, `m8n8k16`, `.satfinite`) and the f16 multiplies,
 which keep the library's code. None of this is GPU evidence until the hardware test's matrix stage

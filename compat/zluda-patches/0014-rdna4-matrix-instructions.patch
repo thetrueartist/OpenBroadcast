@@ -214,29 +214,31 @@ index 275627e82..5b2763dcb 100644
  
    ADDITIONAL_HEADER_DIRS
 diff --git a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMA.cpp b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMA.cpp
-index f98629c56..5390bc24d 100644
+index f98629c56..2887e63b3 100644
 --- a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMA.cpp
 +++ b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMA.cpp
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,10 @@
  #include "llvm/Transforms/ZLUDA/CombineMMA.h"
 +#include "CombineMMAGfx12.h"
  #include "llvm/ADT/SmallPtrSet.h"
  #include "llvm/ADT/SmallVector.h"
 +#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/UniformityAnalysis.h"
 +#include "llvm/IR/Dominators.h"
  #include "llvm/IR/Function.h"
  #include "llvm/IR/IRBuilder.h"
  #include "llvm/IR/InstIterator.h"
-@@ -383,7 +386,13 @@ bool MMACombiner::combine(Function &F) {
+@@ -383,7 +387,14 @@ bool MMACombiner::combine(Function &F) {
  PreservedAnalyses CombineMMAPass::run(Function &F,
                                        FunctionAnalysisManager &AM) {
    MMACombiner Combiner;
 -  if (Combiner.combine(F)) {
 +  bool Modified = Combiner.combine(F);
 +  // RDNA4: ZLUDA's gfx12 integer multiply calls (CombineMMAGfx12.cpp)
-+  if (IsaMajor == 12) {
++  if (IsaMajor == 12 && hasGfx12MMA(F)) {
 +    Modified |= combineMMAGfx12(F, AM.getResult<DominatorTreeAnalysis>(F),
-+                                AM.getResult<LoopAnalysis>(F));
++                                AM.getResult<LoopAnalysis>(F),
++                                AM.getResult<UniformityInfoAnalysis>(F));
 +  }
 +  if (Modified) {
      return PreservedAnalyses::allInSet<CFGAnalyses>();
@@ -244,10 +246,10 @@ index f98629c56..5390bc24d 100644
  
 diff --git a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
 new file mode 100644
-index 000000000..d10decb72
+index 000000000..0763c3f9d
 --- /dev/null
 +++ b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
-@@ -0,0 +1,782 @@
+@@ -0,0 +1,919 @@
 +//===- CombineMMAGfx12.cpp - NVIDIA's int8 mma.sync on RDNA4's matrix unit ===//
 +//
 +// On RDNA4 (gfx12), and only when it is asked for (ZLUDA_WMMA=1), ZLUDA's
@@ -292,6 +294,7 @@ index 000000000..d10decb72
 +#include "llvm/ADT/SmallPtrSet.h"
 +#include "llvm/ADT/SmallVector.h"
 +#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/UniformityAnalysis.h"
 +#include "llvm/IR/CFG.h"
 +#include "llvm/IR/Constants.h"
 +#include "llvm/IR/Dominators.h"
@@ -424,8 +427,9 @@ index 000000000..d10decb72
 +
 +class Gfx12Combiner {
 +public:
-+  Gfx12Combiner(Function &F, DominatorTree &DT, LoopInfo &LI)
-+      : F(F), DT(DT), LI(LI), Ctx(F.getContext()),
++  Gfx12Combiner(Function &F, DominatorTree &DT, LoopInfo &LI,
++                UniformityInfo &UI)
++      : F(F), DT(DT), LI(LI), UI(UI), Ctx(F.getContext()),
 +        V2I32(FixedVectorType::get(Type::getInt32Ty(Ctx), 2)),
 +        V4I32(FixedVectorType::get(Type::getInt32Ty(Ctx), 4)),
 +        V8I32(FixedVectorType::get(Type::getInt32Ty(Ctx), 8)),
@@ -436,6 +440,7 @@ index 000000000..d10decb72
 +  Function &F;
 +  DominatorTree &DT;
 +  LoopInfo &LI;
++  UniformityInfo &UI;
 +  LLVMContext &Ctx;
 +  Type *V2I32, *V4I32, *V8I32;
 +  StructType *V4I32x2;
@@ -461,6 +466,13 @@ index 000000000..d10decb72
 +  Value *multiply(IRBuilder<> &B, Value *A, Value *B1, Value *B2, Value *C1,
 +                  Value *C2);
 +  void lower(CallInst *First, CallInst *Second);
++  // the blocks a lowered multiply is in
++  SmallPtrSet<BasicBlock *, 16> MultiplyBlocks;
++  DenseMap<BasicBlock *, bool> AllLanes;
++
++  bool reachesOrTraps(BasicBlock *From, BasicBlock *To);
++  bool allLanes(BasicBlock *BB);
++  bool lanesArriveTogether(BasicBlock *BB);
 +  bool carryTiles(BasicBlock &BB);
 +  bool convertAfterLoop(IntrinsicInst *Split);
 +  void carryTile(BasicBlock &BB, PHINode *const Phis[8]);
@@ -516,7 +528,9 @@ index 000000000..d10decb72
 +// what uses its result before Later can wait for it, and every path from it
 +// reaches Later or ends in unreachable (a trap), without coming back to it.
 +bool Gfx12Combiner::canMoveTo(CallInst *Earlier, CallInst *Later) {
-+  if (!DT.dominates(Earlier, Later)) {
++  // not into a loop: the multiply would be made again on every iteration
++  if (!DT.dominates(Earlier, Later) ||
++      LI.getLoopFor(Earlier->getParent()) != LI.getLoopFor(Later->getParent())) {
 +    return false;
 +  }
 +  SmallVector<Instruction *, 16> ToMove;
@@ -695,6 +709,7 @@ index 000000000..d10decb72
 +    lower(Later, nullptr);
 +    return;
 +  }
++  MultiplyBlocks.insert(Later->getParent());
 +  IRBuilder<> B(Later);
 +  Value *A = First->getArgOperand(0);
 +  Value *Split;
@@ -720,9 +735,79 @@ index 000000000..d10decb72
 +  }
 +}
 +
++// Every path from From reaches To or ends in unreachable (a trap); paths that
++// go round a loop and come back are followed once.
++bool Gfx12Combiner::reachesOrTraps(BasicBlock *From, BasicBlock *To) {
++  if (From == To) {
++    return true;
++  }
++  SmallVector<BasicBlock *, 16> Work(successors(From));
++  SmallPtrSet<BasicBlock *, 32> Seen;
++  Seen.insert(From);
++  while (!Work.empty()) {
++    BasicBlock *BB = Work.pop_back_val();
++    if (BB == To || !Seen.insert(BB).second) {
++      continue;
++    }
++    if (Seen.size() > 4096) {
++      return false;
++    }
++    if (isa<UnreachableInst>(BB->getTerminator())) {
++      continue;
++    }
++    if (succ_empty(BB)) {
++      return false;
++    }
++    for (BasicBlock *Succ : successors(BB)) {
++      Work.push_back(Succ);
++    }
++  }
++  return true;
++}
++
++// The cross-lane permutes of a conversion are only right where every lane of
++// the wave is active. mma.sync is executed by all of them, so a block that runs
++// exactly when a lowered multiply's block does (one dominates the other, and
++// every path from it reaches the other or traps) runs with every lane.
++bool Gfx12Combiner::allLanes(BasicBlock *BB) {
++  auto [It, New] = AllLanes.try_emplace(BB, false);
++  if (!New) {
++    return It->second;
++  }
++  bool Yes = false;
++  for (BasicBlock *M : MultiplyBlocks) {
++    if ((DT.dominates(BB, M) && reachesOrTraps(BB, M)) ||
++        (DT.dominates(M, BB) && reachesOrTraps(M, BB))) {
++      Yes = true;
++      break;
++    }
++  }
++  AllLanes[BB] = Yes;
++  return Yes;
++}
++
++// Every lane reaches BB, and all of them from the same predecessor: BB and each
++// of its predecessors run with every lane (a predecessor that only some lanes
++// run, as after a branch by lane, would bring those lanes alone).
++bool Gfx12Combiner::lanesArriveTogether(BasicBlock *BB) {
++  if (!allLanes(BB)) {
++    return false;
++  }
++  for (BasicBlock *P : predecessors(BB)) {
++    if (!allLanes(P)) {
++      return false;
++    }
++  }
++  return true;
++}
++
 +// Eight i32 phis that take the eight lanes of one tile from a predecessor
-+// become one phi of the tile.
++// become one phi of the tile, where every lane comes in from the same
++// predecessor (a tile phi of lanes from different predecessors would mix them).
 +bool Gfx12Combiner::carryTiles(BasicBlock &BB) {
++  if (!lanesArriveTogether(&BB)) {
++    return false;
++  }
 +  struct Group {
 +    PHINode *Phis[8] = {};
 +    bool Bad = false;
@@ -773,8 +858,14 @@ index 000000000..d10decb72
 +void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
 +  PHINode *Tile = PHINode::Create(V8I32, Phis[0]->getNumIncomingValues(),
 +                                  "zluda.tile", BB.begin());
++  // one value for each predecessor, however many edges come from it
++  DenseMap<BasicBlock *, Value *> Made;
 +  for (unsigned K = 0; K < Phis[0]->getNumIncomingValues(); ++K) {
 +    BasicBlock *In = Phis[0]->getIncomingBlock(K);
++    if (Value *Done = Made.lookup(In)) {
++      Tile->addIncoming(Done, In);
++      continue;
++    }
 +    Value *Values[8];
 +    for (unsigned T = 0; T < 8; ++T) {
 +      Values[T] = Phis[T]->getIncomingValueForBlock(In);
@@ -808,6 +899,7 @@ index 000000000..d10decb72
 +          V8I32, Intrinsic::zluda_cmatrix_concatenate_amd16x16_nv16x8,
 +          {Halves[0], Halves[1]});
 +    }
++    Made[In] = Incoming;
 +    Tile->addIncoming(Incoming, In);
 +  }
 +
@@ -834,10 +926,13 @@ index 000000000..d10decb72
 +    bool OnTrue = false;
 +    for (unsigned T = 0; T < 8; ++T) {
 +      Plain &= Lanes[T] == Phis[T];
-+      Value *C;
-+      bool O;
++      Value *C = nullptr;
++      bool O = false;
 +      Value *X = selectAgainstZero(Lanes[T], C, O);
-+      Selected &= X == Phis[T] && (T == 0 || (C == Cond && O == OnTrue));
++      // one condition for the whole wave: a tile's registers hold other lanes'
++      // elements
++      Selected &= X == Phis[T] && C && UI.isUniformAtDef(C) &&
++                  (T == 0 || (C == Cond && O == OnTrue));
 +      if (T == 0) {
 +        Cond = C;
 +        OnTrue = O;
@@ -887,8 +982,8 @@ index 000000000..d10decb72
 +}
 +
 +// A tile converted back to NVIDIA's layout in a loop for code after the loop
-+// alone: the conversion is made there, once (before the first such user in
-+// each block). The loop's own users, if any, keep the one in the loop.
++// alone: the conversion is made once, where the loop is left. The loop's own
++// users, if any, keep the one in the loop.
 +bool Gfx12Combiner::convertAfterLoop(IntrinsicInst *Split) {
 +  Loop *L = LI.getLoopFor(Split->getParent());
 +  if (!L) {
@@ -913,7 +1008,7 @@ index 000000000..d10decb72
 +      if (Element && Index && HU.getOperandNo() == 0) {
 +        for (Use &EU : Element->uses()) {
 +          auto *I = cast<Instruction>(EU.getUser());
-+          if (!isa<PHINode>(I) && !L->contains(I)) {
++          if (!L->contains(I)) {
 +            Outside.push_back({&EU, Half->getIndices()[0],
 +                               int(Index->getZExtValue())});
 +          }
@@ -921,7 +1016,7 @@ index 000000000..d10decb72
 +        continue;
 +      }
 +      auto *I = cast<Instruction>(HU.getUser());
-+      if (!isa<PHINode>(I) && !L->contains(I)) {
++      if (!L->contains(I)) {
 +        Outside.push_back({&HU, Half->getIndices()[0], -1});
 +      }
 +    }
@@ -929,26 +1024,47 @@ index 000000000..d10decb72
 +  if (Outside.empty()) {
 +    return false;
 +  }
-+  llvm::sort(Outside, [&](const Want &X, const Want &Y) {
-+    auto *XI = cast<Instruction>(X.U->getUser());
-+    auto *YI = cast<Instruction>(Y.U->getUser());
-+    if (XI->getParent() != YI->getParent()) {
-+      return BlockOrder[XI->getParent()] < BlockOrder[YI->getParent()];
++  // One conversion where the loop is left, if every lane is there and it comes
++  // before all those users; else they keep the loop's own.
++  // (exits that only trap, NVIDIA's bounds checks, do not count)
++  BasicBlock *Exit = nullptr;
++  SmallVector<BasicBlock *, 4> Exits;
++  L->getUniqueExitBlocks(Exits);
++  for (BasicBlock *E : Exits) {
++    if (isa<UnreachableInst>(E->getTerminator())) {
++      continue;
 +    }
-+    return XI != YI && XI->comesBefore(YI);
-+  });
-+  DenseMap<BasicBlock *, Instruction *> SplitIn;
++    if (Exit) {
++      return false;
++    }
++    Exit = E;
++  }
++  Value *Tile = Split->getArgOperand(0);
++  if (!Exit || !allLanes(Exit)) {
++    return false;
++  }
++  Instruction *At = &*Exit->getFirstInsertionPt();
++  if (!DT.dominates(Tile, At)) {
++    return false;
++  }
++  // (the conversion goes before At, which may be one of the users itself; a
++  // phi takes its value at the end of the block it comes from)
 +  for (Want &W : Outside) {
-+    auto *I = cast<Instruction>(W.U->getUser());
-+    Instruction *&Here = SplitIn[I->getParent()];
-+    if (!Here) {
-+      IRBuilder<> B(I);
-+      Here = cast<Instruction>(B.CreateIntrinsic(
-+          V4I32x2, Intrinsic::zluda_dmatrix_split_nv16x8_amd16x16,
-+          {Split->getArgOperand(0)}));
++    auto *User = cast<Instruction>(W.U->getUser());
++    if (auto *Phi = dyn_cast<PHINode>(User)) {
++      User = Phi->getIncomingBlock(*W.U)->getTerminator();
 +    }
-+    IRBuilder<> B(I);
-+    Value *V = B.CreateExtractValue(Here, {W.Half});
++    if (User != At && !DT.dominates(At, User)) {
++      return false;
++    }
++  }
++  IRBuilder<> B(At);
++  Value *After = B.CreateIntrinsic(
++      V4I32x2, Intrinsic::zluda_dmatrix_split_nv16x8_amd16x16, {Tile});
++  Value *Halves[2] = {B.CreateExtractValue(After, {0}),
++                      B.CreateExtractValue(After, {1})};
++  for (Want &W : Outside) {
++    Value *V = Halves[W.Half];
 +    if (W.Lane >= 0) {
 +      V = B.CreateExtractElement(V, uint64_t(W.Lane));
 +    }
@@ -1016,6 +1132,19 @@ index 000000000..d10decb72
 +    convertAfterLoop(Split);
 +  }
 +
++  // a multiply in a block that cannot be reached is never run: nothing of it
++  // may be left for the code generator
++  SmallVector<CallInst *> Left;
++  for (Instruction &I : instructions(F)) {
++    if (CallInst *MMA = asGfx12S8MMA(&I)) {
++      Left.push_back(MMA);
++    }
++  }
++  for (CallInst *MMA : Left) {
++    MMA->replaceAllUsesWith(PoisonValue::get(MMA->getType()));
++    MMA->eraseFromParent();
++  }
++
 +  // what the conversions left unused
 +  SmallVector<WeakTrackingVH> Dead;
 +  for (Instruction &I : instructions(F)) {
@@ -1027,17 +1156,29 @@ index 000000000..d10decb72
 +  return true;
 +}
 +
-+bool llvm::combineMMAGfx12(Function &F, DominatorTree &DT, LoopInfo &LI) {
-+  return Gfx12Combiner(F, DT, LI).run();
++bool llvm::hasGfx12MMA(const Function &F) {
++  for (const Instruction &I : instructions(F)) {
++    if (asGfx12S8MMA(const_cast<Instruction *>(&I))) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool llvm::combineMMAGfx12(Function &F, DominatorTree &DT, LoopInfo &LI,
++                           UniformityInfo &UI) {
++  return Gfx12Combiner(F, DT, LI, UI).run();
 +}
 diff --git a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.h b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.h
 new file mode 100644
-index 000000000..f2258fd81
+index 000000000..9b229b12a
 --- /dev/null
 +++ b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,24 @@
 +#ifndef LLVM_LIB_TRANSFORMS_ZLUDA_COMBINEMMAGFX12_H
 +#define LLVM_LIB_TRANSFORMS_ZLUDA_COMBINEMMAGFX12_H
++
++#include "llvm/Analysis/UniformityAnalysis.h"
 +
 +namespace llvm {
 +
@@ -1045,10 +1186,15 @@ index 000000000..f2258fd81
 +class Function;
 +class LoopInfo;
 +
++/// Whether F calls ZLUDA's gfx12 integer multiply (only then is the pass, and
++/// the analyses it needs, of any use).
++bool hasGfx12MMA(const Function &F);
++
 +/// RDNA4 (gfx12): lowers ZLUDA's gfx12 integer multiply calls in F to
 +/// v_wmma_i32_16x16x16_iu8 (see CombineMMAGfx12.cpp). Returns true if F
 +/// changed; the control flow never does.
-+bool combineMMAGfx12(Function &F, DominatorTree &DT, LoopInfo &LI);
++bool combineMMAGfx12(Function &F, DominatorTree &DT, LoopInfo &LI,
++                     UniformityInfo &UI);
 +
 +} // namespace llvm
 +
