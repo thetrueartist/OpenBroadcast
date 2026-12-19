@@ -12,3 +12,19 @@ the tables into the report. They are what a hardware path for NVIDIA's tensor-co
 RDNA4 has to be built on: ZLUDA has one for RDNA3 only, and runs a software stand-in on RDNA4.
 
     python -m openbroadcast.validation.matrix_probe --hip <HIP runtime folder>
+
+## Checking ZLUDA's RDNA4 path without a GPU
+
+ZLUDA patch 0014 builds a path for NVIDIA's int8 multiply on those tables (`ZLUDA_WMMA=1`, the
+setting "RDNA4 matrix instructions"). Two tools here check it offline:
+
+* `simt_ir.py` runs one LLVM IR kernel as ZLUDA's compiler leaves it for gfx1201, for one wave of 32
+  lanes in lockstep: lane permutes, RDNA4's `v_wmma_i32_16x16x16_iu8` by the probe's tables, and the
+  integer and vector instructions the matrix passes produce. A branch that diverges, or an
+  instruction outside that, is an error rather than a guess.
+* `wmma_check.py` compiles test kernels shaped as NVIDIA's with the patched `zoc` (`ZOC=...`), runs
+  their optimized IR with `simt_ir.py` against NVIDIA's `mma.sync` as the PTX ISA lays its fragments
+  out, and checks what the compiled main loop keeps (`tests/test_wmma_check.py` runs it when `ZOC`
+  is set).
+
+Neither is GPU evidence: the hardware test's matrix stage runs NVIDIA's models both ways on the GPU.
