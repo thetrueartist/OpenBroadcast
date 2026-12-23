@@ -249,7 +249,9 @@ timing: that needs the GPU, and the hardware test's matrix stage measures it bot
 runs it (`app_probe.py --cases matrix`): a worker without the setting and one with it, NVIDIA's
 real runtimes, kernels executed by the CPU driver from ZLUDA's optimized IR for the int8 modules.
 Denoising at 720p and 1080p, GreenScreen, SuperRes, FaceBoxDetection and GazeRedirection: each
-output the same bytes with the setting on and off (558 modules built each way). This run first
+output the same bytes with the setting on and off (558 modules built each way). Audio noise removal
+(the denoiser, ten blocks: a block takes about a minute here, `--audio-seconds 0.1`): the same
+samples both ways. All seven cases of the stage pass. This run first
 compared the plain path with itself: every worker process numbered its build requests from 1 in
 one dump folder, so the second worker was given the first one's builds. Each process now has a
 folder of its own (`MOCKCUDA_DUMP_PER_PROCESS`, which `run_app.py` sets); the earlier runs of the
