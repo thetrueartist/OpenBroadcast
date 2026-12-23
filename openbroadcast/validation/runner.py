@@ -105,6 +105,8 @@ MATRIX_CALLS = 10
 #: how long a block of audio is asked for again while NVIDIA's runtime says it is loading or busy
 #: (_answered). The offline runs on a CPU (compat/mockcuda) raise it: a block takes minutes there.
 ANSWER_PATIENCE = 30.0
+#: the seconds of audio the matrix stage compares (the offline runs on a CPU take less)
+MATRIX_AUDIO_SECONDS = 3.0
 _PROFILE_LOG = "ZLUDA_SASS_TRANSLATOR_LOG"
 
 
@@ -803,7 +805,7 @@ class Run:
         frame = _test_frame()
         large = _test_frame(*PERFORMANCE_SIZES[1])
         small = _test_frame(640, 360)
-        clean = q.read(q.CLEAN)[:48000 * 3]
+        clean = q.read(q.CLEAN)[:int(48000 * MATRIX_AUDIO_SECONDS)]
         noisy = q.mix(clean, "pink", 5.0, seed=1)
         cases = []
         if rts["vfx"]:

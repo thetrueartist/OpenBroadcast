@@ -146,6 +146,7 @@ def case_matrix(out: Path, a) -> dict:
     from openbroadcast.validation import runner
     runner.MATRIX_CALLS = max(1, a.frames)
     runner.ANSWER_PATIENCE = a.load_timeout       # a block of audio takes minutes on a CPU
+    runner.MATRIX_AUDIO_SECONDS = a.audio_seconds
     run = runner.Run(out / "matrix", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)
     res = run._matrix()
     (out / "matrix").mkdir(parents=True, exist_ok=True)
