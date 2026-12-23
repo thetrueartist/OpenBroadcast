@@ -145,6 +145,7 @@ def case_matrix(out: Path, a) -> dict:
     both workers run the linked IR, which the switch does not change."""
     from openbroadcast.validation import runner
     runner.MATRIX_CALLS = max(1, a.frames)
+    runner.ANSWER_PATIENCE = a.load_timeout       # a block of audio takes minutes on a CPU
     run = runner.Run(out / "matrix", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)
     res = run._matrix()
     (out / "matrix").mkdir(parents=True, exist_ok=True)
@@ -492,6 +493,7 @@ def main() -> int:
     # nothing here is as fast as a GPU: no call is taken for a stuck worker
     worker_client.OPEN_TIMEOUT = worker_client.FRAME_TIMEOUT = worker_client.BLOCK_TIMEOUT = a.load_timeout
     worker_client.LIVE_FRAME_TIMEOUT = a.load_timeout
+    worker_client.STUCK_AFTER = a.load_timeout   # a block of audio takes minutes here, with nothing loading
     a.only = set(filter(None, a.only.split(",")))
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

@@ -102,6 +102,9 @@ _PROFILE_ENV = "ZLUDA_PROFILE_LAUNCHES"
 #: case the matrix stage times each way, after the one that loads the model
 _MATRIX_ENV = "ZLUDA_WMMA"
 MATRIX_CALLS = 10
+#: how long a block of audio is asked for again while NVIDIA's runtime says it is loading or busy
+#: (_answered). The offline runs on a CPU (compat/mockcuda) raise it: a block takes minutes there.
+ANSWER_PATIENCE = 30.0
 _PROFILE_LOG = "ZLUDA_SASS_TRANSLATOR_LOG"
 
 
@@ -900,14 +903,14 @@ class Run:
 
 # -- helpers -----------------------------------------------------------------------------------------
 
-def _answered(call, patience: float = 30.0):
+def _answered(call, patience: Optional[float] = None):
     """The call's answer, asked again while NVIDIA's runtime says it is loading or busy. A block of
     audio asked for in the moments after its own model was loaded is told to come back, as the
     microphone's is: the test waits for what a live caller goes on without. (1.1.24's performance
     stage failed on an RX 9070 XT for one line: "audio_noise_and_echo: NVIDIA's runtime is loading
     a model", its own.)"""
     from ..nvidia.worker.client import Loading
-    end = time.monotonic() + patience
+    end = time.monotonic() + (ANSWER_PATIENCE if patience is None else patience)
     while True:
         try:
             return call()

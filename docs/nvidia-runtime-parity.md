@@ -245,6 +245,22 @@ its 907 spill accesses 1. Of the other int8 kernels, most loops are a fifth to a
 were; the conversions into and out of RDNA4's layout happen once a tile, outside the loop. No
 timing: that needs the GPU, and the hardware test's matrix stage measures it both ways.
 
+**The hardware test's matrix stage, through the application [X].** The stage as the application
+runs it (`app_probe.py --cases matrix`): a worker without the setting and one with it, NVIDIA's
+real runtimes, kernels executed by the CPU driver from ZLUDA's optimized IR for the int8 modules.
+Denoising at 720p and 1080p, GreenScreen, SuperRes, FaceBoxDetection and GazeRedirection: each
+output the same bytes with the setting on and off (558 modules built each way). This run first
+compared the plain path with itself: every worker process numbered its build requests from 1 in
+one dump folder, so the second worker was given the first one's builds. Each process now has a
+folder of its own (`MOCKCUDA_DUMP_PER_PROCESS`, which `run_app.py` sets); the earlier runs of the
+application had one worker each and are not affected.
+
+**The released ZLUDA [Z].** 1.1.27's `zluda-openbroadcast-win64.zip`, unchanged, with the pinned
+translator under the mock HIP runtime, through the application (`run_zluda.py --app`, every case
+and the matrix stage): every step has the outcome it had with 1.1.26's ZLUDA. With the setting on,
+39 of the 321 code objects ZLUDA built hold `v_wmma_i32_16x16x16_iu8`; with it off, none do. The
+first call of each model with the setting on compiles its int8 modules again (44 s to 182 s here).
+
 ## Hardware run of 1.1.19 [H]
 
 RX 9070 XT, driver 32.0.32015.7029, Windows 11, 14 December 2026: the application's own hardware
