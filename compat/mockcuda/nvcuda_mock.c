@@ -122,6 +122,16 @@ static BOOL CALLBACK init_cb(PINIT_ONCE o, PVOID p, PVOID *c) {
     if (!n || n >= sizeof g_dump_dir) strcpy(g_dump_dir, "mockcuda_dump");
     CreateDirectoryA(g_dump_dir, NULL);
     char buf[64];
+    /* Several processes on one dump folder (the application's workers): each its own subfolder,
+     * claimed by creating it, since module and request numbers start at 1 in every process and a
+     * second process would otherwise be given the first one's builds of its numbers. */
+    if (GetEnvironmentVariableA("MOCKCUDA_DUMP_PER_PROCESS", buf, sizeof buf) && buf[0] == '1') {
+        size_t len = strlen(g_dump_dir);
+        for (int k = 0; k < 100000; k++) {
+            snprintf(g_dump_dir + len, sizeof g_dump_dir - len, "\\p%lu-%d", (unsigned long)GetCurrentProcessId(), k);
+            if (CreateDirectoryA(g_dump_dir, NULL)) break;
+        }
+    }
     if (GetEnvironmentVariableA("MOCKCUDA_CC", buf, sizeof buf)) g_cc = atoi(buf);
     if (GetEnvironmentVariableA("MOCKCUDA_DRIVER", buf, sizeof buf)) g_driver_version = atoi(buf);
     if (GetEnvironmentVariableA("MOCKCUDA_LAUNCH_LOG_LIMIT", buf, sizeof buf)) g_launch_log_limit = atol(buf);

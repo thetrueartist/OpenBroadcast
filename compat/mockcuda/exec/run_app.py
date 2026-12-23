@@ -112,7 +112,7 @@ def main() -> int:
     beside = python.parent / f"nvcuda.dll.{os.getpid()}"
     shutil.copy2(run / "nvcuda.dll", beside)
     os.replace(beside, python.parent / "nvcuda.dll")
-    env = common.wine_env({"MOCKCUDA_LOG": winpath(run / "mockcuda.log"), "MOCKCUDA_DUMP": winpath(run / "mockcuda_dump"),
+    env = common.wine_env({"MOCKCUDA_LOG": winpath(run / "mockcuda.log"), "MOCKCUDA_DUMP": winpath(run / "mockcuda_dump"), "MOCKCUDA_DUMP_PER_PROCESS": "1",
                            "WINEDLLOVERRIDES": "ucrtbase=n,b", "PYTHONUNBUFFERED": "1"})
     for kind, folder in (("AFX", a.afx), ("VFX", a.vfx), ("AR", a.ar)):
         if folder:

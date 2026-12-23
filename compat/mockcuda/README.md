@@ -34,7 +34,12 @@ checkout with `cargo build --release -p nvapi --target x86_64-pc-windows-gnu`. W
 GPU check has no NVAPI and fails, as it would under upstream ZLUDA.
 
 Environment variables read by the driver: `MOCKCUDA_LOG`, `MOCKCUDA_DUMP`, `MOCKCUDA_CC` (default 86),
-`MOCKCUDA_NAME`, `MOCKCUDA_DRIVER` (default 12080), `MOCKCUDA_LAUNCH_LOG_LIMIT`.
+`MOCKCUDA_NAME`, `MOCKCUDA_DRIVER` (default 12080), `MOCKCUDA_LAUNCH_LOG_LIMIT`,
+`MOCKCUDA_DUMP_PER_PROCESS=1` (each process dumps into a subfolder of its own, `p<pid>-<n>`).
+Without it, processes that share a dump folder share module and request numbers, which start at 1
+in each: the executing driver then gives a second process the first one's build of each number.
+`exec/run_app.py` sets it, since the application starts several workers; it was found when the
+hardware test's matrix stage, whose two workers differ only in `ZLUDA_WMMA`, ran the same code twice.
 
 Wine 9 (Ubuntu 24.04's `wine64`) aborts at start-up with some inherited environments, so
 `run_mock.py` runs it with a minimal one.
