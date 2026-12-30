@@ -1,0 +1,604 @@
+diff --git a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
+index 0763c3f..ff9d3b8 100644
+--- a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
++++ b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
+@@ -41,6 +41,7 @@
+ #include "llvm/ADT/PostOrderIterator.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/CFG.h"
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/Analysis/UniformityAnalysis.h"
+ #include "llvm/IR/CFG.h"
+@@ -148,6 +149,12 @@ static Value *selectAgainstZero(Value *V, Value *&Cond, bool &OnTrue) {
+   return nullptr;
+ }
+ 
++// A lane that holds nothing yet: zero, or a register not written
++static bool isNothing(Value *V) {
++  auto *C = dyn_cast<Constant>(V);
++  return C && (C->isNullValue() || isa<UndefValue>(C));
++}
++
+ // Deletes what rebuilt a tile from its lanes (insertelements, and selects
+ // against zero) as far as nothing else uses it.
+ static void deleteDeadRebuild(Value *V) {
+@@ -218,9 +225,13 @@ private:
+   SmallPtrSet<BasicBlock *, 16> MultiplyBlocks;
+   DenseMap<BasicBlock *, bool> AllLanes;
+ 
++  bool startsNextIteration(BasicBlock *From, BasicBlock *To, BasicBlock *Both);
+   bool reachesOrTraps(BasicBlock *From, BasicBlock *To);
+   bool allLanes(BasicBlock *BB);
+   bool lanesArriveTogether(BasicBlock *BB);
++  bool lanesLeaveTogether(BasicBlock *From, BasicBlock *To);
++  bool sameForEveryLane(Value *V, BasicBlock *At);
++  bool Irreducible = false;
+   bool carryTiles(BasicBlock &BB);
+   bool convertAfterLoop(IntrinsicInst *Split);
+   void carryTile(BasicBlock &BB, PHINode *const Phis[8]);
+@@ -483,31 +494,42 @@ void Gfx12Combiner::lower(CallInst *First, CallInst *Second) {
+   }
+ }
+ 
+-// Every path from From reaches To or ends in unreachable (a trap); paths that
+-// go round a loop and come back are followed once.
++// An edge that starts the next iteration of a loop that Both is in as well:
++// lanes that parted in one iteration may come together again there, and what a
++// lane runs in the next is not what the others run in this one.
++bool Gfx12Combiner::startsNextIteration(BasicBlock *From, BasicBlock *To,
++                                        BasicBlock *Both) {
++  Loop *L = LI.getLoopFor(To);
++  return L && L->getHeader() == To && L->contains(From) && L->contains(Both);
++}
++
++// Every path from From reaches To or ends in unreachable (a trap), in the same
++// iteration of the loops both are in; paths that go round another loop and come
++// back are followed once.
+ bool Gfx12Combiner::reachesOrTraps(BasicBlock *From, BasicBlock *To) {
+   if (From == To) {
+     return true;
+   }
+-  SmallVector<BasicBlock *, 16> Work(successors(From));
+-  SmallPtrSet<BasicBlock *, 32> Seen;
+-  Seen.insert(From);
++  SmallVector<BasicBlock *, 16> Work{From};
++  SmallPtrSet<BasicBlock *, 32> Seen{From};
+   while (!Work.empty()) {
+     BasicBlock *BB = Work.pop_back_val();
+-    if (BB == To || !Seen.insert(BB).second) {
+-      continue;
+-    }
+-    if (Seen.size() > 4096) {
+-      return false;
+-    }
+     if (isa<UnreachableInst>(BB->getTerminator())) {
+       continue;
+     }
+-    if (succ_empty(BB)) {
++    if (succ_empty(BB) || Seen.size() > 4096) {
+       return false;
+     }
+     for (BasicBlock *Succ : successors(BB)) {
+-      Work.push_back(Succ);
++      if (Succ == To) {
++        continue;
++      }
++      if (startsNextIteration(BB, Succ, To)) {
++        return false;
++      }
++      if (Seen.insert(Succ).second) {
++        Work.push_back(Succ);
++      }
+     }
+   }
+   return true;
+@@ -516,14 +538,29 @@ bool Gfx12Combiner::reachesOrTraps(BasicBlock *From, BasicBlock *To) {
+ // The cross-lane permutes of a conversion are only right where every lane of
+ // the wave is active. mma.sync is executed by all of them, so a block that runs
+ // exactly when a lowered multiply's block does (one dominates the other, and
+-// every path from it reaches the other or traps) runs with every lane.
++// every path from it reaches the other or traps) runs with every lane. Not
++// where the block is in a loop that the multiply is not in: lanes may leave that
++// loop one by one, and its last iterations run without the ones that left. (A
++// loop with two ways in is not one LoopInfo knows of: then only the multiplies'
++// own blocks count.)
+ bool Gfx12Combiner::allLanes(BasicBlock *BB) {
+   auto [It, New] = AllLanes.try_emplace(BB, false);
+   if (!New) {
+     return It->second;
+   }
+   bool Yes = false;
++  Loop *L = LI.getLoopFor(BB);
+   for (BasicBlock *M : MultiplyBlocks) {
++    if (L && !L->contains(M)) {
++      continue;
++    }
++    if (M == BB) {
++      Yes = true;
++      break;
++    }
++    if (Irreducible) {
++      continue;
++    }
+     if ((DT.dominates(BB, M) && reachesOrTraps(BB, M)) ||
+         (DT.dominates(M, BB) && reachesOrTraps(M, BB))) {
+       Yes = true;
+@@ -549,13 +586,114 @@ bool Gfx12Combiner::lanesArriveTogether(BasicBlock *BB) {
+   return true;
+ }
+ 
++// From runs with every lane, and when it goes on to To every lane goes there:
++// on every other way out of From the lanes would come to a multiply (or trap)
++// that the lanes gone to To have no way of coming to at the same time, and a
++// multiply is run by every lane or not at all. This is a loop left after a
++// multiply: a lane that stayed behind would make the next one alone.
++bool Gfx12Combiner::lanesLeaveTogether(BasicBlock *From, BasicBlock *To) {
++  if (!allLanes(From) || Irreducible) {
++    return false;
++  }
++  // the multiplies that the lanes going another way come to first
++  SmallPtrSet<BasicBlock *, 4> First;
++  SmallPtrSet<BasicBlock *, 32> Seen;
++  SmallVector<std::pair<BasicBlock *, BasicBlock *>, 16> Work;
++  for (BasicBlock *X : successors(From)) {
++    if (X != To) {
++      Work.push_back({From, X});
++    }
++  }
++  while (!Work.empty()) {
++    auto [U, V] = Work.pop_back_val();
++    if (V == To || startsNextIteration(U, V, To)) {
++      return false;
++    }
++    if (!Seen.insert(V).second) {
++      continue;
++    }
++    if (MultiplyBlocks.contains(V)) {
++      First.insert(V);
++      continue;
++    }
++    if (isa<UnreachableInst>(V->getTerminator())) {
++      continue;
++    }
++    if (succ_empty(V) || Seen.size() > 4096) {
++      return false;
++    }
++    for (BasicBlock *Next : successors(V)) {
++      Work.push_back({V, Next});
++    }
++  }
++  // and the lanes in To do not come to one of those at the same time: not
++  // without starting the next iteration of a loop that it is in. (A multiply
++  // after the loop is one they may well come to after another iteration.)
++  for (BasicBlock *M : First) {
++    Seen.clear();
++    Seen.insert(To);
++    SmallVector<BasicBlock *, 16> After{To};
++    while (!After.empty()) {
++      BasicBlock *U = After.pop_back_val();
++      if (U == M || Seen.size() > 4096) {
++        return false;
++      }
++      for (BasicBlock *V : successors(U)) {
++        if (!startsNextIteration(U, V, M) && Seen.insert(V).second) {
++          After.push_back(V);
++        }
++      }
++    }
++  }
++  return true;
++}
++
++// At At, where every lane comes, each has V from the same time it was made. What
++// a loop that At is not in makes is, for each lane, from the lane's own last
++// iteration: the same one only if every lane ran each of them. (A tile's
++// registers are not the lane's own elements: a mix of two tiles is neither.)
++bool Gfx12Combiner::sameForEveryLane(Value *V, BasicBlock *At) {
++  auto *I = dyn_cast<Instruction>(V);
++  if (!I || I->getParent() == At) {
++    return true;
++  }
++  Loop *L = LI.getLoopFor(I->getParent());
++  if (!Irreducible && (!L || L->contains(At))) {
++    return true;
++  }
++  return allLanes(I->getParent());
++}
++
+ // Eight i32 phis that take the eight lanes of one tile from a predecessor
+ // become one phi of the tile, where every lane comes in from the same
+ // predecessor (a tile phi of lanes from different predecessors would mix them).
++// A predecessor that brings nothing, eight zeros or undefined values, may bring
++// some lanes only (a kernel's way past its loop, when it has nothing to
++// multiply): converted among any of the lanes, zeros are zeros.
+ bool Gfx12Combiner::carryTiles(BasicBlock &BB) {
+-  if (!lanesArriveTogether(&BB)) {
++  if (BB.phis().empty()) {
+     return false;
+   }
++  const bool Together = lanesArriveTogether(&BB);
++  auto Arrive = [&](PHINode *const Phis[8]) {
++    if (Together) {
++      return true;
++    }
++    SmallPtrSet<BasicBlock *, 8> Checked;
++    for (BasicBlock *In : Phis[0]->blocks()) {
++      if (!Checked.insert(In).second) {
++        continue;
++      }
++      bool Nothing = true;
++      for (unsigned T = 0; T < 8; ++T) {
++        Nothing &= isNothing(Phis[T]->getIncomingValueForBlock(In));
++      }
++      if (!Nothing && !lanesLeaveTogether(In, &BB)) {
++        return false;
++      }
++    }
++    return true;
++  };
+   struct Group {
+     PHINode *Phis[8] = {};
+     bool Bad = false;
+@@ -595,7 +733,7 @@ bool Gfx12Combiner::carryTiles(BasicBlock &BB) {
+         Distinct.insert(Phi);
+       }
+     }
+-    if (Distinct.size() == 8) {
++    if (Distinct.size() == 8 && Arrive(G.Phis)) {
+       carryTile(BB, G.Phis);
+       return true;
+     }
+@@ -618,7 +756,8 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
+     for (unsigned T = 0; T < 8; ++T) {
+       Values[T] = Phis[T]->getIncomingValueForBlock(In);
+     }
+-    // the eight lanes of one tile: the tile; all zero: zero; else converted
++    // the eight lanes of one tile: the tile; all zero or undefined: zero; else
++    // converted
+     IntrinsicInst *Split = nullptr;
+     bool OneTile = true, Zero = true;
+     for (unsigned T = 0; T < 8; ++T) {
+@@ -629,11 +768,10 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
+       } else {
+         Split = S;
+       }
+-      auto *Constant = dyn_cast<llvm::Constant>(Values[T]);
+-      Zero &= Constant && Constant->isNullValue();
++      Zero &= isNothing(Values[T]);
+     }
+     Value *Incoming;
+-    if (OneTile) {
++    if (OneTile && sameForEveryLane(Split->getArgOperand(0), In)) {
+       Incoming = Split->getArgOperand(0);
+     } else if (Zero) {
+       Incoming = Constant::getNullValue(V8I32);
+@@ -678,15 +816,17 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
+       bool O = false;
+       Value *X = selectAgainstZero(Lanes[T], C, O);
+       // one condition for the whole wave: a tile's registers hold other lanes'
+-      // elements
++      // elements. (The wave's where it is made, and still where it is used.)
+       Selected &= X == Phis[T] && C && UI.isUniformAtDef(C) &&
++                  sameForEveryLane(C, I.getParent()) &&
+                   (T == 0 || (C == Cond && O == OnTrue));
+       if (T == 0) {
+         Cond = C;
+         OnTrue = O;
+       }
+     }
+-    if ((Plain || Selected) && DT.dominates(Tile, &I)) {
++    if ((Plain || Selected) && DT.dominates(Tile, &I) &&
++        sameForEveryLane(Tile, I.getParent())) {
+       Rebuilds.push_back({cast<IntrinsicInst>(&I), Plain ? nullptr : Cond, OnTrue});
+     }
+   }
+@@ -792,7 +932,7 @@ bool Gfx12Combiner::convertAfterLoop(IntrinsicInst *Split) {
+     return false;
+   }
+   Instruction *At = &*Exit->getFirstInsertionPt();
+-  if (!DT.dominates(Tile, At)) {
++  if (!DT.dominates(Tile, At) || !sameForEveryLane(Tile, Exit)) {
+     return false;
+   }
+   // (the conversion goes before At, which may be one of the users itself; a
+@@ -835,6 +975,7 @@ bool Gfx12Combiner::run() {
+   if (MMAs.empty()) {
+     return false;
+   }
++  Irreducible = containsIrreducibleCFG<const BasicBlock *>(RPOT, LI);
+ 
+   choosePairs();
+ 
+diff --git a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/LowerMatrixConversions.cpp b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/LowerMatrixConversions.cpp
+index f255781..7d77954 100644
+--- a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/LowerMatrixConversions.cpp
++++ b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/LowerMatrixConversions.cpp
+@@ -215,8 +215,6 @@ private:
+                                  Value *NVSecond);
+   Value *dMatrixSplitGfx12(IRBuilder<> &Builder, Value *AMDFragment,
+                            bool Truncate);
+-  Value *selectByBits(IRBuilder<> &Builder, Value *Index,
+-                      ArrayRef<Value *> Values);
+ 
+   Value *getLaneNumber();
+ 
+@@ -329,92 +327,99 @@ Value *LowerMatrixConversions::aMatrixConvertI8Half(IRBuilder<> &Builder,
+ // k; two of NVIDIA's multiplies that share A are one AMD multiply, the first's
+ // columns in AMD's columns 0-7 and the second's in 8-15.
+ 
+-// Index chooses among Values (a power of two of them) by its low bits
+-Value *LowerMatrixConversions::selectByBits(IRBuilder<> &Builder, Value *Index,
+-                                            ArrayRef<Value *> Values) {
+-  SmallVector<Value *, 8> Level(Values.begin(), Values.end());
+-  for (unsigned Bit = 0; Level.size() > 1; ++Bit) {
++//
++// Between the layouts a lane's registers all go to different lanes, and what a
++// lane gets comes from as many. Each exchange therefore takes as many permutes
++// as a lane has registers to give, one from every lane in each: in round r a
++// lane gives its register (own index ^ r), which is what the lane that reads it
++// in that round wants, and exchangeByBits puts registers in the order of the
++// rounds and what came back in the order of the registers.
++
++// The Values (a power of two of them) in another order: element I of the result
++// is element I ^ Index, for the low bits of Index
++static SmallVector<Value *, 8> exchangeByBits(IRBuilder<> &Builder,
++                                              Value *Index,
++                                              ArrayRef<Value *> Values) {
++  SmallVector<Value *, 8> Order(Values.begin(), Values.end());
++  for (size_t Bit = 1; Bit < Values.size(); Bit <<= 1) {
+     Value *IsSet = Builder.CreateICmpNE(
+-        Builder.CreateAnd(Index, Builder.getInt32(1u << Bit)),
++        Builder.CreateAnd(Index, Builder.getInt32(uint32_t(Bit))),
+         Builder.getInt32(0));
+     SmallVector<Value *, 8> Next;
+-    for (size_t I = 0; I + 1 < Level.size(); I += 2) {
+-      Next.push_back(Builder.CreateSelect(IsSet, Level[I + 1], Level[I]));
++    for (size_t I = 0; I < Order.size(); ++I) {
++      Next.push_back(Builder.CreateSelect(IsSet, Order[I ^ Bit], Order[I]));
+     }
+-    Level = Next;
++    Order = Next;
+   }
+-  return Level[0];
++  return Order;
+ }
+ 
+-// NVIDIA's A (four registers) as the A of the two k halves; each is <4 x i32>,
+-// of which elements 0 and 1 are AMD's two registers (CombineMMA takes those)
+-Value *LowerMatrixConversions::aMatrixSplitI8Gfx12(IRBuilder<> &Builder,
+-                                                   Value *NVFragment) {
+-  Value *Lane = getLaneNumber();
+-  Value *Row = Builder.CreateAnd(Lane, 15, "a.row");
+-  Value *Half = Builder.CreateLShr(Lane, 4, "a.half");
+-  Value *LowRow = Builder.CreateICmpULT(Row, Builder.getInt32(8), "a.low.row");
++// NVIDIA's A or B as that of the two k halves. Registers has, for each half of
++// k, the register of rows (A) or columns (B) 0-7 and that of 8-15. Each half of
++// the result is <4 x i32>, of which elements 0 and 1 are AMD's two registers
++// (CombineMMA takes those).
++static Value *splitI8Gfx12(IRBuilder<> &Builder, Value *Lane,
++                           ArrayRef<Value *> Registers) {
++  // AMD's lane has row or column Lane % 16, and k = 8 * (Lane / 16) + 4 * q of
++  // its half in register q: NVIDIA's thread 4 * (Lane % 8) + 2 * (Lane / 16) + q
++  Value *High = Builder.CreateAnd(Builder.CreateLShr(Lane, 3), 1, "ab.high");
++  Value *Base = Builder.CreateOr(
++      Builder.CreateOr(Builder.CreateShl(Builder.CreateAnd(Lane, 7), 2),
++                       Builder.CreateShl(Builder.CreateLShr(Lane, 4), 1)),
++      High, "ab.src");
+   auto *V4I32Ty = FixedVectorType::get(Builder.getInt32Ty(), 4);
+-  Value *Halves[2];
++  Type *ReturnTy = StructType::get(V4I32Ty, V4I32Ty);
++  Value *Result = PoisonValue::get(ReturnTy);
+   for (uint32_t W = 0; W < 2; ++W) {
+-    Value *Out = PoisonValue::get(V4I32Ty);
+-    Value *RegLow = Builder.CreateExtractElement(NVFragment, uint64_t(2 * W));
+-    Value *RegHigh =
+-        Builder.CreateExtractElement(NVFragment, uint64_t(2 * W + 1));
+-    for (uint32_t Q = 0; Q < 2; ++Q) {
+-      // NVIDIA's thread 4 * (row % 8) + (k % 16) / 4 has it, in register
+-      // 2 * (k / 16) + (row / 8)
+-      Value *Src = Builder.CreateAdd(
+-          Builder.CreateShl(Builder.CreateAnd(Row, 7), 2),
+-          Builder.CreateAdd(Builder.CreateShl(Half, 1), Builder.getInt32(Q)),
+-          "a.src");
+-      Value *FromLow = bpermuteLane(Builder, Src, RegLow, "a.low");
+-      Value *FromHigh = bpermuteLane(Builder, Src, RegHigh, "a.high");
+-      Out = Builder.CreateInsertElement(
+-          Out, Builder.CreateSelect(LowRow, FromLow, FromHigh), uint64_t(Q));
++    // in round r thread 4 * g + t gives the register of t % 2 ^ r
++    SmallVector<Value *, 8> Give =
++        exchangeByBits(Builder, Lane, Registers.slice(2 * W, 2));
++    Value *Got[2];
++    for (uint32_t R = 0; R < 2; ++R) {
++      Got[R] = bpermuteLane(Builder,
++                            Builder.CreateXor(Base, Builder.getInt32(R)),
++                            Give[R], "ab.got");
+     }
+-    Halves[W] = Out;
++    SmallVector<Value *, 8> Q = exchangeByBits(Builder, High, Got);
++    Value *Half = PoisonValue::get(V4I32Ty);
++    Half = Builder.CreateInsertElement(Half, Q[0], uint64_t(0));
++    Half = Builder.CreateInsertElement(Half, Q[1], uint64_t(1));
++    Result = Builder.CreateInsertValue(Result, Half, W);
+   }
+-  Type *ReturnTy = StructType::get(V4I32Ty, V4I32Ty);
+-  Value *Result = PoisonValue::get(ReturnTy);
+-  Result = Builder.CreateInsertValue(Result, Halves[0], 0);
+-  return Builder.CreateInsertValue(Result, Halves[1], 1);
++  return Result;
+ }
+ 
+-// Two of NVIDIA's B (two registers each) as the B of the two k halves, the
+-// first's columns in AMD's columns 0-7; layout of the result as for A
++// NVIDIA's A: registers 0 and 1 the first half of k, rows 0-7 and 8-15
++Value *LowerMatrixConversions::aMatrixSplitI8Gfx12(IRBuilder<> &Builder,
++                                                   Value *NVFragment) {
++  Value *Registers[4];
++  for (uint32_t I = 0; I < 4; ++I) {
++    Registers[I] = Builder.CreateExtractElement(NVFragment, uint64_t(I));
++  }
++  return splitI8Gfx12(Builder, getLaneNumber(), Registers);
++}
++
++// Two of NVIDIA's B (two registers each, one for each half of k), the first's
++// columns in AMD's columns 0-7
+ Value *LowerMatrixConversions::bMatrixReshapeI8Gfx12(IRBuilder<> &Builder,
+                                                      Value *NVFirst,
+                                                      Value *NVSecond) {
+-  Value *Lane = getLaneNumber();
+-  Value *Column = Builder.CreateAnd(Lane, 15, "b.column");
+-  Value *Half = Builder.CreateLShr(Lane, 4, "b.half");
+-  Value *InFirst =
+-      Builder.CreateICmpULT(Column, Builder.getInt32(8), "b.in.first");
+-  auto *V4I32Ty = FixedVectorType::get(Builder.getInt32Ty(), 4);
+-  Value *Halves[2];
++  Value *Registers[4];
+   for (uint32_t W = 0; W < 2; ++W) {
+-    Value *Out = PoisonValue::get(V4I32Ty);
+-    Value *RegFirst = Builder.CreateExtractElement(NVFirst, uint64_t(W));
+-    Value *RegSecond = Builder.CreateExtractElement(NVSecond, uint64_t(W));
+-    for (uint32_t Q = 0; Q < 2; ++Q) {
+-      // NVIDIA's thread 4 * (column % 8) + (k % 16) / 4, register k / 16
+-      Value *Src = Builder.CreateAdd(
+-          Builder.CreateShl(Builder.CreateAnd(Column, 7), 2),
+-          Builder.CreateAdd(Builder.CreateShl(Half, 1), Builder.getInt32(Q)),
+-          "b.src");
+-      Value *FromFirst = bpermuteLane(Builder, Src, RegFirst, "b.first");
+-      Value *FromSecond = bpermuteLane(Builder, Src, RegSecond, "b.second");
+-      Out = Builder.CreateInsertElement(
+-          Out, Builder.CreateSelect(InFirst, FromFirst, FromSecond),
+-          uint64_t(Q));
+-    }
+-    Halves[W] = Out;
++    Registers[2 * W] = Builder.CreateExtractElement(NVFirst, uint64_t(W));
++    Registers[2 * W + 1] = Builder.CreateExtractElement(NVSecond, uint64_t(W));
+   }
+-  Type *ReturnTy = StructType::get(V4I32Ty, V4I32Ty);
+-  Value *Result = PoisonValue::get(ReturnTy);
+-  Result = Builder.CreateInsertValue(Result, Halves[0], 0);
+-  return Builder.CreateInsertValue(Result, Halves[1], 1);
++  return splitI8Gfx12(Builder, getLaneNumber(), Registers);
++}
++
++// Where NVIDIA's two fragments of C or D have what AMD's lane has: register
++// 2 * (row / 8) + column % 2 of fragment column / 8, counted 4 * fragment on
++static Value *fragmentRegister(IRBuilder<> &Builder, Value *Lane) {
++  Value *Column = Builder.CreateAnd(Lane, 1);
++  Value *Row = Builder.CreateAnd(Builder.CreateLShr(Lane, 3), 2);
++  Value *Fragment = Builder.CreateAnd(Builder.CreateLShr(Lane, 1), 4);
++  return Builder.CreateOr(Builder.CreateOr(Column, Row), Fragment,
++                          "cd.register");
+ }
+ 
+ // Two of NVIDIA's C (four registers each) as AMD's C (eight registers)
+@@ -430,30 +435,29 @@ Value *LowerMatrixConversions::cMatrixConcatenateGfx12(IRBuilder<> &Builder,
+     }
+   }
+   Value *Lane = getLaneNumber();
+-  Value *Column = Builder.CreateAnd(Lane, 15, "c.column");
+-  Value *Half = Builder.CreateLShr(Lane, 4, "c.half");
+-  // NVIDIA's register 2 * (row / 8) + column % 2, of the first or the second
+-  Value *Element = Builder.CreateOr(Builder.CreateShl(Half, 1),
+-                                    Builder.CreateAnd(Column, 1), "c.element");
+-  Value *InFirst =
+-      Builder.CreateICmpULT(Column, Builder.getInt32(8), "c.in.first");
+-  Value *ColumnPair = Builder.CreateLShr(Builder.CreateAnd(Column, 7), 1);
++  Value *Registers[8];
++  for (uint32_t E = 0; E < 4; ++E) {
++    Registers[E] = Builder.CreateExtractElement(NVFirst, uint64_t(E));
++    Registers[4 + E] = Builder.CreateExtractElement(NVSecond, uint64_t(E));
++  }
++  // AMD's register j is row 8 * (Lane / 16) + j: NVIDIA's thread
++  // 4 * j + column % 8 / 2, whose register is the same for every j
++  Value *Register = fragmentRegister(Builder, Lane);
++  Value *Base = Builder.CreateOr(
++      Builder.CreateShl(Register, 2),
++      Builder.CreateAnd(Builder.CreateLShr(Lane, 1), 3), "c.src");
++  SmallVector<Value *, 8> Give =
++      exchangeByBits(Builder, Builder.CreateLShr(Lane, 2), Registers);
++  Value *Got[8];
++  for (uint32_t R = 0; R < 8; ++R) {
++    Got[R] =
++        bpermuteLane(Builder, Builder.CreateXor(Base, Builder.getInt32(4 * R)),
++                     Give[R], "c.got");
++  }
++  SmallVector<Value *, 8> Rows = exchangeByBits(Builder, Register, Got);
+   Value *Out = PoisonValue::get(RetTy);
+   for (uint32_t J = 0; J < 8; ++J) {
+-    // AMD's register J is row 8 * half + J: NVIDIA's thread 4 * J + column / 2
+-    Value *Src = Builder.CreateAdd(Builder.getInt32(4 * J), ColumnPair, "c.src");
+-    Value *First[4], *Second[4];
+-    for (uint32_t E = 0; E < 4; ++E) {
+-      First[E] = bpermuteLane(
+-          Builder, Src, Builder.CreateExtractElement(NVFirst, uint64_t(E)),
+-          "c.first");
+-      Second[E] = bpermuteLane(
+-          Builder, Src, Builder.CreateExtractElement(NVSecond, uint64_t(E)),
+-          "c.second");
+-    }
+-    Value *V = Builder.CreateSelect(InFirst, selectByBits(Builder, Element, First),
+-                                    selectByBits(Builder, Element, Second));
+-    Out = Builder.CreateInsertElement(Out, V, uint64_t(J));
++    Out = Builder.CreateInsertElement(Out, Rows[J], uint64_t(J));
+   }
+   return Out;
+ }
+@@ -464,30 +468,40 @@ Value *LowerMatrixConversions::dMatrixSplitGfx12(IRBuilder<> &Builder,
+                                                  Value *AMDFragment,
+                                                  bool Truncate) {
+   Value *Lane = getLaneNumber();
+-  Value *Group = Builder.CreateLShr(Lane, 2, "d.group");
+-  Value *InGroup = Builder.CreateAnd(Lane, 3, "d.in.group");
+-  Value *Regs[8];
++  Value *Registers[8];
+   for (uint32_t J = 0; J < 8; ++J) {
+-    Regs[J] = Builder.CreateExtractElement(AMDFragment, uint64_t(J));
++    Registers[J] = Builder.CreateExtractElement(AMDFragment, uint64_t(J));
+   }
++  // thread 4 * g + t has row g and columns 2 * t and 2 * t + 1 of each fragment
++  // and of each half of the rows: register g of AMD's lanes
++  // c + 2 * t + 8 * fragment + 16 * half
++  Value *Group = Builder.CreateLShr(Lane, 2, "d.group");
++  auto LaneOf = [](uint32_t Register) {
++    return (Register & 1) | (Register & 4) << 1 | (Register & 2) << 3;
++  };
++  Value *Base = Builder.CreateShl(Builder.CreateAnd(Lane, 3), 1);
++  Base = Builder.CreateOr(Base, Builder.CreateAnd(Group, 1));
++  Base = Builder.CreateOr(Base,
++                          Builder.CreateShl(Builder.CreateAnd(Group, 4), 1));
++  Base = Builder.CreateOr(
++      Base, Builder.CreateShl(Builder.CreateAnd(Group, 2), 3), "d.src");
++  SmallVector<Value *, 8> Give =
++      exchangeByBits(Builder, fragmentRegister(Builder, Lane), Registers);
++  Value *Got[8];
++  for (uint32_t R = 0; R < 8; ++R) {
++    Got[R] = bpermuteLane(
++        Builder, Builder.CreateXor(Base, Builder.getInt32(LaneOf(R))), Give[R],
++        "d.got");
++  }
++  SmallVector<Value *, 8> Elements = exchangeByBits(Builder, Group, Got);
+   auto *V4I32Ty = FixedVectorType::get(Builder.getInt32Ty(), 4);
+   Value *Frags[2];
+-  for (uint32_t Fr = 0; Fr < (Truncate ? 1u : 2u); ++Fr) {
+-    Value *Out = PoisonValue::get(V4I32Ty);
++  for (uint32_t Fr = 0; Fr < 2; ++Fr) {
++    Frags[Fr] = PoisonValue::get(V4I32Ty);
+     for (uint32_t I = 0; I < 4; ++I) {
+-      // row g + 8 * (i / 2), column 2t + i % 2 of this fragment: AMD's lane
+-      // 8 * fragment + column + 16 * (row / 8), register row % 8 = g
+-      Value *Src = Builder.CreateAdd(
+-          Builder.CreateShl(InGroup, 1),
+-          Builder.getInt32(8 * Fr + (I & 1) + 16 * (I >> 1)), "d.src");
+-      Value *Read[8];
+-      for (uint32_t J = 0; J < 8; ++J) {
+-        Read[J] = bpermuteLane(Builder, Src, Regs[J], "d.read");
+-      }
+-      Out = Builder.CreateInsertElement(Out, selectByBits(Builder, Group, Read),
+-                                        uint64_t(I));
++      Frags[Fr] = Builder.CreateInsertElement(
++          Frags[Fr], Elements[4 * Fr + I], uint64_t(I));
+     }
+-    Frags[Fr] = Out;
+   }
+   if (Truncate) {
+     return Frags[0];

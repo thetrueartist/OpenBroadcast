@@ -15,7 +15,7 @@ RDNA4 has to be built on: ZLUDA has one for RDNA3 only, and runs a software stan
 
 ## Checking ZLUDA's RDNA4 path without a GPU
 
-ZLUDA patch 0014 builds a path for NVIDIA's int8 multiply on those tables (`ZLUDA_WMMA=1`, the
+ZLUDA patches 0014 and 0015 build a path for NVIDIA's int8 multiply on those tables (`ZLUDA_WMMA=1`, the
 setting "RDNA4 matrix instructions"). Two tools here check it offline:
 
 * `simt_ir.py` runs one LLVM IR kernel as ZLUDA's compiler leaves it for gfx1201, for one wave of 32

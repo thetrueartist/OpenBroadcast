@@ -32,8 +32,8 @@ The kernels:
   next19 the accumulators cleared on a condition that is the wave's in the loop that makes it, and
          each lane's own where it is used, as each left that loop in another iteration
 
-loop11 on, and the limits on lane permutes, are for ZLUDA patch 0015, which is not here yet: with 0014
-alone this check fails.
+loop11 on, and the limits on lane permutes, are for ZLUDA patch 0015: with 0014 alone this check fails
+(next16 to next19 and loop15 on their results).
 
 This is a check of the compiler pass and of nothing else: it is not GPU validation.
 """
@@ -171,9 +171,10 @@ def next_ptx(name: str, shape: str) -> str:
     "again": a multiply of its own first, then one of two pairs by the iteration, and a block lanes
     below 16 run every time and all of them the last time, the only one the loop is left from;
     "after": lanes below 16 leave the last iteration early, the others go on to change the
-    accumulators; "own": the pair in the first iteration only, zeros in the others, and lane L leaves
-    after iteration L % 4; "clear": before the pair a loop that lane L leaves in an iteration of its
-    own, and the accumulators cleared on what that iteration computed."""
+    accumulators; "own": the pair in iteration x only, zeros in the others, and lane L leaves after
+    iteration L % 4 (x is 0, which the compiler does not know); "clear": before the pair a loop that
+    lane L leaves in an iteration of its own, and the accumulators cleared on what that iteration
+    computed. What else the loops compute keeps LLVM from turning them into another shape."""
     L = [HEAD, f".visible .entry {name}(.param .u64 p_a, .param .u64 p_b, .param .u64 p_c, .param .u64 p_d, "
                f".param .u32 p_n, .param .u32 p_x)", ".maxntid 32, 1, 1", "{"]
     L += _regs("b32", [f"a{i}" for i in range(4)] + [f"b{i}" for i in range(8)] + [f"c{i}" for i in range(8)]
@@ -200,17 +201,20 @@ def next_ptx(name: str, shape: str) -> str:
         L += pair[1] + ["  @%clr bra SOME;", "  bra NEXT;", "EVEN:"] + pair[0] + ["  @!%clr bra NEXT;", "SOME:"]
         L += change + ["  @%q bra AFTER;", "NEXT:", "  add.u32 %i, %i, 1;", "  bra LOOP;"]
     elif shape == "after":
+        for k in range(12):                      # too much to copy in front of the loop with its test
+            L += [f"  mad.lo.s32 %x, %x, {2 * k + 5}, %i;", f"  shr.u32 %y, %x, {k + 3};", "  xor.b32 %x, %x, %y;"]
+        L += ["  st.global.b32 [%pd+1028], %x;"]
         L += ["  setp.eq.u32 %p, %i, %n;", "  @%p bra AFTER;", "  and.b32 %odd, %i, 1;", "  setp.eq.u32 %p, %odd, 1;",
               "  @%p bra ZERO;"] + pair[0]
         L += ["  setp.eq.u32 %q, %i, %last;", "  and.pred %q, %q, %low;", "  @%q bra AFTER;", "  bra BOTH;", "ZERO:"]
         L += zeros + ["BOTH:"] + change + ["  add.u32 %i, %i, 1;", "  bra LOOP;"]
     elif shape == "own":
-        L += ["  setp.ne.u32 %p, %i, 0;", "  @%p bra ZERO;"] + pair[0] + ["  bra BOTH;", "ZERO:"] + zeros
+        L += ["  setp.ne.u32 %p, %i, %x;", "  @%p bra ZERO;"] + pair[0] + ["  bra BOTH;", "ZERO:"] + zeros
         L += ["BOTH:", "  st.global.b32 [%pd+1024], %c0;", "  and.b32 %odd, %lane, 3;", "  setp.eq.u32 %p, %i, %odd;",
               "  @%p bra AFTER;", "  add.u32 %i, %i, 1;", "  bra LOOP;"]
     elif shape == "clear":
         L += ["OWN:", "  mad.lo.s32 %x, %x, 5, 3;", "  and.b32 %y, %x, 8;", "  setp.eq.u32 %clr, %y, 0;",
-              "  xor.b32 %y, %x, %lane;", "  and.b32 %y, %y, 3;", "  setp.ne.u32 %p, %y, 0;",
+              "  selp.b32 %y, 16, 0, %clr;", "  add.u32 %x, %x, %y;", "  xor.b32 %y, %x, %lane;", "  and.b32 %y, %y, 3;", "  setp.ne.u32 %p, %y, 0;",
               "  st.global.b32 [%pd+1024], %x;", "  @%p bra OWN;"]
         L += [f"  selp.b32 %c{r}, 0, %c{r}, %clr;" for r in range(8)] + ["  add.u32 %x, %i, 1;"] + pair[0] + turn
     L += ["AFTER:"] + (pair[1] if shape != "clear" else [])
@@ -426,16 +430,18 @@ def check_next(ir: str, kernel: str, seed: int, n: int, shape: str) -> list:
         w.mark = [w.c[lane][0] if lane & 3 == 0 else 0 for lane in range(32)]
         w.c = [w.c[lane] if lane & 3 == 0 else [0] * 8 for lane in range(32)]
         w.pair(1)
-        return w.check(ir, kernel, [n, x0])
+        return w.check(ir, kernel, [n, 0])
     x = [x0] * 32
     for i in range(n):
         for lane in range(32):
             while True:
                 x[lane] = (x[lane] * 5 + 3) & 0xFFFFFFFF
+                clear = x[lane] & 8 == 0
+                x[lane] = (x[lane] + 16 * clear) & 0xFFFFFFFF
                 w.mark[lane] = x[lane]
                 if (x[lane] ^ lane) & 3 == 0:
                     break
-            if x[lane] & 8 == 0:
+            if clear:
                 w.c[lane] = [0] * 8
             x[lane] = i + 1
         w.pair(0)

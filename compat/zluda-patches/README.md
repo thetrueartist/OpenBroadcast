@@ -1,6 +1,6 @@
 # ZLUDA changes for NVIDIA's Maxine audio runtime and TensorRT
 
-Fourteen patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
+Fifteen patches against [vosen/ZLUDA](https://github.com/vosen/ZLUDA) at commit `eb89ae3` (11 Nov 2026),
 applied in order:
 
 ```
@@ -19,12 +19,41 @@ git -C ZLUDA apply ../compat/zluda-patches/0011-the-kept-translation-and-the-sha
 git -C ZLUDA apply ../compat/zluda-patches/0012-float-modes.patch
 git -C ZLUDA apply ../compat/zluda-patches/0013-the-cache-waits-for-another-process.patch
 git -C ZLUDA apply ../compat/zluda-patches/0014-rdna4-matrix-instructions.patch
+git -C ZLUDA apply ../compat/zluda-patches/0015-matrix-path-lanes-that-part-and-fewer-permutes.patch
 ```
 
-0014 also changes ZLUDA's LLVM (`ext/llvm-project`, a submodule); `git apply` in the ZLUDA checkout
+0014 and 0015 also change ZLUDA's LLVM (`ext/llvm-project`, a submodule); `git apply` in the ZLUDA checkout
 patches it, and the build script resets the submodules first.
 
 `compat/build_zluda_windows.py` does this, and the rest of the build, on Windows.
+
+## 0015: the matrix path where lanes part, and with fewer permutes
+
+Three changes to 0014's path, which stays off by default:
+
+* **Loops that can be passed by.** Most of NVIDIA's int8 kernels skip their loop when there is nothing
+  to multiply, and what they store after it is then registers never written, or zeros. 0014 carried
+  a tile past the loop only if every lane came from the same block, which it could not show there,
+  so it converted the accumulators back to NVIDIA's layout in every iteration. A tile is now carried
+  where each way in brings either nothing (zeros are zeros whichever lanes are there) or every lane:
+  lanes that leave a loop after a multiply all leave it, since one that stayed would make the next
+  multiply alone.
+* **Conversions with the fewest permutes.** Between the two layouts each of a lane's registers goes to
+  a different lane. 0014 read every register from every lane it might be in and chose afterwards: 64
+  permutes to convert a tile, 8 for A or for a pair of B. Now each lane gives in round r its register
+  (own index XOR r), and one permute a round has something for every lane: 8, and 4.
+* **Five ways it could be wrong.** All in code whose lanes part, in shapes that none of NVIDIA's kernels
+  that were read has: a conversion in a loop that lanes leave one by one, after the multiplies; in a
+  block that lanes only all reach in some later iteration; where lanes that part in a loop come
+  together at a multiply after it; a tile, or the condition that clears one, taken out of a loop that
+  each lane left in another iteration. A path to a multiply now has to stay in the iteration, a
+  multiply counts for the blocks of its own loops, and a tile is taken as it is only where every lane
+  has the same one. In a kernel with irreducible control flow only the multiplies' own blocks count.
+
+`compat/matrix_probe/wmma_check.py` has a kernel for each (`loop11`, `loop12`, `part13`, `part14`,
+`next16` to `next19`, `loop15`), and its interpreter runs lanes that take different ways, so their
+results are compared with `mma.sync`'s: 0014 gets `next16` to `next19` and `loop15` wrong, and this
+gets them right.
 
 ## 0014: RDNA4's matrix instructions for NVIDIA's int8 multiply (experimental, off by default)
 
