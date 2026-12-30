@@ -248,7 +248,7 @@ main loop with one of its side loops. Counted by the multiply work a loop does, 
 0.20 to 0.29 of the emulation's in Denoising's kernels and in the largest of the others, and 0.63 to
 1.05 in most of GreenScreen's, FaceBoxDetection's and GazeRedirection's: those kernels can pass
 their loop by when there is nothing to do, and the accumulators were then converted back in every
-iteration. 1.1.28 is to correct the code.
+iteration. 1.1.28 corrects the code (below).
 
 **The hardware test's matrix stage, through the application [X].** The stage as the application
 runs it (`app_probe.py --cases matrix`): a worker without the setting and one with it, NVIDIA's
@@ -267,6 +267,30 @@ translator under the mock HIP runtime, through the application (`run_zluda.py --
 and the matrix stage): every step has the outcome it had with 1.1.26's ZLUDA. With the setting on,
 39 of the 321 code objects ZLUDA built hold `v_wmma_i32_16x16x16_iu8`; with it off, none do. The
 first call of each model with the setting on compiles its int8 modules again (44 s to 182 s here).
+
+## Offline runs of 1.1.28
+
+ZLUDA patch 0015 changes the path of 0014 and nothing else (`compat/zluda-patches/README.md`).
+
+**Off.** The 305 modules that the three runtimes load in the application's own calls and its hardware
+test, as the translator gives them, compiled for gfx1201 by 1.1.27's ZLUDA and by this one: the same
+assembly for every one. The translator's corpus on a CPU through the new compiler: 104 of 104.
+
+**On.** All 42 of those modules with the int8 multiply compile. Their main loops, in instructions for
+each unit of multiply work (one `v_wmma` is 32 dot products) against the emulation's:
+
+| | 1.1.27 | 1.1.28 |
+|---|---|---|
+| The 11 that 1.1.27 helped, Denoising's convolutions among them | 0.20 to 0.32 | 0.19 to 0.29 |
+| The other 31 | 0.63 to 1.05 | 0.21 to 0.54 |
+
+Denoising's hot convolution keeps 1,065 instructions of 4,652 (1.1.27: 1,017), with 112 lane permutes
+where it had 176 and the emulation 480. Nine of the 42 still spill in their main loop (Denoising's
+256×32×64 convolutions and one other); the emulation spills in 23.
+These are counts, not times: the hardware test measures those.
+
+**Where lanes part.** The nineteen test kernels of `compat/matrix_probe/wmma_check.py`, run lane by
+lane from the compiled code, give `mma.sync`'s results. 1.1.27's path gets five of them wrong.
 
 ## Hardware run of 1.1.19 [H]
 

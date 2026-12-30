@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.28 (in development, not released)
+## 1.1.28 (experimental)
 
 1.1.27 on the RX 9070 XT: every stage passed. With RDNA4's matrix instructions all seven of NVIDIA's
 models give the same output byte for byte as without them; video noise removal took 24.8 ms a 720p
