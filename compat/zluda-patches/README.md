@@ -58,8 +58,8 @@ Three changes to 0014's path, which stays off by default:
 their results are compared with `mma.sync`'s: 0014 gets `next16` to `next19`, `part20` and `loop15`
 wrong, and this gets them right. Twenty-seven deliberate errors in the sources each make a kernel
 fail. `wmma_fuzz.py` beside it makes random kernels whose lanes part, and compares them with a model
-that runs them lane by lane: 0014 gets some wrong within a minute, and this none of some three
-thousand. The last of the six was found by an independent review of the other five's corrections.
+that runs them lane by lane: 0014 gets some wrong within a minute, and this none of 6,372
+(25,367 runs, 19,218 of them with a multiply after lanes had parted). The last of the six was found by an independent review of the other five's corrections.
 
 ## 0014: RDNA4's matrix instructions for NVIDIA's int8 multiply (experimental, off by default)
 

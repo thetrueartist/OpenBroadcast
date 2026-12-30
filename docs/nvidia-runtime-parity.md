@@ -289,9 +289,17 @@ where it had 176 and the emulation 480. Nine of the 42 still spill in their main
 256×32×64 convolutions and one other); the emulation spills in 23.
 These are counts, not times: the hardware test measures those.
 
+**NVIDIA's models [X].** The hardware test's matrix stage through the application (`app_probe.py --cases
+matrix`), with NVIDIA's runtimes unmodified and every kernel executed on a CPU, the int8 modules from
+ZLUDA's optimized IR: Denoising at 720p and 1080p, GreenScreen, SuperRes, FaceBoxDetection,
+GazeRedirection and audio noise removal. The first output and the second of each (the models carry
+state from one to the next) are the same bytes with the setting on and off. That the two ways were
+not one: of the 282 builds each worker loaded, 39 differ, and those hold the matrix instruction in
+the worker with the setting and in none of the other's.
+
 **Where lanes part.** The twenty test kernels of `compat/matrix_probe/wmma_check.py`, run lane by
 lane from the compiled code, give `mma.sync`'s results; 1.1.27's path gets six of them wrong. So do
-some three thousand random kernels (`wmma_fuzz.py`), most of them with a multiply after lanes had
+6,372 random kernels (`wmma_fuzz.py`) in 25,367 runs, 19,218 of them with a multiply after lanes had
 parted; 1.1.27's path gets some wrong within a minute. None of the shapes that were wrong is in
 NVIDIA's kernels as far as they were read.
 
