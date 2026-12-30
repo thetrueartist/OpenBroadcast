@@ -13,9 +13,15 @@ A kernel as ZLUDA's compiler makes it takes its parameters by reference (`ptr ad
 give `args`, one per parameter, a buffer as ("buffer", key) and a scalar as an int. A buffer's address
 is then an integer, (key + 1) << 40 plus the offset, for `inttoptr` and `ptrtoint`.
 
-Control flow must be uniform across the wave (every lane takes the same branch): that is checked,
-and a branch that diverges is an error rather than a guess. Not a general IR interpreter: an
-instruction outside the subset is an error naming it.
+Lanes may take different ways. As on the GPU after LLVM has structured the control flow, a block is
+run once by all the lanes that come to it in one iteration of the loops it is in: a lane that has
+left a loop waits for those still in it, and one that starts the next iteration for those still in
+this one. A lane that does not run an instruction keeps what its registers held. `ds.bpermute` reads
+0 from such a lane (AMD's ISA), and a matrix multiply that not every lane runs is an error, since
+CUDA leaves an mma.sync that only a part of the warp runs undefined: a kernel for which that happens
+is not a program these passes have to be right for. A loop with two ways in (irreducible control
+flow) is refused. Not a general IR interpreter: an instruction outside the subset is an error naming
+it.
 
     run(ir_text, "kernel", {0: bytearray(...), ...})   # parameter index -> buffer, changed in place
     run(ir_text, "kernel", {"a": bytearray(...)}, args=[("buffer", "a"), 4])
@@ -88,6 +94,81 @@ def zero(t):
     raise IRError(f"zero of {t}")
 
 
+def split_incoming(text: str) -> list:
+    """A phi's `[ value, %block ], ...` as (value, block): the value may be a vector of several."""
+    out = []
+    for part in split_top(text):
+        value, block = part.strip()[1:-1].rsplit(",", 1)
+        out.append((value.strip(), block.strip().lstrip("%")))
+    return out
+
+
+def _blank(v):
+    """Nothing, of the shape of v."""
+    return [_blank(x) for x in v] if isinstance(v, list) else (None, 0) if isinstance(v, tuple) else 0
+
+
+# -- the order lanes run a kernel's blocks in ------------------------------------------------------
+class Flow:
+    """Places for a kernel's blocks (see Wave.run). A natural loop is the blocks that reach a branch
+    back to its first block, which every way into them passes."""
+
+    def __init__(self, blocks: dict, order: list):
+        self.next = {b: list(dict.fromkeys(re.findall(r"label %([\w.$-]+)", blocks[b][-1]))) for b in order}
+        seen, post = set(), []
+
+        def walk(first, successors):
+            stack = [(first, iter(successors(first)))]
+            seen.add(first)
+            while stack:
+                b, it = stack[-1]
+                n = next((x for x in it if x not in seen), None)
+                if n is None:
+                    post.append(b)
+                    stack.pop()
+                else:
+                    seen.add(n)
+                    stack.append((n, iter(successors(n))))
+        walk(order[0], self.next.__getitem__)
+        rpo = post[::-1]
+        number = {b: i for i, b in enumerate(rpo)}
+        before = {b: [p for p in rpo if b in self.next[p]] for b in rpo}
+        dom = {b: set(rpo) for b in rpo}
+        dom[order[0]] = {order[0]}
+        changed = True
+        while changed:
+            changed = False
+            for b in rpo[1:]:
+                new = {b} | set.intersection(*(dom[p] for p in before[b]))
+                changed |= new != dom[b]
+                dom[b] = new
+        self.loops: dict[str, set] = {}          # a loop's first block: its blocks
+        for u in rpo:
+            for v in self.next[u]:
+                if v in dom[u]:
+                    body, work = self.loops.setdefault(v, {v}), [u]
+                    while work:
+                        b = work.pop()
+                        if b not in body:
+                            body.add(b)
+                            work += before[b]
+                elif number[v] <= number[u]:
+                    raise IRError("a loop with two ways in")
+        # what leaves the most loops is walked first, and so comes last
+        inside = {b: {h for h, body in self.loops.items() if b in body} for b in rpo}
+        seen, post = set(), []
+        walk(order[0], lambda b: sorted(self.next[b], key=lambda n: -len(inside[b] - inside[n])))
+        self.place = {b: (i, 0, 0) for i, b in enumerate(post[::-1])}
+        self.end = {h: (max(self.place[b][0] for b in body), 1, -len(inside[h])) for h, body in self.loops.items()}
+        for h, body in self.loops.items():
+            if self.end[h][0] - self.place[h][0] != len(body) - 1:
+                raise IRError(f"the blocks of the loop at {h} are not together")
+
+    def arrive(self, u: str, v: str) -> tuple:
+        """Where a lane that goes from u to v waits: at v, or at the end of the loop v starts."""
+        return self.end[v] if v in self.loops and u in self.loops[v] else self.place[v]
+
+
 # -- the interpreter ----------------------------------------------------------------------------
 class Wave:
     def __init__(self, ir: str, kernel: str, buffers: dict, args: Optional[list] = None):
@@ -105,6 +186,7 @@ class Wave:
         # an entry block without a label is numbered after the numbered parameters
         label = str(sum(1 for p in self.params if re.fullmatch(r"%\d+", p)))
         self.blocks[label] = []
+        body = re.sub(r"(switch [^\n]*\[)([^\]]*)\]", lambda m: m.group(1) + " ".join(m.group(2).split()) + "]", body)
         for ln in body.splitlines():
             ln = ln.split(";")[0].rstrip()
             if not ln.strip():
@@ -125,6 +207,20 @@ class Wave:
         for i, p in enumerate(self.params):
             self.env[p] = [(("arg", i) if args is not None else i, 0)] * LANES
         self.steps = 0
+        self.mask = [True] * LANES               # the lanes that run the block
+
+    def set(self, name: str, v: list) -> None:
+        """The lanes that run write their register; the others keep what they had (0 if nothing)."""
+        if not all(self.mask):
+            old = self.env.get(name)
+            if old is None:
+                old = [_blank(next(x for x, on in zip(v, self.mask) if on))] * LANES
+            v = [x if on else o for x, o, on in zip(v, old, self.mask)]
+        self.env[name] = v
+
+    def each(self, f, *columns) -> list:
+        """f for the lanes that run: the others have no address or value to give it."""
+        return [f(*row) if on else None for on, *row in zip(self.mask, *columns)]
 
     # operands: "<type> <value>" or a value of a known type
     def value(self, ty, text: str) -> list:
@@ -172,14 +268,29 @@ class Wave:
         raise IRError(f"operand {s!r}")
 
     def run(self):
-        prev, block = None, self.order[0]
-        while True:
-            nxt = self.run_block(block, prev)
-            if nxt is None:
-                return
-            prev, block = block, nxt
+        """The lanes at the earliest place run its block together. The places are the blocks in an
+        order that has every loop's blocks together and what follows the loop after them, and the end
+        of each loop, where the lanes that start its next iteration wait for one another."""
+        flow = Flow(self.blocks, self.order)
+        at = {lane: (flow.place[self.order[0]], self.order[0], None) for lane in range(LANES)}
+        while at:
+            place = min(p for p, _, _ in at.values())
+            here = [lane for lane, a in at.items() if a[0] == place]
+            block = at[here[0]][1]
+            if place != flow.place[block]:       # a loop's end: they all go on to its first block
+                for lane in here:
+                    at[lane] = (flow.place[block], block, at[lane][2])
+                continue
+            self.mask = [lane in here for lane in range(LANES)]
+            nxt = self.run_block(block, [at[lane][2] if lane in here else None for lane in range(LANES)])
+            for lane in here:
+                if nxt[lane] is None:
+                    del at[lane]
+                else:
+                    at[lane] = (flow.arrive(block, nxt[lane]), nxt[lane], block)
 
-    def run_block(self, name: str, prev: Optional[str]):
+    def run_block(self, name: str, prev: list) -> list:
+        """Each lane's next block (None: it is done), from the block it came from."""
         lines = self.blocks[name]
         # phis read their incoming values all together
         phis = []
@@ -188,18 +299,21 @@ class Wave:
             if not m:
                 break
             ty = parse_type(m.group(2))
-            for inc in re.findall(r"\[\s*([^,\]]+),\s*%([\w.$-]+)\s*\]", m.group(3)):
-                if inc[1] == prev:
-                    phis.append((m.group(1), self.value(ty, inc[0])))
-                    break
-            else:
-                raise IRError(f"phi {m.group(1)} has no value from {prev}")
+            incoming = {}
+            for value, block in split_incoming(m.group(3)):
+                if block in prev:
+                    incoming[block] = self.value(ty, value)
+            for b in prev:
+                if b is not None and b not in incoming:
+                    raise IRError(f"phi {m.group(1)} has no value from {b}")
+            phis.append((m.group(1), [incoming[b][lane] if self.mask[lane] else None
+                                      for lane, b in enumerate(prev)]))
         for nm, v in phis:
-            self.env[nm] = v
+            self.set(nm, v)
         for ln in lines[len(phis):]:
             self.steps += 1
             if ln.startswith("ret"):
-                return None
+                return [None] * LANES
             if ln == "unreachable":
                 raise IRError("reached unreachable")
             if ln.startswith("call void @llvm.trap"):
@@ -207,24 +321,26 @@ class Wave:
             if ln.startswith("br "):
                 m = re.fullmatch(r"br i1 (\S+), label %([\w.$-]+), label %([\w.$-]+)", ln)
                 if m:
-                    c = self.value(("int", 1), m.group(1))
-                    if len(set(c)) != 1:
-                        raise IRError("a branch that diverges across the wave")
-                    return m.group(2) if c[0] else m.group(3)
-                return re.fullmatch(r"br label %([\w.$-]+)", ln).group(1)
+                    return [m.group(2) if c else m.group(3) for c in self.value(("int", 1), m.group(1))]
+                return [re.fullmatch(r"br label %([\w.$-]+)", ln).group(1)] * LANES
+            if ln.startswith("switch "):
+                m = re.match(r"switch (i\d+) (\S+), label %([\w.$-]+) \[(.*)\]$", ln)
+                ty = parse_type(m.group(1))
+                ways = {self.const(ty, v): b for v, b in re.findall(r"i\d+ (-?\d+), label %([\w.$-]+)", m.group(4))}
+                return [ways.get(x, m.group(3)) for x in self.value(ty, m.group(2))]
             if ln.startswith("store "):
                 body = ln[len("store "):].split(", align")[0]
                 parts = split_top(body)
                 ty, v = self.typed(parts[0])
                 _, p = self.typed(parts[1])
-                for lane in range(LANES):
-                    self.store(p[lane], ty, v[lane])
+                self.each(lambda a, x: self.store(a, ty, x), p, v)
                 continue
             ln = re.sub(r"= (?:tail|musttail|notail) call ", "= call ", ln)
             m = re.match(r"(%[\w.$-]+) = (\w+) (.*)$", ln)
             if not m:
                 raise IRError(f"line {ln!r}")
-            self.env[m.group(1)] = self.instruction(m.group(2), m.group(3), ln)
+            self.set(m.group(1), self.instruction(m.group(2), m.group(3), ln))
+        raise IRError(f"block {name} has no end")
 
     # memory: a pointer is (parameter index, byte offset)
     ADDRESS_BITS = 40
@@ -291,14 +407,16 @@ class Wave:
             src, _ = rest.split(" to ")
             _, v = self.typed(src)
             low = (1 << self.ADDRESS_BITS) - 1
-            for x in v:
+
+            def pointer(x):
                 if not 0 < x >> self.ADDRESS_BITS <= len(self.keys):
                     raise IRError(f"inttoptr of {x:#x}, not an address of a buffer")
-            return [(self.keys[(x >> self.ADDRESS_BITS) - 1], x & low) for x in v]
+                return self.keys[(x >> self.ADDRESS_BITS) - 1], x & low
+            return self.each(pointer, v)
         if op == "ptrtoint":
             src, _ = rest.split(" to ")
             _, v = self.typed(src)
-            return [self.address(b) + o for b, o in v]
+            return self.each(lambda a: self.address(a[0]) + a[1], v)
         if op in ("zext", "sext", "trunc", "bitcast"):
             src, dst = rest.split(" to ")
             ty, v = self.typed(src)
@@ -359,7 +477,7 @@ class Wave:
             parts = split_top(rest.split(", align")[0])
             ty = parse_type(parts[0])
             _, p = self.typed(parts[1])
-            return [self.load(x, ty) for x in p]
+            return self.each(lambda a: self.load(a, ty), p)
         if op == "call":
             return self.call(rest, line)
         raise IRError(f"instruction {op}: {line}")
@@ -416,6 +534,7 @@ class Wave:
         if name == "llvm.amdgcn.ds.bpermute":
             _, addr = self.typed(args[0])
             _, v = self.typed(args[1])
+            v = [x if on else 0 for x, on in zip(v, self.mask)]
             return [v[(a >> 2) & 31] for a in addr]
         if name.startswith("llvm.amdgcn.wmma.i32.16x16x16.iu8"):
             _, sa = self.typed(args[0])
@@ -426,6 +545,8 @@ class Wave:
             _, clamp = self.typed(args[5])
             if len(a[0]) != 2 or len(b[0]) != 2:
                 raise IRError("not RDNA4's form of the instruction (two registers of A and B a lane)")
+            if not all(self.mask):
+                raise IRError(f"a matrix multiply that {sum(self.mask)} of the {LANES} lanes run")
             if clamp[0]:
                 raise IRError("clamp is not modelled")
             return wmma_iu8_gfx12(a, b, c, bool(sa[0]), bool(sb[0]))

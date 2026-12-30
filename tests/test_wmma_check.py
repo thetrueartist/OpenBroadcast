@@ -72,18 +72,80 @@ def test_the_reference_mma_is_nvidias_fragment_layout():
                            int(D[g + 8, 2 * t]) & 0xFFFFFFFF, int(D[g + 8, 2 * t + 1]) & 0xFFFFFFFF]
 
 
+DIVERGE = """define amdgpu_kernel void @k(ptr addrspace(1) %p, ptr addrspace(1) %q) {
+  %l = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)
+  %at = getelementptr i32, ptr addrspace(1) %p, i32 %l
+  %to = getelementptr i32, ptr addrspace(1) %q, i32 %l
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %0 ], [ %next, %turn ]
+  %sum = phi i32 [ 0, %0 ], [ %more, %turn ]
+  %more = add i32 %sum, %l
+  %odd = and i32 %l, 1
+  %isodd = icmp eq i32 %odd, 1
+  br i1 %isodd, label %some, label %turn
+some:
+  %n = add i32 %l, 1
+  %na = shl i32 %n, 2
+  %seen = call i32 @llvm.amdgcn.ds.bpermute(i32 %na, i32 7)
+  store i32 %seen, ptr addrspace(1) %to, align 4
+  br label %turn
+turn:
+  %next = add i32 %i, 1
+  %own = and i32 %l, 3
+  %stay = icmp ult i32 %i, %own
+  br i1 %stay, label %loop, label %done
+done:
+  %all = shl i32 %n2, 2
+  %last = call i32 @llvm.amdgcn.ds.bpermute(i32 %all, i32 %more)
+  store i32 %last, ptr addrspace(1) %at, align 4
+  ret void
+}"""
+
+
+def test_lanes_that_part_wait_for_each_other_and_keep_what_they_had():
+    """Lane L goes round L % 4 + 1 times, and through a block of its own if it is odd. In that block a
+    permute reads 0 from the even lanes, which do not run it; after the loop, which the lanes leave one
+    by one, a permute reads every lane's own last sum."""
+    ir = DIVERGE.replace("%n2", "%swap").replace("done:\n", "done:\n  %swap = xor i32 %l, 5\n")
+    p, q = bytearray(128), bytearray(b"\xff" * 128)
+    simt_ir.run(ir, "k", {0: p, 1: q})
+    p, q = np.frombuffer(p, np.uint32), np.frombuffer(q, np.uint32)
+    assert p.tolist() == [(lane ^ 5) * (((lane ^ 5) & 3) + 1) for lane in range(32)]
+    # an odd lane reads its even neighbour, which is not there: 0; the even lanes store nothing
+    assert q.tolist() == [0 if lane & 1 else 0xFFFFFFFF for lane in range(32)]
+
+
 def test_the_interpreter_refuses_what_it_does_not_model():
-    ir = """define amdgpu_kernel void @k(ptr addrspace(1) %p) {
+    zeros = "<2 x i32> zeroinitializer"
+    part = f"""define amdgpu_kernel void @k(ptr addrspace(1) %p) {{
+  %l = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)
+  %c = icmp ult i32 %l, 31
+  br i1 %c, label %a, label %b
+a:
+  %d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v2i32(i1 true, {zeros}, i1 true, {zeros}, <8 x i32> zeroinitializer, i1 false)
+  br label %b
+b:
+  ret void
+}}"""
+    with pytest.raises(simt_ir.IRError, match="a matrix multiply that 31 of the 32 lanes run"):
+        simt_ir.run(part, "k", {0: bytearray(4)})
+    two_ways_in = """define amdgpu_kernel void @k(ptr addrspace(1) %p) {
   %l = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)
   %c = icmp ult i32 %l, 16
   br i1 %c, label %a, label %b
 a:
-  ret void
+  br i1 %c, label %b, label %end
 b:
+  br i1 %c, label %a, label %end
+end:
   ret void
 }"""
-    with pytest.raises(simt_ir.IRError, match="diverges"):
-        simt_ir.run(ir, "k", {0: bytearray(4)})
+    with pytest.raises(simt_ir.IRError, match="two ways in"):
+        simt_ir.run(two_ways_in, "k", {0: bytearray(4)})
+    with pytest.raises(simt_ir.IRError, match="instruction fadd"):
+        simt_ir.run("define amdgpu_kernel void @k(ptr addrspace(1) %p) {\n  %x = fadd float 1.0, 2.0\n  ret void\n}",
+                    "k", {0: bytearray(4)})
 
 
 def _zoc_with_the_path():
