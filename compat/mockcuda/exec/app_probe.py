@@ -145,8 +145,7 @@ def case_matrix(out: Path, a) -> dict:
     driver builds each module with the loading worker's ZLUDA_WMMA; run it with EXEC_IR=opt, or
     both workers run the linked IR, which the switch does not change."""
     from openbroadcast.validation import runner
-    runner.MATRIX_CALLS = max(1, a.frames)
-    runner.MATRIX_ROUNDS = 0                      # one pass each way: what is checked is the output
+    runner.MATRIX_ROUNDS = 0                      # one pass each way, two calls: the output is checked
     runner.WARM_SECONDS = 0.0
     runner.ANSWER_PATIENCE = a.load_timeout       # a block of audio takes minutes on a CPU
     runner.MATRIX_AUDIO_SECONDS = a.audio_seconds

@@ -856,9 +856,12 @@ class Run:
             if any(errors.values()):
                 details[name] = {"status": "fail", "why": "; ".join(f"{w}: {e}" for w, e in errors.items() if e)}
                 continue
-            made = {way: [r[k] for r in passes[way] for k in ("out", "again")] for way in ways}
-            same = all(_same_output(made["emulated"][0], x) for way in ways for x in made[way])
-            steady = all(_same_output(made[way][0], x) for way in ways for x in made[way])
+            # the first output with the others' first and the second with their second: noise removal,
+            # the matte and the audio models carry something from one frame to the next
+            def agree(some, other):
+                return all(_same_output(some[k], other[k]) for k in ("out", "again"))
+            same = all(agree(passes["emulated"][0], r) for way in ways for r in passes[way])
+            steady = all(agree(passes[way][0], r) for way in ways for r in passes[way])
             details[name] = {"status": "not_hardware" if fake else ("pass" if same else "fail"),
                              "same_output": same, "repeatable": steady}
             for way in ways:
@@ -884,15 +887,14 @@ class Run:
 
     def _matrix_pass(self, way: str, timed: bool, cases: list, rts: dict) -> tuple:
         """One worker, with the matrix instructions ("matrix") or without ("emulated"), and every case
-        in it: ({case: its first output, its last, how long the first call took and, in a pass that is
-        timed, the median of the calls after a second of them} or {case: error}, whether the worker is
-        the tests' stand-in)."""
+        in it: ({case: its first output and its second, how long the first call took and, in a pass that
+        is timed, the median of the calls after a second of them} or {case: error}, whether the worker
+        is the tests' stand-in)."""
         from ..nvidia.worker.client import ARProxy, AudioProxy, VideoProxy, WorkerClient, WorkerError
         out: dict = {}
         fake = False
         client = None
         proxies: dict = {}
-        timed = timed or not MATRIX_ROUNDS                    # a run on a CPU has one pass each way
         try:
             spec = self._quiet_spec()
             spec.env = {k: v for k, v in spec.env.items() if k != _MATRIX_ENV}
@@ -913,16 +915,19 @@ class Run:
                     t = time.perf_counter()
                     first_out = call(p)
                     first = (time.perf_counter() - t) * 1000
+                    t = time.perf_counter()
+                    again = call(p)
+                    ms = [(time.perf_counter() - t) * 1000]
                     if timed:
                         _warm(lambda: call(p))
-                    ms = []
-                    # a call of the audio case is some three hundred blocks
-                    for _ in range(MATRIX_CALLS if timed and rt != "afx" else 1):
-                        t = time.perf_counter()
-                        again = call(p)
-                        ms.append((time.perf_counter() - t) * 1000)
+                        ms = []                      # a call of the audio case is some three hundred blocks
+                        for _ in range(MATRIX_CALLS if rt != "afx" else 1):
+                            t = time.perf_counter()
+                            call(p)
+                            ms.append((time.perf_counter() - t) * 1000)
                     out[name] = {"out": first_out, "again": again, "first_ms": round(first, 1),
-                                 "p50_ms": _timings(ms)["p50_ms"] if timed else None}
+                                 # (a run on a CPU has one pass each way, and its second call's time)
+                                 "p50_ms": _timings(ms)["p50_ms"] if timed or not MATRIX_ROUNDS else None}
                 except WorkerError as e:
                     out[name] = {"error": str(e)}
                     if not client.alive():
@@ -1256,7 +1261,7 @@ def write_report(root: Path, state: dict) -> Path:
                 continue
             lines.append(f"| {k} | {STATUS_TEXT.get(v.get('status'), v.get('status'))} | "
                          f"{'yes' if v.get('same_output') else 'NO'}"
-                         f"{'' if v.get('repeatable', True) else ' (a model gave two outputs for one input)'} | "
+                         f"{'' if v.get('repeatable', True) else ' (one way gave two outputs for the same frames)'} | "
                          f"{_passes(v['emulated'])} | {_passes(v['matrix'])} | {v.get('speedup', '')} | "
                          f"{v.get('speed', '')} | "
                          f"{v['emulated']['first_ms']} / {v['matrix']['first_ms']} |")

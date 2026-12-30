@@ -605,6 +605,22 @@ def test_the_matrix_stage_runs_each_model_with_and_without_rdna4s_matrix_instruc
     assert "## RDNA4 matrix instructions" in report and "| denoise_720p | not hardware evidence (test stand-in) | yes |" in report
 
 
+def test_a_model_that_carries_something_from_frame_to_frame_is_not_taken_for_one_that_changes(
+        tmp_path, setup, monkeypatch):
+    """NVIDIA's noise removal, matte and audio models give another output for the same input again: in
+    1.1.27's run on an RX 9070 XT "a model gave two outputs for one input" for four of the seven, all of
+    them right. The stage compares what the passes gave after as many frames."""
+    monkeypatch.setenv("OPENBROADCAST_WORKER_FAKE", "1")
+    monkeypatch.setenv("OPENBROADCAST_WORKER_FAKE_STATE", "1")
+    kept = []
+    real = runner.Run._matrix_pass
+    monkeypatch.setattr(runner.Run, "_matrix_pass", lambda *a: kept.append(real(*a)) or kept[-1])
+    _, res, _ = _matrix_run(tmp_path, setup, monkeypatch, False)
+    for name in ("denoise_720p", "denoise_270p", "audio_noise_removal"):
+        assert not runner._same_output(kept[0][0][name]["out"], kept[0][0][name]["again"])
+    assert len(kept) == 6 and all(v["same_output"] and v["repeatable"] for v in res["details"].values())
+
+
 @pytest.mark.parametrize("only_once_warm", [False, True])
 def test_a_model_whose_output_changes_with_the_matrix_instructions_fails_the_stage(
         tmp_path, setup, monkeypatch, only_once_warm):
@@ -626,7 +642,7 @@ def test_a_model_whose_output_changes_with_the_matrix_instructions_fails_the_sta
     assert all(not v["same_output"] for v in res["details"].values())
     report = runner.write_report(tmp_path / "run", {"app": "x", "started": "now", "stages": {"matrix": res}}).read_text()
     assert all(v["repeatable"] != only_once_warm for v in res["details"].values())
-    note = " (a model gave two outputs for one input)" if only_once_warm else ""
+    note = " (one way gave two outputs for the same frames)" if only_once_warm else ""
     assert f"| denoise_720p | not hardware evidence (test stand-in) | NO{note} |" in report
 
 

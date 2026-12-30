@@ -59,6 +59,13 @@ def _behind_a_load() -> None:
             pass
 
 
+def _fake_state() -> bool:
+    """With OPENBROADCAST_WORKER_FAKE_STATE=1 the stand-ins for noise removal, of audio and video, carry
+    something from call to call as NVIDIA's do: the same input again gives another output, and a model
+    that was just loaded starts anew."""
+    return os.environ.get("OPENBROADCAST_WORKER_FAKE_STATE") == "1"
+
+
 class _FakeAudio:
     model_name = "FAKE (transport test, not NVIDIA)"
     latency = 0
@@ -84,7 +91,10 @@ class _FakeAudio:
             self._slow_blocks -= 1
             if self._slow_blocks < 3:                      # not the one that loads the model
                 time.sleep(float(os.environ["OPENBROADCAST_WORKER_FAKE_AUDIO_WARMUP"]))
-        return np.asarray(x, np.float32) * self.gain
+        self._blocks += 1
+        return np.asarray(x, np.float32) * self.gain + (self._blocks * 1e-4 if _fake_state() else 0.0)
+
+    _blocks = 0
 
     def reset(self):
         pass
@@ -172,8 +182,12 @@ class _FakeVideo:
         return (255 - frame).astype(np.uint8)
 
     def denoise(self, frame, strength):
-        self._load("denoise", frame.shape[:2], float(strength) >= 0.5)
-        return frame // 2
+        key = ("denoise", frame.shape[:2], float(strength) >= 0.5)
+        self._seen = 1 if key not in self._loaded else self._seen + 1
+        self._load(*key)
+        return frame // 2 + (self._seen % 97 if _fake_state() else 0)
+
+    _seen = 0
 
     def composite(self, frame, matte, background, kept=None):
         self._held(frame, matte, kept)
