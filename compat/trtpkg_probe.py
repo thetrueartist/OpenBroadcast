@@ -136,10 +136,20 @@ def float_plausibility(buf, samples: int = 64) -> dict:
     return {"float32_like_windows": round(f32_ok / samples, 3), "float16_like_windows": round(f16_ok / samples, 3)}
 
 
+def inflates(data: bytes, wbits: int, most: int = 1 << 16) -> bytes:
+    """What `data` inflates to (at most `most` bytes), or nothing if that may be chance. Random bytes
+    are a short valid stream now and then (one random file of 1.6 MB in four hundred was called
+    compressed): a stream counts if it goes on for 4 KiB, or if it ends where the data does, or, with
+    zlib's checksum, if it ends at all."""
+    d = zlib.decompressobj(wbits)
+    out = d.decompress(data, most)
+    return out if len(out) >= 4096 or d.eof and (wbits > 0 or not d.unused_data) else b""
+
+
 def try_decompress(data: bytes) -> list[str]:
     ok = []
-    tests = [("zlib", lambda d: zlib.decompressobj().decompress(d[:1 << 20], 1 << 16)),
-             ("raw_deflate", lambda d: zlib.decompressobj(-15).decompress(d[:1 << 20], 1 << 16)),
+    tests = [("zlib", lambda d: inflates(d[:1 << 20], 15)),
+             ("raw_deflate", lambda d: inflates(d[:1 << 20], -15)),
              ("gzip", lambda d: zlib.decompressobj(31).decompress(d[:1 << 20], 1 << 16)),
              ("xz/lzma", lambda d: lzma.LZMADecompressor().decompress(d[:1 << 20], 1 << 16)),
              ("bz2", lambda d: bz2.BZ2Decompressor().decompress(d[:1 << 20]))]
@@ -176,7 +186,7 @@ def scan_signatures(buf, limit: int = 50) -> dict:
         if (buf[o] * 256 + buf[o + 1]) % 31:
             continue
         try:
-            if len(zlib.decompressobj().decompress(bytes(buf[o:o + 65536]), 4096)) >= 256:
+            if len(inflates(bytes(buf[o:o + 65536]), 15, 4096)) >= 256:
                 good.append(o)
         except zlib.error:
             pass

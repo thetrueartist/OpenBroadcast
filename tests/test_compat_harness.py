@@ -69,6 +69,31 @@ def test_trace_summary(tmp_path):
     assert any("NOT_SUPPORTED" in ln for ln in rep["error_lines"])
 
 
+def test_probe_does_not_take_a_short_stream_in_random_bytes_for_compression(tmp_path):
+    """Random bytes happen to be a short deflate stream once in a few hundred files: at the start of
+    the file, or behind the two bytes of a zlib header somewhere in it, where they go on as anything."""
+    import zlib
+    rng = np.random.default_rng(4)
+    noise = rng.integers(0, 256, 1_600_000, dtype=np.uint8).tobytes()
+    text = bytes(rng.integers(97, 123, 600, dtype=np.uint8))
+    raw = zlib.compressobj(9, zlib.DEFLATED, -15)
+    short = raw.compress(text) + raw.flush()
+    cut = zlib.compress(text * 3)[:-40]                  # no checksum, no end: then random bytes
+    assert len(zlib.decompressobj(-15).decompress(short + noise)) == 600
+    assert len(zlib.decompressobj().decompress(cut)) >= 256
+    (tmp_path / "start.trtpkg").write_bytes(short + noise)
+    (tmp_path / "inside.trtpkg").write_bytes(noise[:800_000] + cut)
+    # the same streams whole are compression
+    (tmp_path / "whole.trtpkg").write_bytes(short)
+    (tmp_path / "checked.trtpkg").write_bytes(noise[:800_000] + zlib.compress(text) + noise[800_000:])
+    subprocess.run([sys.executable, str(PROBE), str(tmp_path), "--out", str(tmp_path / "rep")], check=True)
+    said = {Path(f["file"]).name: " ".join(f["observations"])
+            for f in json.loads((tmp_path / "rep.json").read_text())["files"]}
+    assert "indistinguishable from random" in said["start.trtpkg"], said["start.trtpkg"]
+    assert "indistinguishable from random" in said["inside.trtpkg"], said["inside.trtpkg"]
+    assert "raw_deflate" in said["whole.trtpkg"] and "zlib streams inflate" in said["checked.trtpkg"]
+
+
 def test_probe_separates_cipher_like_from_compressed(tmp_path):
     import zlib
     w = (np.random.default_rng(1).standard_normal(400_000) * 0.05).astype(np.float32).tobytes()
