@@ -16,7 +16,7 @@ RDNA4 has to be built on: ZLUDA has one for RDNA3 only, and runs a software stan
 ## Checking ZLUDA's RDNA4 path without a GPU
 
 ZLUDA patches 0014 and 0015 build a path for NVIDIA's int8 multiply on those tables (`ZLUDA_WMMA=1`, the
-setting "RDNA4 matrix instructions"). Two tools here check it offline:
+setting "RDNA4 matrix instructions"). Three tools here check it offline:
 
 * `simt_ir.py` runs one LLVM IR kernel as ZLUDA's compiler leaves it for gfx1201, for one wave of 32
   lanes in lockstep: lane permutes, RDNA4's `v_wmma_i32_16x16x16_iu8` by the probe's tables, and the
@@ -27,5 +27,7 @@ setting "RDNA4 matrix instructions"). Two tools here check it offline:
   their optimized IR with `simt_ir.py` against NVIDIA's `mma.sync` as the PTX ISA lays its fragments
   out, and checks what the compiled main loop keeps (`tests/test_wmma_check.py` runs it when `ZOC`
   is set).
+* `wmma_fuzz.py` makes random kernels whose lanes part, leave loops on their own and come together
+  again, and compares what the compiled code gives with a model that runs them lane by lane.
 
-Neither is GPU evidence: the hardware test's matrix stage runs NVIDIA's models both ways on the GPU.
+None of them is GPU evidence: the hardware test's matrix stage runs NVIDIA's models both ways on the GPU.

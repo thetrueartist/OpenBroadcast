@@ -1,5 +1,5 @@
 """The lane-by-lane interpreter for ZLUDA's RDNA4 matrix path (compat/matrix_probe/simt_ir.py) against
-numpy, and, with ZOC set to a ZLUDA build that has patch 0014, the path itself on the test kernels
+numpy, and, with ZOC set to a ZLUDA build that has patches 0014 and 0015, the path itself on the test kernels
 (compat/matrix_probe/wmma_check.py). Neither is GPU validation."""
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "compat" / "matrix_probe"))
 import simt_ir  # noqa: E402
 import wmma_check  # noqa: E402
+import wmma_fuzz  # noqa: E402
 
 
 def _bytes(words, signed=True):
@@ -155,7 +156,7 @@ def _zoc_with_the_path():
     return zoc
 
 
-@pytest.mark.skipif(_zoc_with_the_path() is None, reason="needs ZOC: a ZLUDA build with patch 0014")
+@pytest.mark.skipif(_zoc_with_the_path() is None, reason="needs ZOC: a ZLUDA build with patches 0014 and 0015")
 def test_zludas_rdna4_path_gives_nvidias_results_and_keeps_the_accumulators(tmp_path):
     zoc = _zoc_with_the_path()
     probe = tmp_path / "probe.ptx"
@@ -167,3 +168,29 @@ def test_zludas_rdna4_path_gives_nvidias_results_and_keeps_the_accumulators(tmp_
         pytest.skip("this zoc has no RDNA4 matrix path (patch 0014)")
     lines = []
     assert wmma_check.run(zoc, tmp_path / "k", lines.append), "\n".join(lines)
+
+
+def test_the_random_kernels_model_knows_a_program_that_is_not_one():
+    """A way through a kernel in which some multiply misses a lane is not run: no pass has to be right
+    for it. What is kept has all 32 lanes at every multiply, and the same seed gives the same kernel."""
+    kept = 0
+    for seed in range(1, 30):
+        g = wmma_fuzz.Gen(seed)
+        assert wmma_fuzz.ptx(g) == wmma_fuzz.ptx(wmma_fuzz.Gen(seed))
+        for m in wmma_fuzz.ways(g, random.Random(seed), 2, tries=40):
+            assert m.mms > 0
+            kept += 1
+    assert kept > 20
+    g = wmma_fuzz.Gen(1)
+    g.sites, g.body = [("D", ())], [("IF", 0, [("M", 0, 0, 0, 0)], [])]
+    half = [int(lane < 16) for lane in range(32)] * wmma_fuzz.K ** 3
+    with pytest.raises(wmma_fuzz.Illegal):
+        wmma_fuzz.Model(g, None, 0, half)
+
+
+@pytest.mark.skipif(_zoc_with_the_path() is None, reason="needs ZOC: a ZLUDA build with patches 0014 and 0015")
+def test_random_kernels_give_what_nvidias_instruction_gives():
+    lines = []
+    res = wmma_fuzz.run(_zoc_with_the_path(), seed=1, kernels=25, log=lines.append)
+    assert not res["wrong"], "\n".join(lines)
+    assert res["after_lanes_parted"] > 20

@@ -289,8 +289,11 @@ where it had 176 and the emulation 480. Nine of the 42 still spill in their main
 256×32×64 convolutions and one other); the emulation spills in 23.
 These are counts, not times: the hardware test measures those.
 
-**Where lanes part.** The nineteen test kernels of `compat/matrix_probe/wmma_check.py`, run lane by
-lane from the compiled code, give `mma.sync`'s results. 1.1.27's path gets five of them wrong.
+**Where lanes part.** The twenty test kernels of `compat/matrix_probe/wmma_check.py`, run lane by
+lane from the compiled code, give `mma.sync`'s results; 1.1.27's path gets six of them wrong. So do
+some three thousand random kernels (`wmma_fuzz.py`), most of them with a multiply after lanes had
+parted; 1.1.27's path gets some wrong within a minute. None of the shapes that were wrong is in
+NVIDIA's kernels as far as they were read.
 
 ## Hardware run of 1.1.19 [H]
 

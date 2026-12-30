@@ -42,18 +42,24 @@ Three changes to 0014's path, which stays off by default:
   a different lane. 0014 read every register from every lane it might be in and chose afterwards: 64
   permutes to convert a tile, 8 for A or for a pair of B. Now each lane gives in round r its register
   (own index XOR r), and one permute a round has something for every lane: 8, and 4.
-* **Five ways it could be wrong.** All in code whose lanes part, in shapes that none of NVIDIA's kernels
+* **Six ways it could be wrong.** All in code whose lanes part, in shapes that none of NVIDIA's kernels
   that were read has: a conversion in a loop that lanes leave one by one, after the multiplies; in a
   block that lanes only all reach in some later iteration; where lanes that part in a loop come
   together at a multiply after it; a tile, or the condition that clears one, taken out of a loop that
-  each lane left in another iteration. A path to a multiply now has to stay in the iteration, a
+  each lane left in another iteration; and a tile cleared on a condition that some lanes never wrote,
+  which LLVM takes for the same in every lane, since such a lane may choose as it likes: of its own
+  values, and not of the other lanes' that its registers hold. A path to a multiply now has to stay in the iteration, a
   multiply counts for the blocks of its own loops, and a tile is taken as it is only where every lane
-  has the same one. In a kernel with irreducible control flow only the multiplies' own blocks count.
+  has the same one, and no condition is that comes from a register perhaps not written. In a kernel
+  with irreducible control flow only the multiplies' own blocks count.
 
 `compat/matrix_probe/wmma_check.py` has a kernel for each (`loop11`, `loop12`, `part13`, `part14`,
-`next16` to `next19`, `loop15`), and its interpreter runs lanes that take different ways, so their
-results are compared with `mma.sync`'s: 0014 gets `next16` to `next19` and `loop15` wrong, and this
-gets them right.
+`next16` to `next19`, `part20`, `loop15`), and its interpreter runs lanes that take different ways, so
+their results are compared with `mma.sync`'s: 0014 gets `next16` to `next19`, `part20` and `loop15`
+wrong, and this gets them right. Twenty-seven deliberate errors in the sources each make a kernel
+fail. `wmma_fuzz.py` beside it makes random kernels whose lanes part, and compares them with a model
+that runs them lane by lane: 0014 gets some wrong within a minute, and this none of some three
+thousand. The last of the six was found by an independent review of the other five's corrections.
 
 ## 0014: RDNA4's matrix instructions for NVIDIA's int8 multiply (experimental, off by default)
 

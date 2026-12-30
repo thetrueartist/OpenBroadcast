@@ -1,5 +1,5 @@
 diff --git a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
-index 0763c3f..ff9d3b8 100644
+index 0763c3f..6c338dc 100644
 --- a/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
 +++ b/ext/llvm-project/llvm/lib/Transforms/ZLUDA/CombineMMAGfx12.cpp
 @@ -41,6 +41,7 @@
@@ -10,10 +10,39 @@ index 0763c3f..ff9d3b8 100644
  #include "llvm/Analysis/LoopInfo.h"
  #include "llvm/Analysis/UniformityAnalysis.h"
  #include "llvm/IR/CFG.h"
-@@ -148,6 +149,12 @@ static Value *selectAgainstZero(Value *V, Value *&Cond, bool &OnTrue) {
+@@ -148,6 +149,41 @@ static Value *selectAgainstZero(Value *V, Value *&Cond, bool &OnTrue) {
    return nullptr;
  }
  
++// Whether some lanes may never have written V, or something it is computed
++// from. LLVM takes a phi of one value and undef for the same in every lane, as
++// each lane that brings undef may take the value too: true of what is the
++// lane's own, but a tile's registers are other lanes' elements, and a choice
++// that such a lane makes in any way it likes would be made for them.
++static bool mayBeUnwritten(Value *V) {
++  SmallPtrSet<Value *, 32> Seen;
++  SmallVector<Value *, 16> Work{V};
++  while (!Work.empty()) {
++    auto *I = dyn_cast<Instruction>(Work.pop_back_val());
++    if (!I || !Seen.insert(I).second) {
++      continue;
++    }
++    if (Seen.size() > 1024) {
++      return true;
++    }
++    if (auto *Phi = dyn_cast<PHINode>(I)) {
++      for (Value *In : Phi->incoming_values()) {
++        auto *C = dyn_cast<Constant>(In);
++        if (C && (isa<UndefValue>(C) || C->containsUndefOrPoisonElement())) {
++          return true;
++        }
++      }
++    }
++    append_range(Work, I->operand_values());
++  }
++  return false;
++}
++
 +// A lane that holds nothing yet: zero, or a register not written
 +static bool isNothing(Value *V) {
 +  auto *C = dyn_cast<Constant>(V);
@@ -23,7 +52,7 @@ index 0763c3f..ff9d3b8 100644
  // Deletes what rebuilt a tile from its lanes (insertelements, and selects
  // against zero) as far as nothing else uses it.
  static void deleteDeadRebuild(Value *V) {
-@@ -218,9 +225,13 @@ private:
+@@ -218,9 +254,13 @@ private:
    SmallPtrSet<BasicBlock *, 16> MultiplyBlocks;
    DenseMap<BasicBlock *, bool> AllLanes;
  
@@ -37,7 +66,7 @@ index 0763c3f..ff9d3b8 100644
    bool carryTiles(BasicBlock &BB);
    bool convertAfterLoop(IntrinsicInst *Split);
    void carryTile(BasicBlock &BB, PHINode *const Phis[8]);
-@@ -483,31 +494,42 @@ void Gfx12Combiner::lower(CallInst *First, CallInst *Second) {
+@@ -483,31 +523,42 @@ void Gfx12Combiner::lower(CallInst *First, CallInst *Second) {
    }
  }
  
@@ -93,7 +122,7 @@ index 0763c3f..ff9d3b8 100644
      }
    }
    return true;
-@@ -516,14 +538,29 @@ bool Gfx12Combiner::reachesOrTraps(BasicBlock *From, BasicBlock *To) {
+@@ -516,14 +567,29 @@ bool Gfx12Combiner::reachesOrTraps(BasicBlock *From, BasicBlock *To) {
  // The cross-lane permutes of a conversion are only right where every lane of
  // the wave is active. mma.sync is executed by all of them, so a block that runs
  // exactly when a lowered multiply's block does (one dominates the other, and
@@ -124,7 +153,7 @@ index 0763c3f..ff9d3b8 100644
      if ((DT.dominates(BB, M) && reachesOrTraps(BB, M)) ||
          (DT.dominates(M, BB) && reachesOrTraps(M, BB))) {
        Yes = true;
-@@ -549,13 +586,114 @@ bool Gfx12Combiner::lanesArriveTogether(BasicBlock *BB) {
+@@ -549,13 +615,114 @@ bool Gfx12Combiner::lanesArriveTogether(BasicBlock *BB) {
    return true;
  }
  
@@ -240,7 +269,7 @@ index 0763c3f..ff9d3b8 100644
    struct Group {
      PHINode *Phis[8] = {};
      bool Bad = false;
-@@ -595,7 +733,7 @@ bool Gfx12Combiner::carryTiles(BasicBlock &BB) {
+@@ -595,7 +762,7 @@ bool Gfx12Combiner::carryTiles(BasicBlock &BB) {
          Distinct.insert(Phi);
        }
      }
@@ -249,7 +278,7 @@ index 0763c3f..ff9d3b8 100644
        carryTile(BB, G.Phis);
        return true;
      }
-@@ -618,7 +756,8 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
+@@ -618,7 +785,8 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
      for (unsigned T = 0; T < 8; ++T) {
        Values[T] = Phis[T]->getIncomingValueForBlock(In);
      }
@@ -259,7 +288,7 @@ index 0763c3f..ff9d3b8 100644
      IntrinsicInst *Split = nullptr;
      bool OneTile = true, Zero = true;
      for (unsigned T = 0; T < 8; ++T) {
-@@ -629,11 +768,10 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
+@@ -629,11 +797,10 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
        } else {
          Split = S;
        }
@@ -273,7 +302,7 @@ index 0763c3f..ff9d3b8 100644
        Incoming = Split->getArgOperand(0);
      } else if (Zero) {
        Incoming = Constant::getNullValue(V8I32);
-@@ -678,15 +816,17 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
+@@ -678,15 +845,18 @@ void Gfx12Combiner::carryTile(BasicBlock &BB, PHINode *const Phis[8]) {
        bool O = false;
        Value *X = selectAgainstZero(Lanes[T], C, O);
        // one condition for the whole wave: a tile's registers hold other lanes'
@@ -281,6 +310,7 @@ index 0763c3f..ff9d3b8 100644
 +      // elements. (The wave's where it is made, and still where it is used.)
        Selected &= X == Phis[T] && C && UI.isUniformAtDef(C) &&
 +                  sameForEveryLane(C, I.getParent()) &&
++                  (T > 0 || !mayBeUnwritten(C)) &&
                    (T == 0 || (C == Cond && O == OnTrue));
        if (T == 0) {
          Cond = C;
@@ -293,7 +323,7 @@ index 0763c3f..ff9d3b8 100644
        Rebuilds.push_back({cast<IntrinsicInst>(&I), Plain ? nullptr : Cond, OnTrue});
      }
    }
-@@ -792,7 +932,7 @@ bool Gfx12Combiner::convertAfterLoop(IntrinsicInst *Split) {
+@@ -792,7 +962,7 @@ bool Gfx12Combiner::convertAfterLoop(IntrinsicInst *Split) {
      return false;
    }
    Instruction *At = &*Exit->getFirstInsertionPt();
@@ -302,7 +332,7 @@ index 0763c3f..ff9d3b8 100644
      return false;
    }
    // (the conversion goes before At, which may be one of the users itself; a
-@@ -835,6 +975,7 @@ bool Gfx12Combiner::run() {
+@@ -835,6 +1005,7 @@ bool Gfx12Combiner::run() {
    if (MMAs.empty()) {
      return false;
    }

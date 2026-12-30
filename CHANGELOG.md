@@ -14,13 +14,16 @@ frame where it took 41.5, and the other models measured slower with them on
   gave. ZLUDA patch 0015 keeps them in RDNA4's layout there too, and makes each conversion with as
   many cross-lane permutes as a lane has registers to give: 8 for a pair of accumulators where it
   took 64, 4 for a matrix of inputs where it took 8.
-* **The instructions could give wrong results for programs unlike NVIDIA's.** Rereading the pass found
-  five shapes of code in which lanes part and come together again where it converted values with some
-  lanes missing, or took lanes' values from different iterations for one matrix. None of NVIDIA's
+* **The instructions could give wrong results for programs unlike NVIDIA's.** Rereading the pass, and an
+  independent review of it, found six shapes of code in which lanes part and come together again
+  where it converted values with some lanes missing, took lanes' values from different iterations for
+  one matrix, or let a lane that had no say decide for the others. None of NVIDIA's
   kernels that were read has one of them, and all seven models' outputs were right on the GPU. Each
   is corrected and has a test kernel that 1.1.27's pass gets wrong; `compat/matrix_probe/simt_ir.py`
   now runs lanes that take different ways, so those kernels' results are checked and not only their
-  code.
+  code, and `wmma_fuzz.py` looks for more with random kernels.
+* The file probe for NVIDIA's model packages no longer takes a short valid stream that random bytes
+  happen to contain for compression (one random file in four hundred).
 * **The hardware test's matrix stage can tell a difference from its own error.** It timed each way
   once, one after the other, and SuperRes, whose code is the same both ways, came out 1.8 times
   apart. Each way is now timed twice, in turns, each time in a new worker with its models warm, and

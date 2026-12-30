@@ -31,9 +31,11 @@ The kernels:
   next18 a loop that multiplies once, which each lane leaves after its own number of iterations
   next19 the accumulators cleared on a condition that is the wave's in the loop that makes it, and
          each lane's own where it is used, as each left that loop in another iteration
+  part20 the accumulators cleared on a condition that half the lanes never write: theirs are then
+         undefined, and the others' must not be
 
 loop11 on, and the limits on lane permutes, are for ZLUDA patch 0015: with 0014 alone this check fails
-(next16 to next19 and loop15 on their results).
+(next16 to next19, part20 and loop15 on their results).
 
 This is a check of the compiler pass and of nothing else: it is not GPU validation.
 """
@@ -164,6 +166,22 @@ def part_ptx(name: str, loop: bool) -> str:
         L += ["  bra BOTH;", "SOME:"] + first + ["  @!%low bra LAST;"] + change + ["LAST:"] + second
     L += [f"  st.global.v4.b32 [%pd], {{{_tile('c', 0)}}};", f"  st.global.v4.b32 [%pd+16], {{{_tile('c', 4)}}};"]
     return "\n".join(L + ["  ret;", "}"]) + "\n"
+
+
+def unwritten_ptx(name: str) -> str:
+    """A tile that is zeros or comes from two multiplies, cleared when a word in memory is 0, which only
+    the lanes below 16 read, and multiplied again."""
+    text = part_ptx(name, loop=False)
+    first = text.index("BOTH:")
+    last = text.index("LAST:")
+    text = text[:first] + "\n".join(
+        ["BOTH:", "  @!%low bra LAST;", "  ld.global.b32 %i, [%pf+1024];", "  st.global.b32 [%pd+1024], %i;",
+         "  setp.eq.u32 %clr, %i, 0;", "LAST:"] + [f"  selp.b32 %c{r}, 0, %c{r}, %clr;" for r in range(8)]
+    ) + text[last + len("LAST:"):]
+    text = text.replace("  @!%low bra LAST;\nBOTH:", "BOTH:", 1)
+    text = text.replace("  ld.param.u64 %pa, [p_a];", "  .reg .b64 %pf;\n  .reg .pred %clr;\n  ld.param.u64 %pf, [p_b];\n"
+                        "  ld.param.u64 %pa, [p_a];", 1)
+    return text
 
 
 def next_ptx(name: str, shape: str) -> str:
@@ -360,13 +378,15 @@ class Lanes:
                     self.mark[lane] = self.c[lane][0]
                 self.c[lane] = [(x * scale + r + 1) & 0xFFFFFFFF for r, x in enumerate(self.c[lane])]
 
-    def check(self, ir: str, kernel: str, args: list, marks: bool = True, e: bool = False, only=range(32)) -> list:
-        """Runs the kernel on the same start and compares what it stored."""
-        bufs = {"a": _pack([self.a], "<4I"), "b": _pack(self.b, "<2I"), "c": bytearray(self.start), "d": bytearray(3072)}
+    def check(self, ir: str, kernel: str, args: list, marks: bool = True, e: bool = False, only=range(32),
+              word: int = 0, undefined=()) -> list:
+        """Runs the kernel on the same start and compares what it stored: zeros but for the lanes in
+        `only`, and nothing of those in `undefined`."""
+        bufs = {"a": _pack([self.a], "<4I"), "b": _pack(self.b, "<2I") + struct.pack("<I", word), "c": bytearray(self.start), "d": bytearray(3072)}
         s.run(ir, kernel, bufs, args=[("buffer", k) for k in "abcd"] + args)
         d = bufs["d"]
-        bad = [("c", lane) for lane in range(32)
-               if list(struct.unpack_from("<8I", d, 32 * lane)) != (self.c[lane] if lane in only else [0] * 8)]
+        bad = [("c", lane) for lane in range(32) if lane not in undefined
+               and list(struct.unpack_from("<8I", d, 32 * lane)) != (self.c[lane] if lane in only else [0] * 8)]
         if marks:
             bad += [("mark", lane) for lane in range(32) if struct.unpack_from("<I", d, 1024 + 32 * lane)[0] != self.mark[lane]]
         if e:
@@ -405,6 +425,17 @@ def check_part(ir: str, kernel: str, seed: int, n: int, loop: bool) -> list:
     w.change(LOW if n else range(32))
     w.pair(1)
     return w.check(ir, kernel, [n])
+
+
+def check_unwritten(ir: str, kernel: str, seed: int, n: int, word: int) -> list:
+    w = Lanes(seed)
+    if n and word:
+        w.pair(0)
+    else:
+        w.c = [[0] * 8 for _ in range(32)]
+    w.mark = [word if lane < 16 else 0 for lane in range(32)]
+    w.pair(1)
+    return w.check(ir, kernel, [n], word=word, undefined=range(16, 32))
 
 
 def check_next(ir: str, kernel: str, seed: int, n: int, shape: str) -> list:
@@ -574,6 +605,8 @@ def cases():
                    None),
         "part14": (part_ptx("part14", loop=True), [(check_part, ("part14", s0, n, True)) for s0, n in ((1, 1), (2, 4))],
                    (2, 24)),
+        "part20": (unwritten_ptx("part20"), [(check_unwritten, ("part20", s0, n, word))
+                                             for s0, n, word in ((1, 1, 1), (2, 1, 0), (3, 0, 1))], None),
         **{name: (next_ptx(name, shape), [(check_next, (name, s0, n, shape)) for s0, n in ((1, 1), (2, 3), (3, 5))], None)
            for name, shape in (("next16", "again"), ("next17", "after"), ("next18", "own"), ("next19", "clear"))},
         "loop15": (loop_ptx("loop15", after="own_loop"), [(check_after, ("loop15", s0, "own_loop")) for s0 in (1, 2)], (2, 8)),
