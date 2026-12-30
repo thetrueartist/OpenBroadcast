@@ -297,6 +297,13 @@ state from one to the next) are the same bytes with the setting on and off. That
 not one: of the 282 builds each worker loaded, 39 differ, and those hold the matrix instruction in
 the worker with the setting and in none of the other's.
 
+**The built ZLUDA [Z].** The Windows build from these patches, unchanged, with the pinned translator
+under the mock HIP runtime, through the application (`run_zluda.py --app`, every case and the matrix
+stage): no call AMD's runtime would refuse or not survive, and every step that 1.1.27's build was run
+with has the outcome it had, but for two of the matrix stage's comparisons, which mean nothing where
+no kernel is executed. Of the 321 code objects it built, 39 hold `v_wmma_i32_16x16x16_iu8`, the ones
+loaded with the setting on.
+
 **Where lanes part.** The twenty test kernels of `compat/matrix_probe/wmma_check.py`, run lane by
 lane from the compiled code, give `mma.sync`'s results; 1.1.27's path gets six of them wrong. So do
 6,372 random kernels (`wmma_fuzz.py`) in 25,367 runs, 19,218 of them with a multiply after lanes had
