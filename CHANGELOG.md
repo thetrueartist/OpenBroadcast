@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.1.28 (in development, not released)
+
+ZLUDA patch 0015, described here, is not in the repository yet: it is still to be built and checked.
+
+1.1.27 on the RX 9070 XT: every stage passed. With RDNA4's matrix instructions all seven of NVIDIA's
+models give the same output byte for byte as without them; video noise removal took 24.8 ms a 720p
+frame where it took 41.5, and the other models measured slower with them on
+(`docs/nvidia-runtime-parity.md`, "Hardware run of 1.1.27").
+
+* **The matrix instructions for every int8 model, not noise removal alone (still experimental, still
+  off by default).** The kernels of GreenScreen, face detection and eye contact can pass their loop
+  by when there is nothing to do, and because of that way round it the compiler converted their
+  accumulators from RDNA4's layout to NVIDIA's in every iteration, which cost what the instructions
+  gave. ZLUDA patch 0015 keeps them in RDNA4's layout there too, and makes each conversion with as
+  many cross-lane permutes as a lane has registers to give: 8 for a pair of accumulators where it
+  took 64, 4 for a matrix of inputs where it took 8.
+* **The instructions could be wrong for programs NVIDIA's are not.** Rereading the pass found five
+  shapes of code in which lanes part and come together again where it would have converted values
+  with some lanes missing, or taken two lanes' values from different iterations for one matrix. None
+  of NVIDIA's kernels that were read has one of them. Each is corrected and has a test kernel that
+  the uncorrected pass fails; `compat/matrix_probe/simt_ir.py` now runs lanes that take different
+  ways, so those kernels' results are checked and not only their code.
+* **The hardware test's matrix stage can tell a difference from its own error.** It timed each way
+  once, one after the other, and SuperRes, whose code is the same both ways, came out 1.8 times
+  apart. Each way is now timed twice, in turns, each time in a new worker with its models warm, and
+  the two models with none of the multiplies say how far apart one thing measures twice: only a
+  larger difference is called faster or slower. The performance stage warms a model before it counts
+  frames as well.
+* ZLUDA's compiler changed, so each model is prepared again once after the update.
+* A claim in 1.1.27's notes was wrong: that most of the other int8 kernels' loops were a fifth to a
+  half of what they were. The count compared main loops with side loops
+  (`docs/nvidia-runtime-parity.md`, "Offline runs of 1.1.27").
+
+The translator does not change (its CI is still stopped by the account's billing).
+
 ## 1.1.27 (experimental)
 
 1.1.26 on the RX 9070 XT: every stage passed and the pictures are the same bytes again; with auto

@@ -20,8 +20,9 @@ setting "RDNA4 matrix instructions"). Two tools here check it offline:
 
 * `simt_ir.py` runs one LLVM IR kernel as ZLUDA's compiler leaves it for gfx1201, for one wave of 32
   lanes in lockstep: lane permutes, RDNA4's `v_wmma_i32_16x16x16_iu8` by the probe's tables, and the
-  integer and vector instructions the matrix passes produce. A branch that diverges, or an
-  instruction outside that, is an error rather than a guess.
+  integer and vector instructions the matrix passes produce. Lanes may take different ways: a block is
+  run once by the lanes that come to it, a permute reads 0 from the others, and a matrix multiply
+  that not every lane runs is an error. So is an instruction it does not model.
 * `wmma_check.py` compiles test kernels shaped as NVIDIA's with the patched `zoc` (`ZOC=...`), runs
   their optimized IR with `simt_ir.py` against NVIDIA's `mma.sync` as the PTX ISA lays its fragments
   out, and checks what the compiled main loop keeps (`tests/test_wmma_check.py` runs it when `ZOC`

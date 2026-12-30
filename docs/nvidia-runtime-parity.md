@@ -241,9 +241,14 @@ reached twice from one switch, a multiply in unreachable code).
 
 What the compiled code holds (static counts, gfx1201): in the hot convolution's main loop 4,036
 instructions become 726, its 1,024 dot products and 480 lane permutes 32 `v_wmma` and 176 permutes,
-its 907 spill accesses 1. Of the other int8 kernels, most loops are a fifth to a half of what they
-were; the conversions into and out of RDNA4's layout happen once a tile, outside the loop. No
-timing: that needs the GPU, and the hardware test's matrix stage measures it both ways.
+its 907 spill accesses 1. This section said that most of the other int8 kernels' loops were a fifth
+to a half of what they were, with the conversions outside the loop. That was wrong: the count took
+one `v_wmma`, which does the work of 32 dot products, for one of them, and so compared a kernel's
+main loop with one of its side loops. Counted by the multiply work a loop does, 1.1.27's loops are
+0.20 to 0.29 of the emulation's in Denoising's kernels and in the largest of the others, and 0.63 to
+1.05 in most of GreenScreen's, FaceBoxDetection's and GazeRedirection's: those kernels can pass
+their loop by when there is nothing to do, and the accumulators were then converted back in every
+iteration. 1.1.28 is to correct the code.
 
 **The hardware test's matrix stage, through the application [X].** The stage as the application
 runs it (`app_probe.py --cases matrix`): a worker without the setting and one with it, NVIDIA's
@@ -592,6 +597,35 @@ bytes as 1.1.25's (and so 1.1.21's); the figures are 1.1.25's within a few perce
 * Windows recorded a restart without a shutdown on 16 December at 23:04; OpenBroadcast's log has
   nothing from 16 or 17 December, so it was not running. The forty error reports dated 18
   December are Windows sending again the GPU watchdog reports of 3 to 11 December.
+
+## Hardware run of 1.1.27 [H]
+
+RX 9070 XT, 26 December 2026, nothing recorded, "RDNA4 matrix instructions" off in the settings (the
+matrix stage tries both ways whatever they say). Every stage passed; the six pictures are the same
+bytes as 1.1.26's. The translator's stage is 100 of 103: the three are the corpus's own errors, and
+the one more than before is `atomic_return`, whose expected value depends on the order in which
+threads arrive.
+
+* **The matrix instructions give NVIDIA's results on the GPU.** All seven cases, Denoising at 720p and
+  1080p, GreenScreen, SuperRes, FaceBoxDetection, GazeRedirection and audio noise removal: the output
+  with them is the same byte for byte as without.
+* **They make noise removal faster, and the stage could not say more.** One measurement each way:
+  Denoising 41.5 to 24.8 ms at 720p and 96.6 to 42.2 ms at 1080p, and every other model slower with
+  them: GreenScreen 12.5 to 26.1 ms, FaceBoxDetection 2.9 to 5.0, GazeRedirection 8.2 to 12.2,
+  SuperRes 10.8 to 19.3, audio 241 to 323 for three seconds. SuperRes and the audio models have none
+  of the multiplies and run the same code both ways, so 1.8 times is what the stage measured for no
+  difference at all: the two ways were one after the other, the second right after minutes of
+  compiling. The compiled code says that a part of the others' slowdown was real (above).
+* The performance stage, setting off, is slower than 1.1.26's in several cases (background blur 54
+  frames a second at 720p where it was 80) and equal in others (noise removal 24, background removal
+  75). The profile of the same models, every launch waited for, is as fast as 1.1.26's. During the
+  stage the computer had 1.5 GB of memory free at the least and the GPU borrowed 4.6 GB of it. The
+  cause is not known.
+* In use: auto frame, the key light and background blur at 1080p, 25 of the camera's 25 frames a
+  second, 33 to 38 ms a frame.
+
+1.1.28's matrix stage times each way twice, in turns, in new workers with the models warm, and takes
+how far apart SuperRes and audio measure as its own error.
 
 ## Offline runs of 1.1.26 [X] [Z]
 
