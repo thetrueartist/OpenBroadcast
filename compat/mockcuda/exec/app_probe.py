@@ -115,6 +115,7 @@ def case_performance(out: Path, a) -> dict:
     checked is that every case loads, runs on NVIDIA's engine and is accounted for by the worker."""
     from openbroadcast.validation import runner
     runner.PERFORMANCE_FRAMES = runner.PROFILE_FRAMES = max(3, a.frames)
+    runner.WARM_SECONDS = 0.0                     # there are no clocks to wait for
     run = runner.Run(out / "performance", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)
     try:
         res = run._performance()
@@ -145,6 +146,8 @@ def case_matrix(out: Path, a) -> dict:
     both workers run the linked IR, which the switch does not change."""
     from openbroadcast.validation import runner
     runner.MATRIX_CALLS = max(1, a.frames)
+    runner.MATRIX_ROUNDS = 0                      # one pass each way: what is checked is the output
+    runner.WARM_SECONDS = 0.0
     runner.ANSWER_PATIENCE = a.load_timeout       # a block of audio takes minutes on a CPU
     runner.MATRIX_AUDIO_SECONDS = a.audio_seconds
     run = runner.Run(out / "matrix", {}, log=lambda m: print(f"# {m}", flush=True), launch=launch_spec)

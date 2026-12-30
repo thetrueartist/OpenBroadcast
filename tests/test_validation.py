@@ -7,6 +7,7 @@ import csv
 import json
 import os
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -562,6 +563,7 @@ def _matrix_run(tmp_path, setup, monkeypatch, setting_on: bool):
     from openbroadcast.nvidia.worker import client as wc
     monkeypatch.setattr(runner, "PERFORMANCE_SIZES", ((320, 180), (480, 270)))
     monkeypatch.setattr(runner, "MATRIX_CALLS", 2)
+    monkeypatch.setattr(runner, "WARM_SECONDS", 0.02)
     monkeypatch.setattr(runner, "_test_frame", lambda w=320, h=180: np.zeros((h, w, 3), np.uint8) + 60)
     envs = []
     start = wc.WorkerClient.start
@@ -583,37 +585,87 @@ def _matrix_run(tmp_path, setup, monkeypatch, setting_on: bool):
 @pytest.mark.parametrize("setting_on", [False, True])
 def test_the_matrix_stage_runs_each_model_with_and_without_rdna4s_matrix_instructions(
         tmp_path, setup, monkeypatch, setting_on):
-    """One worker without ZLUDA_WMMA and one with it, whatever the setting is; every case's output
-    compared byte for byte and timed both ways. The stand-in's figures are not hardware evidence."""
+    """A pass each way that loads and compiles, then the ways in turns, each pass a new worker with or
+    without ZLUDA_WMMA whatever the setting is; every pass's output compared byte for byte. The
+    stand-in's figures are not hardware evidence."""
     r, res, envs = _matrix_run(tmp_path, setup, monkeypatch, setting_on)
-    assert [e.get("ZLUDA_WMMA") for e in envs] == [None, "1"]
+    assert [e.get("ZLUDA_WMMA") for e in envs] == [None, "1", "1", None, None, "1"]
     assert res["status"] == "not_hardware"
     d = res["details"]
     assert set(d) >= {"denoise_720p", "denoise_270p", "matte", "superres", "audio_noise_removal"}
     assert "eye_contact" not in d                                  # no AR runtime in this set-up
     for v in d.values():
         assert v["status"] == "not_hardware" and v["same_output"] and v["repeatable"]
-        assert v["emulated"]["p50_ms"] >= 0 and v["matrix"]["p50_ms"] >= 0
+        # what loads the model is never among the passes that are timed
+        assert len(v["emulated"]["passes_ms"]) == len(v["matrix"]["passes_ms"]) == 2
+        assert v["speed"] in ("same code", "faster", "slower", "no clear difference")
+    assert d["superres"]["speed"] == d["audio_noise_removal"]["speed"] == "same code"
     assert res["summary"].startswith(f"{len(d)}/{len(d)} outputs the same byte for byte")
     report = runner.write_report(tmp_path / "run", {"app": "x", "started": "now", "stages": {"matrix": res}}).read_text()
     assert "## RDNA4 matrix instructions" in report and "| denoise_720p | not hardware evidence (test stand-in) | yes |" in report
 
 
-def test_a_model_whose_output_changes_with_the_matrix_instructions_fails_the_stage(tmp_path, setup, monkeypatch):
-    real = runner._same_output
-    calls = []
+@pytest.mark.parametrize("only_once_warm", [False, True])
+def test_a_model_whose_output_changes_with_the_matrix_instructions_fails_the_stage(
+        tmp_path, setup, monkeypatch, only_once_warm):
+    real_pass = runner.Run._matrix_pass
 
-    def differs_between_ways(a, b):
-        calls.append(1)
-        # the first comparison of each case is the two ways', the others each way with itself
-        return False if len(calls) % 3 == 1 else real(a, b)
-    monkeypatch.setattr(runner, "_same_output", differs_between_ways)
+    def another_output(self, way, timed, cases, rts):
+        out, fake = real_pass(self, way, timed, cases, rts)
+        for r in out.values() if way == "matrix" else ():
+            # every output of theirs, or only what a later pass gives after the first call
+            for k in ("again",) if only_once_warm else ("out", "again"):
+                if timed or not only_once_warm:
+                    r[k] = np.asarray(r[k]).copy()
+                    r[k].flat[-1] += 1
+        return out, fake
+    monkeypatch.setattr(runner.Run, "_matrix_pass", another_output)
     monkeypatch.setenv("OPENBROADCAST_WORKER_FAKE", "1")
     r, res, _ = _matrix_run(tmp_path, setup, monkeypatch, False)
     # the stand-in is never hardware evidence, so check the verdict the stage would give on a GPU
     assert all(not v["same_output"] for v in res["details"].values())
     report = runner.write_report(tmp_path / "run", {"app": "x", "started": "now", "stages": {"matrix": res}}).read_text()
-    assert "| denoise_720p | not hardware evidence (test stand-in) | NO |" in report
+    assert all(v["repeatable"] != only_once_warm for v in res["details"].values())
+    note = " (a model gave two outputs for one input)" if only_once_warm else ""
+    assert f"| denoise_720p | not hardware evidence (test stand-in) | NO{note} |" in report
+
+
+def _speeds(**passes):
+    d = {k: {"emulated": {"passes_ms": e}, "matrix": {"passes_ms": m}} for k, (e, m) in passes.items()}
+    return d, runner._matrix_speeds(d)["error"]
+
+
+def test_a_model_is_faster_or_slower_only_beyond_what_the_same_code_measures():
+    # 1.1.27 on an RX 9070 XT, one pass each way: SuperRes has none of the multiplies, and measured
+    # 1.8 times slower. Nothing smaller than that says anything about the others.
+    d, error = _speeds(superres=([10.755], [19.317]), audio_noise_removal=([240.8], [322.909]),
+                       denoise_720p=([41.487], [24.795]), denoise_1080p=([96.637], [42.162]),
+                       face_boxes=([2.939], [4.994]), matte=([12.542], [26.116]))
+    assert error == 1.8
+    assert {k: v["speed"] for k, v in d.items()} == {
+        "superres": "same code", "audio_noise_removal": "same code", "denoise_720p": "no clear difference",
+        "denoise_1080p": "faster", "face_boxes": "no clear difference", "matte": "slower"}
+    # passes that agree, and a control that does: a small difference is one
+    d, error = _speeds(superres=([10.0, 10.1], [10.1, 10.0]), a=([12.0, 12.1], [10.0, 10.1]),
+                       b=([10.0, 10.1], [12.0, 12.1]), overlapping=([10.0, 13.0], [9.0, 10.5]))
+    assert error == 1.01 and [d[k]["speed"] for k in ("a", "b", "overlapping")] == [
+        "faster", "slower", "no clear difference"]
+    # a control whose own two passes are apart says as much
+    d, error = _speeds(superres=([10.0, 20.0], [15.0, 15.0]), a=([15.0, 15.1], [10.0, 10.1]))
+    assert error == 2.0 and d["a"]["speed"] == "no clear difference"
+    # without a control nothing is known of the error
+    d, error = _speeds(a=([20.0, 20.1], [10.0, 10.1]))
+    assert error is None and d["a"]["speed"] == "no clear difference"
+
+
+def test_a_model_is_warm_before_it_is_timed():
+    calls = []
+    t = time.monotonic()
+    runner._warm(lambda: calls.append(time.sleep(0.002)), 0.05)
+    assert time.monotonic() - t >= 0.05 and len(calls) > 1
+    calls.clear()
+    runner._warm(lambda: calls.append(1), 0.0)
+    assert not calls
 
 
 def test_outputs_are_the_same_only_to_the_bit():
